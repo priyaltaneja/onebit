@@ -301,14 +301,14 @@ B0: embed → 768-d f16 (13.6 GB, mmap, eval only)        q (precomputed embeddi
 | 6–8 | **E2** | Workloads (all 4 sources) | C | probed-list overlap per source and w |
 | 9 | **E3** | Baseline report + offline FAISS curve | C + P | full metrics table, CCDFs, attribution table. **Done 2026-12-11** (README, E3): harness within 2–9% of an ideal queue, null A/A ≈ 1%, coded A/A up to 29% at ρ = 0.8; w = 8 burst round p95 20 ms at ρ = 0.5 for a 3 ms query; tail = queueing + load-dependent service time, not work; onebit 1.1–2× faster than FAISS IVF-PQ fast-scan at equal bytes. Mac latencies provisional: lid closed, DarkWake, six sleeps |
 | | | **→ Base gate. Paid compute unlocks.** **Passed with caveats, 2026-12-11** (README, "Base gate"): absolute Mac latencies provisional; Mac gains at ρ ≥ 0.7 must be interleaved and exceed the per-seed spread; B5's throughput target still missed | | |
-| 10 | **T1** | Admission control (shed when estimated wait > deadline); pinned workers | P + C | query p99.9/p50 ↓ beyond the A/A spread at equal quality |
+| next | **T1** | Admission control (shed or defer when estimated wait > deadline) **plus round-aware scheduling**: serve one task's round together instead of interleaving rounds (Rein, EuroSys'17); pinned workers on Linux | P + C | round p95/p99 ↓ beyond the A/A spread at equal quality and offered QPS; **shed rate reported next to every latency gain** |
 | 10–11 | **T2** | Boundary replication with fixed-size lists (closest vs SOAR second list) | P | fewer probes at equal routing recall; round p95 ↓ at equal QPS. **Built and measured on recall and work, 2026-12-11** (README, T2): fewer probes at equal recall@50, yes (0.95 at nprobe 192–212 instead of 220); fewer codes, **no** within β ≤ 0.15 (+0.4 to +3.1% at the 0.95 line; SOAR −5 to −7% only at recall 0.85–0.90), for 40–44 B/vector hot. SOAR beats closest on every row; β = 1 SOAR would save 15% at 76 B/vector. Cause: routing loss is nearly independent of a vector's margin, and capped lists redirect half the copies. Finer grid corrects B5's 0.95 line to nprobe 220, 0.89 M codes (10.1%). dev nDCG@10 at the 0.95 line unchanged (−0.0009 [−0.0022, +0.0003] vs the B5 default). **Latency A/B (round p95) not yet run; no gain expected, since work is not reduced** |
-| 11–12 | **T3** | Budget: fixed vs ε-rule vs learned, each capped | P (+ training script: C) | **mean codes scanned ↓ at equal recall@50 and Robustness**; round p95 at equal QPS. (Fixed nprobe on fixed-size lists already has codes p99/p50 = 1, so that ratio is not an exit) |
+| later | **T3** | Budget: fixed vs ε-rule vs learned, each capped. **Offline result committed (128c9af): ~16% fewer codes at equal routing recall and Robustness; round max work 1.1–1.4× fixed under fan-out, so it's a throughput lever, not a tail fix. Wire into timed runs only if time allows** | P (+ training script: C) | **mean codes scanned ↓ at equal recall@50 and Robustness**; round p95 at equal QPS. (Fixed nprobe on fixed-size lists already has codes p99/p50 = 1, so that ratio is not an exit) |
 | 12–13 | **P2** | Linux bare-metal: AVX2 kernel, pinned p99.9, rounds at w ≤ 32, FAISS under the same load generator | C + P | Linux tables in README |
 | 13–14 | — | Write-up: README results, "what I got wrong", honest caveats | C + P | — |
 
 **T4 (gated, added 2026-12-11 at Priyal's request): burst-batched scan.** Scan each probed list once for all queries of one agent round that probe it (per-query lookup tables, shared block loads), instead of once per query. It's the only planned tail fix specific to fan-out.
-- **When:** only after B5 + E3 and T1–T3 are committed. It must not displace P2 or the write-up. Time-box: ~1 day of agent work, then stop and report. $0 compute.
+- **When (revised 2026-12-11):** right after T1, no longer waiting on T2/T3. It must not displace P2 or the write-up. Time-box: ~1 day of agent work, then stop and report. $0 compute.
 - **Go/no-go gate, measured before any T4 code:**
   1. Overlap computed on the **real B5 index centroids**, at the **B5 operating nprobe**. Proxy centroids don't count.
   2. Source: **decomposed sub-queries only** (E2 source 2). The kNN, drg and bcp-traj sources are context only; out-of-domain queries inflate overlap.
@@ -327,7 +327,9 @@ B0: embed → 768-d f16 (13.6 GB, mmap, eval only)        q (precomputed embeddi
   - the shuffled control shows ~no gain;
   - README caveat: no public trace shows parallel width, so w is constructed, and the claim is scoped to that.
 
-**If behind, cut in this order:** T4 → T1's admission control → T2's SOAR variant → T3's learned model (keep the ε-rule) → E2's kNN source.
+**Reprioritised 2026-12-11 (Priyal), from E3.** Queue wait is 96–100% of the slowest 0.1% of sub-queries; burst arrival costs 3.7–6.3× round p95 over dispersed at equal load; real sub-query rounds share ~50% of probed lists. Hence the order is **T1 → T4 → T2 timed runs → T3 timed runs (if time allows)**. Timed runs must be on AC, with Low Power Mode off, under `caffeinate -dims` (scripts/machine_guard.py).
+
+**If behind, cut in this order:** T3 timed runs → T2's SOAR variant → T2 timed runs → E2's kNN source. **Protected:** T1, T4, P2, the write-up.
 **Never cut:** the zero-allocation test, the tier-2 ceiling test, the quality-in-every-row rule, and P2.
 
 ## 6. After v1 (only if v1 is solid)
