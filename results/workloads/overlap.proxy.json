@@ -1,0 +1,1715 @@
+{
+  "label": "proxy",
+  "centroids": "data/workloads/proxy_centroids.nlist2200.fvecs",
+  "nlist": 2200,
+  "dim": 256,
+  "centroid_meta": {
+    "provisional_proxy": true,
+    "nlist": 2200,
+    "dim": 256,
+    "seed": 0,
+    "iters": 10,
+    "sample": 200000,
+    "shards": 99,
+    "shard_dir": "data/msmarco/emb/shards",
+    "passages_covered": 4950000,
+    "method": "plain spherical k-means (Lloyd), random init; NOT balanced, NOT the engine's centroids",
+    "list_size_max_over_mean": 2.97
+  },
+  "definitions": {
+    "jaccard": "mean over rounds (w >= 2) of the mean pairwise Jaccard of members' top-nprobe list sets",
+    "distinct": "mean over rounds of |union of probe sets| / (w * nprobe)",
+    "next_jaccard": "mean Jaccard between the probe-set unions of consecutive rounds of one task"
+  },
+  "sources": {
+    "drg": {
+      "tasks": 95994,
+      "rounds": 345113,
+      "mean_width": 1.0,
+      "nprobe": {
+        "16": {
+          "jaccard": null,
+          "distinct": null,
+          "next_jaccard": {
+            "mean": 0.5499174415323271,
+            "se": 0.0006137434916918153,
+            "n": 249119
+          }
+        },
+        "32": {
+          "jaccard": null,
+          "distinct": null,
+          "next_jaccard": {
+            "mean": 0.5706461022881892,
+            "se": 0.0005779302815492859,
+            "n": 249119
+          }
+        },
+        "64": {
+          "jaccard": null,
+          "distinct": null,
+          "next_jaccard": {
+            "mean": 0.594750452800067,
+            "se": 0.0005429606046836728,
+            "n": 249119
+          }
+        }
+      },
+      "tasks_file": "data/workloads/drg/tasks.jsonl"
+    },
+    "drg-samesec": {
+      "tasks": 95994,
+      "rounds": 297888,
+      "mean_width": 1.158532737136105,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.5815440764235674,
+            "se": 0.0016237876522865622,
+            "n": 29724
+          },
+          "distinct": {
+            "mean": 0.5874188079248926,
+            "se": 0.0009065333565867661,
+            "n": 29724
+          },
+          "next_jaccard": {
+            "mean": 0.5465613210337933,
+            "se": 0.0006809806526063631,
+            "n": 201894
+          }
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.5979397039520343,
+            "se": 0.0015317907506132123,
+            "n": 29724
+          },
+          "distinct": {
+            "mean": 0.5767570382033995,
+            "se": 0.0008611489915500423,
+            "n": 29724
+          },
+          "next_jaccard": {
+            "mean": 0.568511599255902,
+            "se": 0.0006415982862280763,
+            "n": 201894
+          }
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.6188870807231082,
+            "se": 0.0014438614375716027,
+            "n": 29724
+          },
+          "distinct": {
+            "mean": 0.5650645595403844,
+            "se": 0.0008192243099639616,
+            "n": 29724
+          },
+          "next_jaccard": {
+            "mean": 0.5934138712562834,
+            "se": 0.0006025104434311887,
+            "n": 201894
+          }
+        }
+      },
+      "tasks_file": "data/workloads/drg/tasks.samesec.jsonl"
+    },
+    "knn-expl.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.1746599037720589,
+            "se": 0.0012037537067379727,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.7210611979166667,
+            "se": 0.001265576220397942,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.20033303021511528,
+            "se": 0.0012172395390340272,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.6863958333333333,
+            "se": 0.0012041211186038488,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.23025415474913705,
+            "se": 0.001172332937103921,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.6479215494791667,
+            "se": 0.0010975194949201996,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/expl.w4.tasks.jsonl"
+    },
+    "knn-expl.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.15155914837901946,
+            "se": 0.0009727890442755963,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.6145963541666667,
+            "se": 0.0012596614765417692,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.17689477947851023,
+            "se": 0.0010081450534839152,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5674602864583334,
+            "se": 0.0011737218558938675,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.2065898015719528,
+            "se": 0.000987657182359374,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.515947265625,
+            "se": 0.0010317430943150509,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/expl.w8.tasks.jsonl"
+    },
+    "knn-expl.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.13573822847381234,
+            "se": 0.0008730981590689776,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5167255859375,
+            "se": 0.0011943217939588563,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.16114749053524186,
+            "se": 0.000924364253480665,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.45950081380208335,
+            "se": 0.001063298724017995,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.19069157119685162,
+            "se": 0.0009175467522122203,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.3989368489583333,
+            "se": 0.0008807903907588151,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/expl.w16.tasks.jsonl"
+    },
+    "knn-expl.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.12255294929149871,
+            "se": 0.0008227177497254971,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.42696240234375,
+            "se": 0.001082909003308365,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.14814829580268513,
+            "se": 0.0008813175010068903,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.362816162109375,
+            "se": 0.0009075402428668999,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.17776113003181915,
+            "se": 0.0008791362208048575,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.2973792317708333,
+            "se": 0.0006919094882484894,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/expl.w32.tasks.jsonl"
+    },
+    "knn-mix.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.4037838970699037,
+            "se": 0.0021090924800494224,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5447630208333333,
+            "se": 0.0014448932945423495,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.42233975770739685,
+            "se": 0.0020464612731933792,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5252779947916667,
+            "se": 0.0013402872243033757,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.4448467649537294,
+            "se": 0.0019609709245500873,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5029534505208333,
+            "se": 0.0012130709464219375,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/mix.w4.tasks.jsonl"
+    },
+    "knn-mix.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.347269019533492,
+            "se": 0.0015084879397218008,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.4373815104166667,
+            "se": 0.0011747820173360745,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.3668266505214075,
+            "se": 0.0014772187639754781,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.4115026041666667,
+            "se": 0.001073885552204641,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.39042199549311773,
+            "se": 0.0014158312045025614,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.38277083333333334,
+            "se": 0.0009451092294197955,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/mix.w8.tasks.jsonl"
+    },
+    "knn-mix.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.3151436773833508,
+            "se": 0.0012332243997100942,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.3566370442708333,
+            "se": 0.0009893046359154849,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.3359759221424659,
+            "se": 0.0012217093226949136,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.32533479817708333,
+            "se": 0.0008824083001111426,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.35999445843479283,
+            "se": 0.0011663829122114703,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.2914755859375,
+            "se": 0.0007419679506967764,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/mix.w16.tasks.jsonl"
+    },
+    "knn-mix.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.29005302058936405,
+            "se": 0.0010758080589901178,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.29244921875,
+            "se": 0.0008409862665204145,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.3115143118190269,
+            "se": 0.0010760595588775142,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.25656892903645834,
+            "se": 0.0007174648508933996,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.3362876645574967,
+            "se": 0.0010312705694322999,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.219116943359375,
+            "se": 0.0005686476636103184,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/mix.w32.tasks.jsonl"
+    },
+    "knn-rep.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.9980451932301124,
+            "se": 0.00016450362987205366,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.2505911458333333,
+            "se": 5.2617052919728876e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.9981320453733206,
+            "se": 0.00015432327501097907,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.25055403645833335,
+            "se": 4.8733053465039385e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.9981033217112223,
+            "se": 0.0001514176697402387,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.250556640625,
+            "se": 4.654382052975157e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/rep.w4.tasks.jsonl"
+    },
+    "knn-rep.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.9987235417813063,
+            "se": 9.9043867604019e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.1253828125,
+            "se": 3.1930182063212374e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.9987655657182137,
+            "se": 9.709942849733873e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.12536263020833333,
+            "se": 3.0077306092448256e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.9987929773628712,
+            "se": 8.954993794306114e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.12534651692708335,
+            "se": 2.6785606374226383e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/rep.w8.tasks.jsonl"
+    },
+    "knn-rep.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.9993334025939306,
+            "se": 4.943428965389746e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.06269303385416666,
+            "se": 1.5044113235511329e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.9993063573290905,
+            "se": 4.97387887433321e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.06269856770833333,
+            "se": 1.4871584478358367e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.9993195818662644,
+            "se": 4.624410187342725e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.06269051106770833,
+            "se": 1.3260860031880104e-05,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/rep.w16.tasks.jsonl"
+    },
+    "knn-rep.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.999640254398187,
+            "se": 2.757950863218203e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.031353352864583336,
+            "se": 8.192540440884025e-06,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.9996263465483983,
+            "se": 2.880369745196139e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.03135628255208334,
+            "se": 8.226534920086549e-06,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.9996482648054759,
+            "se": 2.6403099046005404e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.0313482666015625,
+            "se": 7.3874369563757874e-06,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/rep.w32.tasks.jsonl"
+    },
+    "knn-spec.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.2803783952182469,
+            "se": 0.0016468343334569032,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.6200690104166666,
+            "se": 0.0014262240481663668,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.3008740308811733,
+            "se": 0.0015765371126846071,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.594896484375,
+            "se": 0.0013067550149839626,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.3272909235667127,
+            "se": 0.001484421373700079,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5653795572916667,
+            "se": 0.001165459200143983,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/spec.w4.tasks.jsonl"
+    },
+    "knn-spec.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.239308028604292,
+            "se": 0.001436425351101316,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.508685546875,
+            "se": 0.0014310671534130384,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.26098606344289144,
+            "se": 0.001405470426127365,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.47427604166666665,
+            "se": 0.0012849287878921069,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.28692814242498327,
+            "se": 0.0013212126335792704,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.43576432291666667,
+            "se": 0.001102273353520885,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/spec.w8.tasks.jsonl"
+    },
+    "knn-spec.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.21035278040791552,
+            "se": 0.001303844214403062,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.415572265625,
+            "se": 0.0013249624864598473,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.23262085846423483,
+            "se": 0.0012919528665636059,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.37416389973958336,
+            "se": 0.0011472451067349502,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.25914565114242333,
+            "se": 0.001222802939594586,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.329459716796875,
+            "se": 0.0009366418439320836,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/spec.w16.tasks.jsonl"
+    },
+    "knn-spec.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.1849716972646614,
+            "se": 0.001187910732193178,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.33646077473958336,
+            "se": 0.0011356516919522352,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.20807602909300477,
+            "se": 0.001189368280323545,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.2902569173177083,
+            "se": 0.0009360963199960007,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.23535639300445715,
+            "se": 0.0011382851179643602,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.24301424153645834,
+            "se": 0.0007185051472576839,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/knn/spec.w32.tasks.jsonl"
+    },
+    "shuffled-expl.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.006970901852512422,
+            "se": 0.00012960585700551782,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.98217578125,
+            "se": 0.00029273279041525926,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.01329076186583067,
+            "se": 0.00016942605636218968,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9660338541666667,
+            "se": 0.00036889786290085995,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.02538128058084597,
+            "se": 0.00021477007318550034,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9361533203125,
+            "se": 0.0004476348643555042,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/expl.w4.tasks.jsonl"
+    },
+    "shuffled-expl.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.00728637664479902,
+            "se": 6.511869700028515e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9580123697916667,
+            "se": 0.0003153907521168081,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013677724609020515,
+            "se": 8.500499013884117e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.922701171875,
+            "se": 0.00037807330225767807,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.02581043401690355,
+            "se": 0.00010856421335845795,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.86188525390625,
+            "se": 0.00042136855375039567,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/expl.w8.tasks.jsonl"
+    },
+    "shuffled-expl.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007340459476787752,
+            "se": 3.4880159571664664e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9147490234375,
+            "se": 0.0003075117128920465,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013705550946198249,
+            "se": 4.6207239908039e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8491337890625,
+            "se": 0.0003400296966621789,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025783060876652598,
+            "se": 5.73434584611222e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.7452408040364583,
+            "se": 0.00032335647638832144,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/expl.w16.tasks.jsonl"
+    },
+    "shuffled-expl.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007381889697668764,
+            "se": 1.8935478224667373e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8389833984375,
+            "se": 0.00027037711631722774,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013752993392564045,
+            "se": 2.5726406512457547e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.73130517578125,
+            "se": 0.0002638382349631452,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.02586811392645662,
+            "se": 3.272473438047828e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5823584798177084,
+            "se": 0.00020575704006819568,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/expl.w32.tasks.jsonl"
+    },
+    "shuffled-mix.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.0073773377027440195,
+            "se": 0.00013602632736643065,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9812161458333334,
+            "se": 0.0003029409703457892,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.01369240148512957,
+            "se": 0.00017580585094630164,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9651165364583333,
+            "se": 0.0003768959426706907,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025713752591089968,
+            "se": 0.00022141273454365993,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.935515625,
+            "se": 0.00045247984161815786,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/mix.w4.tasks.jsonl"
+    },
+    "shuffled-mix.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007098890826513525,
+            "se": 6.373686930249528e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.958958984375,
+            "se": 0.0003065513524214374,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013415298547348357,
+            "se": 8.306376561977766e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9238645833333333,
+            "se": 0.0003706864851444595,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.02549675623505997,
+            "se": 0.00010472563996140068,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8631388346354166,
+            "se": 0.00041255899053439283,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/mix.w8.tasks.jsonl"
+    },
+    "shuffled-mix.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007131607821456176,
+            "se": 3.2821129321866505e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9162835286458333,
+            "se": 0.00029772422017091803,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.01338283511311359,
+            "se": 4.331545537508623e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8510908203125,
+            "se": 0.0003291013548061306,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025409736402255172,
+            "se": 5.4356537051815995e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.7473084309895833,
+            "se": 0.000315094643792955,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/mix.w16.tasks.jsonl"
+    },
+    "shuffled-mix.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007024687717785127,
+            "se": 1.7272576461551054e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.84391064453125,
+            "se": 0.00025816888218662017,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013255442274579157,
+            "se": 2.318725697479372e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.7364488118489584,
+            "se": 0.0002505131513418259,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.02524192071162785,
+            "se": 2.9738800855370297e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5870199381510417,
+            "se": 0.0001950617085942665,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/mix.w32.tasks.jsonl"
+    },
+    "shuffled-rep.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.006805209575182138,
+            "se": 0.00012790046991612946,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9825143229166666,
+            "se": 0.00028049757431479954,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013008018795556079,
+            "se": 0.0001573875217816003,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9663248697916667,
+            "se": 0.00034593797600541087,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025019032845196004,
+            "se": 0.00019568853639493017,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9363522135416666,
+            "se": 0.0004180718441652321,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/rep.w4.tasks.jsonl"
+    },
+    "shuffled-rep.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.006745694839900049,
+            "se": 5.929535837326771e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9604329427083333,
+            "se": 0.0002907216812874723,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.012971239128436233,
+            "se": 7.685692238930821e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9255179036458333,
+            "se": 0.0003510131094379764,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.024953824005128505,
+            "se": 9.714383238807283e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8649052734375,
+            "se": 0.0003919458917377667,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/rep.w8.tasks.jsonl"
+    },
+    "shuffled-rep.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.0066717091434838945,
+            "se": 2.9076976008326318e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9198850911458333,
+            "se": 0.0002739512544555769,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.012809155667569332,
+            "se": 3.773987604217448e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8547970377604167,
+            "se": 0.00030319049670834617,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.024837550290627404,
+            "se": 4.812455492166107e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.7507890625,
+            "se": 0.0002940711384730972,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/rep.w16.tasks.jsonl"
+    },
+    "shuffled-rep.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.00673791902170827,
+            "se": 1.607823717563873e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8478575846354167,
+            "se": 0.0002463201513383415,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.012908671418981006,
+            "se": 2.148299923696192e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.740405517578125,
+            "se": 0.00023936451569229504,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.024929247797622036,
+            "se": 2.7206534973537373e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5904191080729166,
+            "se": 0.00018612020997087336,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/rep.w32.tasks.jsonl"
+    },
+    "shuffled-spec.w4": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 4.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.0069862003515396886,
+            "se": 0.00013380520971260627,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9821953125,
+            "se": 0.0002951876616250414,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013185933125981441,
+            "se": 0.00017272507318821846,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.966345703125,
+            "se": 0.0003690787657040749,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025252755210424464,
+            "se": 0.00021712603858889615,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9365185546875,
+            "se": 0.00044913147830290555,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/spec.w4.tasks.jsonl"
+    },
+    "shuffled-spec.w8": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 8.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007179769471947414,
+            "se": 6.554345888957381e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9586751302083333,
+            "se": 0.00031345612168384826,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013430947737351137,
+            "se": 8.338456132019821e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9238668619791667,
+            "se": 0.0003719339576358688,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025450779902108478,
+            "se": 0.00010427175472730885,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8632333984375,
+            "se": 0.00040941327594770264,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/spec.w8.tasks.jsonl"
+    },
+    "shuffled-spec.w16": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 16.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007206163797813739,
+            "se": 3.406483244293303e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.9158968098958333,
+            "se": 0.0003072480662266118,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013471607055883699,
+            "se": 4.4681943014688135e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8508590494791667,
+            "se": 0.0003398543781510352,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025511851666572813,
+            "se": 5.6897730460920044e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.746869873046875,
+            "se": 0.0003273683328863668,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/spec.w16.tasks.jsonl"
+    },
+    "shuffled-spec.w32": {
+      "tasks": 12000,
+      "rounds": 12000,
+      "mean_width": 32.0,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.007140819062187802,
+            "se": 1.7931523232587582e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.8425387369791667,
+            "se": 0.0002646606023564681,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.013410398934540959,
+            "se": 2.4252109637343188e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.7350626627604167,
+            "se": 0.0002581414109564016,
+            "n": 12000
+          },
+          "next_jaccard": null
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.025419270337404064,
+            "se": 3.118745957873069e-05,
+            "n": 12000
+          },
+          "distinct": {
+            "mean": 0.5858470458984375,
+            "se": 0.0002011816370752525,
+            "n": 12000
+          },
+          "next_jaccard": null
+        }
+      },
+      "tasks_file": "data/workloads/shuffled/spec.w32.tasks.jsonl"
+    },
+    "bcp-traj.qwen3-embed-8b.gpt5": {
+      "tasks": 830,
+      "rounds": 17899,
+      "mean_width": 1.0082127493156041,
+      "nprobe": {
+        "16": {
+          "jaccard": {
+            "mean": 0.2944725447572594,
+            "se": 0.023314253244534903,
+            "n": 43
+          },
+          "distinct": {
+            "mean": 0.6067251767529998,
+            "se": 0.026543357327054106,
+            "n": 43
+          },
+          "next_jaccard": {
+            "mean": 0.2546390884307055,
+            "se": 0.0014571087494972984,
+            "n": 17069
+          }
+        },
+        "32": {
+          "jaccard": {
+            "mean": 0.3445628919573717,
+            "se": 0.020939627393383654,
+            "n": 43
+          },
+          "distinct": {
+            "mean": 0.5624153468497964,
+            "se": 0.023746220352735745,
+            "n": 43
+          },
+          "next_jaccard": {
+            "mean": 0.28768788154658875,
+            "se": 0.0014127883195877598,
+            "n": 17069
+          }
+        },
+        "64": {
+          "jaccard": {
+            "mean": 0.37611650337660035,
+            "se": 0.0217664708132389,
+            "n": 43
+          },
+          "distinct": {
+            "mean": 0.5389229419619538,
+            "se": 0.02420255492372465,
+            "n": 43
+          },
+          "next_jaccard": {
+            "mean": 0.3247591997715482,
+            "se": 0.0013566546597131267,
+            "n": 17069
+          }
+        }
+      },
+      "tasks_file": "data/workloads/subq/bcp-traj.qwen3-embed-8b.gpt5.tasks.jsonl"
+    }
+  },
+  "drg_consecutive_steps_by_band": {
+    "pairs": 100000,
+    "bands": {
+      "repetition": {
+        "share": 0.31526,
+        "mean_cos": 0.9920884370803833,
+        "jaccard": {
+          "16": 0.9021564488712359,
+          "32": 0.9069557082845816,
+          "64": 0.914002396492456
+        }
+      },
+      "specialization": {
+        "share": 0.30754,
+        "mean_cos": 0.8748955726623535,
+        "jaccard": {
+          "16": 0.48802847910853564,
+          "32": 0.5134308321916821,
+          "64": 0.5439128236871581
+        }
+      },
+      "exploration": {
+        "share": 0.3772,
+        "mean_cos": 0.5555499196052551,
+        "jaccard": {
+          "16": 0.30282214661983736,
+          "32": 0.3332053651593107,
+          "64": 0.3665378827936643
+        }
+      }
+    }
+  }
+}

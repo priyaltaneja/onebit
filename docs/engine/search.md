@@ -1,6 +1,6 @@
 # `src/search.rs` explained: the allocation-free query pipeline
 
-Milestone B4. Spec: [PLAN.md](../../PLAN.md) §2.5. Results: the B4 section of the [README](../../README.md). What is stored and how it is scored: [quant.md](quant.md). The scan kernel: [kernel.md](kernel.md). The lists: [ivf.md](ivf.md). The probe budget on its own: [budget.md](budget.md).
+Milestone B4, with the B4b tier-2 scorer (marked where it changes something). Spec: [PLAN.md](../../PLAN.md) §2.5. Results: the B4 and B4b sections of the [README](../../README.md). What is stored and how it is scored: [quant.md](quant.md). The scan kernel: [kernel.md](kernel.md). The lists: [ivf.md](ivf.md). The probe budget on its own: [budget.md](budget.md).
 
 - `src/search.rs` holds the storage (`Codes`, from B2) and the query path: `Searcher`, `Scratch`, `SearchParams`.
 - `src/collect.rs` is the candidate collector the scan fills (`Collector`) and the `Sink` trait the kernel pushes into.
@@ -267,7 +267,7 @@ for (i, c) in candidates.iter().enumerate() {
             ...
         }
     }
-    let mut score = quant::tier2_score(q, q_sum, bits, codes.tier2_record(c.id));
+    let mut score = scorer.score(q, q_sum, bits, codes.tier2_record(c.id));
     if kind == Tier2Kind::Residual {
         let list = ivf.list_of[c.id as usize];
         if anchor_dot[list as usize].is_nan() {
@@ -281,7 +281,7 @@ for (i, c) in candidates.iter().enumerate() {
 best_into(keys, k, hits);
 ```
 
-- **Scoring.** `tier2_score` computes `⟨q, decode(record)⟩` without decoding ([quant.md](quant.md)). A residual record encodes `x − anchor`, so `⟨q, anchor⟩` of the vector's list is added back.
+- **Scoring.** `scorer` is `codes.tier2_scorer`, a `tier2::Tier2Scorer`: the NEON scorer where the CPU has one, the scalar reference `quant::tier2_score` otherwise. Both compute `⟨q, decode(record)⟩` without decoding and return the same bits, so the choice changes the rerank's time and nothing else ([quant.md](quant.md) §7.1; B4b). A residual record encodes `x − anchor`, so `⟨q, anchor⟩` of the vector's list is added back.
 - **Anchor dots are computed at most once per list per query.** `anchor_dot` is indexed by list, with NaN meaning "not yet". The scan already filled the entry of every list it probed (it needed the same number as `s_m`, computed with the same arguments in the same order, so the bits are identical to what the rerank would compute). The lazy branch only fires for a candidate whose home list was not probed: never today, possible once replication stores a vector in a second list, and always in the ceiling test, which reranks candidates that did not come from a scan.
 - **Resetting it is O(lists touched), not O(nlist).** `touched` records which entries were set; the next query's `begin` puts NaN back into exactly those. At nlist = 100 a `fill` would do; at tens of thousands of lists it would be the largest write of the query.
 - **The top k.** The rerank scores every candidate, so there is no threshold to prune with. It writes all `k′` keys, runs one quickselect for the best `k` and sorts those 50: `best_into`. O(k′ + k·log k).
@@ -329,6 +329,20 @@ unsafe {
 - About 13% less rerank time on dbpedia-100k and about 31% on a tier 2 that is far larger than the cache, which is the case that matters (MS MARCO's tier 2 will be 1.2–1.7 GB). With prefetch the 392 MB case costs the same as the 20 MB case: the misses are hidden completely.
 - Distances 4, 8 and 16 are indistinguishable. A record takes about 200 ns to score and a miss costs about 100 ns, so any distance ≥ 1 gives the memory enough time. 8 is PLAN's number and it stays.
 - The settings were alternated run by run so that a clock step or a noisy neighbour hits all of them alike.
+
+**After B4b** the same question has a sharper answer, because a record is now scored in 25 to 40 ns and no longer hides its own miss. NEON scorer, µs per rerank of 500 (median of the alternating passes or runs):
+
+| where | no prefetch | ahead 2 | ahead 4 | ahead 8 | ahead 16 | ahead 32 | ahead 64 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dbpedia-100k in the pipeline, 6-bit (19.4 MB) | 66.1 | | 30.8 | 30.0 | 30.6 | | |
+| synthetic, 6-bit, 100k records (19 MB) | 33.1 | 23.5 | 23.1 | 23.2 | 23.3 | 23.5 | 23.9 |
+| synthetic, 6-bit, 2M records (392 MB) | 73.1 | 28.6 | 24.5 | 23.7 | 24.4 | 26.4 | 29.4 |
+| synthetic, 8-bit, 100k records (26 MB) | 56.4 | 31.1 | 25.2 | 26.1 | 26.5 | 27.4 | 29.2 |
+| synthetic, 8-bit, 2M records (520 MB) | 59.8 | 29.7 | 22.3 | 19.5 | 21.1 | 21.4 | 25.0 |
+
+- Prefetch now halves the rerank on dbpedia-100k (66 → 30 µs) and cuts it to a third on records far larger than the cache (73 → 24 µs at 6 bits, 60 → 20 at 8). Before B4b it was worth 13% and 31%: the scalar scorer spent so long on each record that most of the next miss was already paid for.
+- The distance matters now. 2 is too short on the large sets, 8 is the minimum, 16 is close, 64 loses about a quarter. PLAN's 8 still stands, for a different reason than before.
+- The pipeline row and the synthetic rows were taken at different times on a machine whose speed was changing; compare within a row.
 
 ## 9. The stats record and the engine
 
@@ -385,7 +399,21 @@ Routing and tables add about 3 µs and 1 µs to every row. (The nprobe-32 rows a
 | 64 | 1000 | 0.9263 | 0.871 | 0.834 |
 | 100 | 2000 | 0.9299 | 0.900 | 0.842 |
 
-**What the table says about cost.**
+**B4b: the same grid with the SIMD tier-2 scorer.** Recall, robustness, worst-1% and work counters of the rows above are unchanged (they are compared with the recorded B4 rows; see [quant.md](quant.md) §7.1 for the 9 other grid rows where recall@50 moved by one hit in 50,000). What changed is the rerank column. `bench … ivft` runs the pipeline with the scalar reference and with the NEON scorer in alternating passes, so the two columns of a row share the machine's state (median of 11 passes, best pass in brackets):
+
+| tier 2 | nprobe | k′ | recall@10 | recall@50 | rerank µs, scalar | rerank µs, NEON | QPS/core, scalar | QPS/core, NEON |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6-bit | 32 | 750 | 0.9665 | 0.9578 | 215.1 (188.6) | **34.8 (30.0)** | 3,101 (3,538) | **6,882 (7,988)** |
+| 6-bit | 48 | 500 | 0.9726 | 0.9594 | 157.5 (127.3) | **23.7 (20.3)** | 3,285 (4,061) | **6,139 (7,186)** |
+| 8-bit | 32 | 750 | 0.9799 | 0.9654 | 233.4 (208.5) | **26.2 (21.3)** | 2,946 (3,297) | **7,670 (9,490)** |
+| 8-bit | 48 | 500 | 0.9875 | 0.9664 | 158.0 (128.5) | **18.2 (15.2)** | 3,422 (4,214) | **6,605 (7,927)** |
+
+- The rerank stage is 6.2 to 6.6 times faster at 6 bits and 8.7 to 8.9 times at 8 bits; the query as a whole about twice as fast (1.9 to 2.6 times).
+- Per record the stage costs 46 to 48 ns at 6 bits and 35 to 36 ns at 8: scoring, the `list_of` lookup and anchor add, the key, and a share of the final selection. Scoring alone is 41 and 33 ns in `kernelbench` (another run, so only roughly comparable).
+- **The scan is the largest stage again** at every passing point: at (48, 500) about 100 µs of scan against 18 to 24 µs of rerank.
+- 8-bit tier 2 (new in the grid) passes 0.95 at 24 of 49 points against 19 for 6-bit, and at smaller budgets: (24, 750) → 0.9510 and (32, 500) → 0.9547, where 6-bit gives 0.9450 and 0.9488. Its recall@10 is 1.3 to 1.6 points higher wherever both pass. Rows: `"index":"ivfs"` with `"tier2_bits":8` and `"index":"ivft"` in `results/runs.jsonl`.
+
+**What the table says about cost** (as of B4, before the SIMD scorer).
 
 - **The rerank is now the largest stage at most passing points**: at nprobe ≤ 48, or k′ ≥ 1000. At (64, 500), (100, 500) and (100, 750) the scan is still larger. The rerank costs about 215 ns per 6-bit record, scalar bit-unpacking, against 2 to 3 ns per scanned code. B3 made the scan 16 times faster and B4 removed most of the heap; the tier-2 scorer is what is left. It is not vectorised and that is the obvious next step for service time (not in B4's scope).
 - Mean recall hides the weak queries: at the least-work passing point, 5.8% of queries are below 0.9 and the worst 1% average 0.76. That is the motivation for an adaptive budget.
@@ -394,7 +422,7 @@ Routing and tables add about 3 µs and 1 µs to every row. (The nprobe-32 rows a
 
 ## 11. Tests
 
-169 in total (`cargo test --release`), 44 of them new in B4.
+183 in total (`cargo test --release`): 169 as of B4 (44 of them new in B4), 14 new in B4b (13 in `tier2.rs`, listed in [quant.md](quant.md) §11, and `search::every_tier2_scorer_returns_the_same_hits`). The zero-allocation test now runs every tier-2 width with both scorers.
 
 - `collect.rs` (11): the key order is `total_cmp` then lower id; the key round-trips every bit pattern; `Collector` equals `TopK` for random scores, for heavy ties in random order, for repeated ids, and for ±0, ±∞ and NaN; threshold behaviour at the tie; unsorted `finish`; reset.
 - `budget.rs` (6): Fixed equals the old clamp (also when handed more scores than nprobe); the ε count against hand-computed cases; ties at ε = 0; the clamps (and that the cap wins over `p_min`); monotone in ε and capped (property test against the definition); the two degenerate cases that reduce to Fixed.
@@ -406,7 +434,7 @@ Routing and tables add about 3 µs and 1 µs to every row. (The nprobe-32 rows a
 
 ## 12. What is not done
 
-- **The tier-2 scorer is scalar** and is now the largest stage at most passing configurations (§10).
+- ~~The tier-2 scorer is scalar.~~ Done in B4b for aarch64 (`src/tier2.rs`). **There is no AVX2 tier-2 scorer**: on x86_64 the rerank still runs the scalar reference.
 - **The learned budget** (T3) is a seam, not code.
 - **Dedup happens after the collector's cut** (§7); T2 must widen the collector.
 - **Page faults** are not in the stats record.
@@ -471,10 +499,10 @@ With boundary replication a vector lives in two lists and can be a candidate twi
 `PRFM` is a hint instruction: it cannot fault on any address, and it changes no register, flag or memory. The worst a wrong address can do is waste a cache line.
 
 **Did prefetch help? How did you measure it?**
-13% less rerank time on a tier 2 that mostly fits in cache, 31% on one that does not, measured with the settings alternating pass by pass so that drift affects all of them equally. The distance barely matters because scoring a record takes longer than a cache miss.
+With the scalar scorer: 13% less rerank time on a tier 2 that mostly fits in cache, 31% on one that does not. With the SIMD scorer (B4b): a half and two thirds, because a record is scored faster than it can be fetched (§8). Measured with the settings alternating pass by pass so that drift affects all of them equally. With the scalar scorer the distance barely mattered because scoring a record took longer than a cache miss.
 
 **Where does the time go now?**
-At the fastest passing configuration (nprobe 48, k′ = 500, 0.22 ms): about 3 µs routing, 1 µs tables, 102 µs scanning 47,777 codes, 114 µs reranking 500 records. The rerank is scalar bit-unpacking at about 215 ns per record; vectorising it is the next obvious win.
+After B4b, at nprobe 48, k′ = 500 with 6-bit tier 2: about 3 µs routing, 1 µs tables, 100 µs scanning 47,777 codes and 18 to 24 µs reranking 500 records, so the scan is the largest stage again. Before B4b the split was: about 3 µs routing, 1 µs tables, 102 µs scanning 47,777 codes, 114 µs reranking 500 records. The rerank was scalar bit-unpacking at about 215 ns per record, which is what B4b vectorised ([quant.md](quant.md) §7.1).
 
 **Why can 4-bit tier 2 not reach 0.95?**
 Its ceiling is 0.93: even reranking the exact top-500 with 4-bit residual records gets 0.930 (B2's ceiling test), and the full pipeline tops out at 0.9299 with every list probed and 2,000 candidates. The error is in the rerank's own scores, so no amount of probing fixes it. 6 bits pass.

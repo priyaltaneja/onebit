@@ -19,6 +19,8 @@
 //!   exact top-k′ without a heap (B4).
 //! - [`kernel`]  — the tier-1 scan kernel: 32-code transposed blocks, u8 lookup tables,
 //!   scalar / NEON / AVX2 block scorers with a float + threshold stage (B3).
+//! - [`tier2`]   — the tier-2 scorer of the rerank: sixteen b-bit codes unpacked and scored per
+//!   step, scalar / NEON, bit-identical to the reference in [`quant`] (B4b).
 
 pub mod budget;
 pub mod collect;
@@ -31,4 +33,5 @@ pub mod loadgen;
 pub mod metrics;
 pub mod quant;
 pub mod search;
+pub mod tier2;
 pub mod topk;

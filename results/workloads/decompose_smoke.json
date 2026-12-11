@@ -1,0 +1,257 @@
+{
+  "what": "smoke test of scripts/decompose.py, 2026-12-11; 3 TREC RAG 2025 topics and 2 BrowseComp-Plus questions at w = 4, 8, 16",
+  "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit (Apache-2.0), greedy decoding, seed 0",
+  "note": "BrowseComp-Plus questions and their sub-queries are local only and are not reproduced here; counts only.",
+  "seconds_per_question_gpu_shared_with_base_embedding": {
+    "trecrag": {
+      "4": 3.6,
+      "8": 6.2,
+      "16": 9.4
+    },
+    "bcp": {
+      "4": 5.5,
+      "8": 9.4,
+      "16": 18.1
+    }
+  },
+  "results": [
+    {
+      "dataset": "trecrag",
+      "id": "464",
+      "w": 4,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 4,
+      "distinct": 4,
+      "subqueries": [
+        "definition of community in scientific research",
+        "grassroots organizations and community boundaries",
+        "community preparedness and disaster response",
+        "civilized community vs. societal development"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "200",
+      "w": 4,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 4,
+      "distinct": 4,
+      "subqueries": [
+        "causes and mechanisms of the holocaust",
+        "responsibility and key figures in holocaust administration",
+        "long-term impact of holocaust on european jewry",
+        "historical parallels between holocaust and sodom and gomorrah"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "31",
+      "w": 4,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 4,
+      "distinct": 4,
+      "subqueries": [
+        "health risks of improper e-waste disposal",
+        "recent innovations in electronic waste recycling",
+        "economic benefits of local recycling programs",
+        "business practices for responsible waste management"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "464",
+      "w": 8,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 8,
+      "distinct": 8,
+      "subqueries": [
+        "definition of community in sociology",
+        "grassroots organizations and community engagement",
+        "how communities establish boundaries",
+        "community priorities in disaster preparedness",
+        "role of communities in nation-building",
+        "civilized community vs. modern society",
+        "community-based approaches to resilience",
+        "theoretical models of community formation"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "200",
+      "w": 8,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 8,
+      "distinct": 8,
+      "subqueries": [
+        "Causes of the Holocaust explained",
+        "Perpetrators and responsibility for Holocaust",
+        "Holocaust impact on European Jewish communities",
+        "End of the Holocaust and liberation timeline",
+        "Long-term societal effects of the Holocaust",
+        "Holocaust compared to biblical Sodom and Gomorrah",
+        "Holocaust as a case study in state-sponsored genocide",
+        "Historical context of Nazi Germany's anti-Jewish policies"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "31",
+      "w": 8,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 8,
+      "distinct": 8,
+      "subqueries": [
+        "e-waste environmental contamination risks",
+        "health effects of improper electronic waste disposal",
+        "impact of landfilling on local communities",
+        "innovative recycling technologies 2024",
+        "economic benefits of e-waste recycling small businesses",
+        "sustainable waste management policies case studies",
+        "home and office e-waste reduction practices",
+        "closed-loop recycling systems environmental benefits"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "464",
+      "w": 16,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 16,
+      "distinct": 16,
+      "subqueries": [
+        "definition of community in sociology",
+        "what is a civilized community",
+        "grassroots organizations characteristics",
+        "community boundary formation processes",
+        "community priorities determination methods",
+        "community role in disaster preparedness",
+        "community involvement in nation building",
+        "community as a social system",
+        "community resilience factors",
+        "community governance structures",
+        "community-based preparedness strategies",
+        "community identity and belonging",
+        "community engagement in policy making",
+        "community as a social network",
+        "community leadership models",
+        "community participation in development"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "200",
+      "w": 16,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 16,
+      "distinct": 16,
+      "subqueries": [
+        "causes of the holocaust",
+        "nazi germany and the holocaust",
+        "holocaust timeline and events",
+        "who led the holocaust",
+        "role of the german military in holocaust",
+        "impact of holocaust on jewish communities",
+        "holocaust and european jewry",
+        "final days of the holocaust",
+        "holocaust survivor experiences",
+        "holocaust and postwar justice",
+        "comparison of holocaust to other genocides",
+        "sodom and gomorrah as historical reference",
+        "holocaust in world history context",
+        "long-term societal effects of holocaust",
+        "holocaust denial and legacy",
+        "holocaust and modern antisemitism"
+      ]
+    },
+    {
+      "dataset": "trecrag",
+      "id": "31",
+      "w": 16,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 16,
+      "distinct": 16,
+      "subqueries": [
+        "e-waste environmental health risks",
+        "impacts of improper waste disposal",
+        "recycling benefits for sustainability",
+        "local economy impact of recycling",
+        "recent innovations in e-waste recycling",
+        "closed-loop recycling systems",
+        "e-waste recycling technology 2024",
+        "health effects of toxic waste leaching",
+        "plastic waste pollution effects",
+        "recycling policies in developing countries",
+        "businesses responsible waste management practices",
+        "individuals e-waste reduction tips",
+        "urban mining and e-waste recovery",
+        "environmental regulations on e-waste",
+        "green recycling infrastructure development",
+        "cost-benefit analysis of recycling programs"
+      ]
+    },
+    {
+      "dataset": "bcp",
+      "id": "1",
+      "w": 4,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 4,
+      "distinct": 4
+    },
+    {
+      "dataset": "bcp",
+      "id": "3",
+      "w": 4,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 4,
+      "distinct": 4
+    },
+    {
+      "dataset": "bcp",
+      "id": "1",
+      "w": 8,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 8,
+      "distinct": 8
+    },
+    {
+      "dataset": "bcp",
+      "id": "3",
+      "w": 8,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 8,
+      "distinct": 8
+    },
+    {
+      "dataset": "bcp",
+      "id": "1",
+      "w": 16,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 16,
+      "distinct": 16
+    },
+    {
+      "dataset": "bcp",
+      "id": "3",
+      "w": 16,
+      "ok": true,
+      "attempts": 1,
+      "n_subqueries": 16,
+      "distinct": 16
+    }
+  ],
+  "prompt": "cc51dc0fce8e"
+}

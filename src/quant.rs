@@ -31,7 +31,9 @@
 //! 260 bytes at D = 256). A uniform `2^b`-level grid between the vector's own
 //! min and max ([`tier2_encode`]), scored against the f32 query without
 //! decoding ([`tier2_score`]). Used to re-rank the few hundred candidates
-//! that tier 1 lets through.
+//! that tier 1 lets through. [`tier2_score`] is the scalar reference; the
+//! SIMD scorer that the query path uses, and that returns the same bits, is
+//! [`crate::tier2`].
 
 use crate::ivf::SplitMix64;
 use half::f16;
@@ -433,7 +435,7 @@ pub fn tier2_record_bytes(dim: usize, bits: u8) -> usize {
 /// `acc` holds stream bits that have been loaded but not yet consumed, lowest
 /// first; `have` says how many. When fewer than `bits` are left, one more
 /// byte is placed above them. `acc` never holds more than 7 + 8 bits.
-struct CodeReader<'a> {
+pub(crate) struct CodeReader<'a> {
     bytes: std::slice::Iter<'a, u8>,
     acc: u32,
     have: u32,
@@ -441,7 +443,7 @@ struct CodeReader<'a> {
 }
 
 impl<'a> CodeReader<'a> {
-    fn new(payload: &'a [u8], bits: u8) -> Self {
+    pub(crate) fn new(payload: &'a [u8], bits: u8) -> Self {
         Self { bytes: payload.iter(), acc: 0, have: 0, bits: bits as u32 }
     }
 }
@@ -566,6 +568,12 @@ pub fn tier2_decode(rec: &[u8], bits: u8, out: &mut [f32]) {
     }
 }
 
+/// Independent running sums in the tier-2 score: dimension `i` is added to
+/// sum `i % 16`. Sixteen because that is four SIMD registers of four f32
+/// lanes ([`crate::tier2`]), and a fixed number here is what lets the scalar
+/// and the SIMD scorer do the same additions in the same order.
+pub const TIER2_CHAINS: usize = 16;
+
 /// `⟨q, decode(rec)⟩` without decoding:
 ///
 /// ```text
@@ -577,10 +585,70 @@ pub fn tier2_decode(rec: &[u8], bits: u8, out: &mut [f32]) {
 /// over the payload and two multiplies: no per-vector table, no
 /// reconstruction buffer. The same formula for every bit width; only the
 /// code reader and the grid's top code change.
+///
+/// **This is the scalar reference, and its order of operations is part of
+/// the definition** (B4b). Floating-point addition is not associative, so
+/// "the same sum" in another order is another f32. The order is fixed as:
+///
+/// ```text
+///   acc[i % 16] = fma(q_i, c_i, acc[i % 16])            for i = 0, 1, …, D−1
+///   lane_l      = (acc[l] + acc[4+l]) + (acc[8+l] + acc[12+l])       l = 0..4
+///   sum         = (lane_0 + lane_1) + (lane_2 + lane_3)
+///   score       = lo·q_sum + step·sum
+/// ```
+///
+/// (`tier2_accumulate`, `tier2_finish`). The SIMD scorer in
+/// [`crate::tier2`] does exactly these operations, sixteen dimensions per
+/// step, and is tested against this function with `==`.
 pub fn tier2_score(q: &[f32], q_sum: f32, bits: u8, rec: &[u8]) -> f32 {
     assert_eq!(rec.len(), tier2_record_bytes(q.len(), bits), "tier-2 record has the wrong size");
+    let mut acc = [0f32; TIER2_CHAINS];
+    tier2_accumulate(q, &rec[4..], bits, 0, &mut acc);
+    tier2_finish(&acc, q_sum, bits, rec)
+}
+
+/// The first line of [`tier2_score`]'s definition for dimensions `from..D`:
+/// `acc[i % 16] = fma(q_i, c_i, acc[i % 16])`, one dimension at a time.
+///
+/// `from` must be a multiple of 16. Code `from` then starts on a byte
+/// boundary (`from·bits` is a multiple of 8), so the reader can start there.
+/// The SIMD scorer calls this with `from` = the dimensions it has already
+/// done, for the last `D % 16` dimensions that do not fill a register.
+///
+/// A fused multiply-add because the SIMD scorer uses one (it is one
+/// instruction there instead of two), and IEEE 754 defines its result
+/// exactly, so both produce the same bits. `c_i ≤ 255` is exact in f32.
+pub(crate) fn tier2_accumulate(q: &[f32], payload: &[u8], bits: u8, from: usize, acc: &mut [f32; TIER2_CHAINS]) {
+    debug_assert!(from % TIER2_CHAINS == 0 && from <= q.len());
+    let codes = CodeReader::new(&payload[from * bits as usize / 8..], bits);
+    for (i, (&x, code)) in q[from..].iter().zip(codes).enumerate() {
+        // `from` is a multiple of 16, so `i % 16` is the dimension's chain.
+        let chain = &mut acc[i % TIER2_CHAINS];
+        *chain = x.mul_add(code as f32, *chain);
+    }
+}
+
+/// The last three lines of [`tier2_score`]'s definition: fold the sixteen
+/// sums into one and apply the record's range. Shared by the scalar and the
+/// SIMD scorer, so this part of the arithmetic cannot differ between them.
+#[inline]
+pub(crate) fn tier2_finish(acc: &[f32; TIER2_CHAINS], q_sum: f32, bits: u8, rec: &[u8]) -> f32 {
     let (lo, step) = tier2_range(rec, bits);
-    // Four running sums, used round-robin: independent chains, as in `dot`.
+    let lane = |l: usize| (acc[l] + acc[4 + l]) + (acc[8 + l] + acc[12 + l]);
+    lo * q_sum + step * ((lane(0) + lane(1)) + (lane(2) + lane(3)))
+}
+
+/// The tier-2 score as B2 to B4 computed it: four running sums used
+/// round-robin, a separate multiply and add. The same formula as
+/// [`tier2_score`] in another order of additions, so the two differ by float
+/// rounding only (a few units in the last place of the score).
+///
+/// Nothing on the query path calls this. It is kept as a measuring stick for
+/// B4b: the "before" row of `kernelbench tier2`, and the check in
+/// `bench ivft` that changing the order of additions changed no ranking.
+pub fn tier2_score_b4(q: &[f32], q_sum: f32, bits: u8, rec: &[u8]) -> f32 {
+    assert_eq!(rec.len(), tier2_record_bytes(q.len(), bits), "tier-2 record has the wrong size");
+    let (lo, step) = tier2_range(rec, bits);
     let mut acc = [0f32; 4];
     for (i, (&x, code)) in q.iter().zip(CodeReader::new(&rec[4..], bits)).enumerate() {
         acc[i & 3] += x * code as f32;
@@ -1017,6 +1085,11 @@ mod tests {
             let q_sum: f32 = q.iter().sum();
             let (got, want) = (tier2_score(&q, q_sum, bits, &rec), dot(&back, &q));
             prop_assert!((got - want).abs() < 1e-3, "{bits} bits: got {got}, want {want}");
+            // The B4 order of additions is the same number up to rounding.
+            // |score| ≤ 256 here; 1e-4 is about 4 ulp at that size and far
+            // more at the usual one.
+            let b4 = tier2_score_b4(&q, q_sum, bits, &rec);
+            prop_assert!((got - b4).abs() <= 1e-4, "{bits} bits: got {got}, B4 order {b4}");
         }
 
         /// One more bit roughly halves the step: the grid of the same vector

@@ -1,6 +1,7 @@
 //! Microbenchmark of the tier-1 scan kernel (PLAN §2.4, milestone B3).
 //!
-//!   cargo run --release --bin kernelbench
+//!   cargo run --release --bin kernelbench            # everything
+//!   cargo run --release --bin kernelbench -- tier2   # only the tier-2 tables
 //!
 //! One thread, synthetic data, D = 256 (32-byte codes, 1 KB blocks), lists of
 //! 1,024 codes = 32 full blocks. Lists are whole blocks on purpose: every
@@ -36,11 +37,19 @@
 //!   have piled up; one preallocated buffer, and the final selection down
 //!   to k′ is inside the timed region).
 //!
-//! **Rerank prefetch (B4).** A third table times the tier-2 rerank loop on
-//! synthetic 6-bit records (196 B): 500 records at random ids per query,
-//! with the record `d` candidates ahead prefetched, for `d` = 0 (off), 4, 8
-//! and 16. Two sizes: 100,000 records (20 MB, the size of dbpedia-100k's
-//! tier 2) and 2,000,000 records (392 MB, far beyond every cache).
+//! **Tier 2 (B4b; `kernelbench tier2` runs only this part).** Two more
+//! tables time the rerank loop on synthetic tier-2 records, 500 per
+//! simulated query.
+//!
+//! - *Scorer*: ns per record for every width (4, 5, 6, 8 bits) and every
+//!   scorer (B4's scalar order as the "before", the scalar reference, and
+//!   the SIMD scorer), in three settings: 64 records that stay in L1 (the
+//!   arithmetic alone), and random records out of 2,000,000 (264 to 520 MB,
+//!   far beyond every cache) without and with the record 8 candidates ahead
+//!   prefetched.
+//! - *Prefetch distance*: the detected scorer, 6-bit and 8-bit, with the
+//!   record `d` candidates ahead prefetched, `d` = 0 (off) to 64. Two sizes:
+//!   100,000 records (the size of dbpedia-100k's tier 2) and 2,000,000.
 //!
 //! **Roofline.** For the DRAM case the same 131 MB are also just *read*
 //! (a wrapping sum of 64-bit words): the single-stream bandwidth of this core
@@ -66,7 +75,8 @@ use onebit::ivf::SplitMix64;
 use onebit::collect::{Collector, Sink};
 use onebit::kernel::{self, Kernel, LutF32, LutU8};
 use onebit::quant;
-use onebit::search::prefetch_read;
+use onebit::search::{PREFETCH_AHEAD, prefetch_read};
+use onebit::tier2::Tier2Scorer;
 use onebit::topk::{Hit, TopK};
 use std::fs::OpenOptions;
 use std::hint::black_box;
@@ -298,6 +308,9 @@ fn main() -> std::io::Result<()> {
     };
     let lut = LutU8::new(&q);
     let sha = git_sha();
+    if std::env::args().nth(1).as_deref() == Some("tier2") {
+        return tier2_tables(&q, &mut rng, &sha);
+    }
     let mut rows = Vec::new();
 
     // ---- Table build: once per query, so in ns rather than codes/s.
@@ -506,18 +519,41 @@ fn main() -> std::io::Result<()> {
     report(&rows, ghz, &sha)?;
     drop(big);
 
-    rerank_prefetch(&q, &mut rng, &sha)
+    tier2_tables(&q, &mut rng, &sha)
 }
 
-/// Tier-2 bit width of the prefetch table (the width that passes B4's exit).
-const RERANK_BITS: u8 = 6;
 /// Simulated queries per timed run, each reranking `KPRIME` candidates.
 const RERANK_QUERIES: usize = 200;
+/// Records of the in-cache case: 64 × 132..260 B = 8..17 KB, inside L1.
+const CACHED_RECORDS: usize = 64;
+/// Records of the DRAM case: 264 MB (4-bit) to 520 MB (8-bit); 1.5 GB for
+/// the four widths, which are all held at once so their rows can take turns.
+const DRAM_RECORDS: usize = 2_000_000;
 
-/// The rerank loop of `search.rs` on synthetic tier-2 records, with the
+/// `n` synthetic tier-2 records: a real header (lo, hi) so the scores are
+/// ordinary numbers, and a payload of random bits, which is what a b-bit
+/// code of noise looks like.
+fn synthetic_records(n: usize, bits: u8, rng: &mut SplitMix64) -> Vec<u8> {
+    let record_bytes = quant::tier2_record_bytes(DIM, bits);
+    let mut header = vec![0u8; record_bytes];
+    let v: Vec<f32> = (0..DIM).map(|_| 0.1 * rng.next_f32_signed()).collect();
+    quant::tier2_encode(&v, bits, &mut header);
+    let mut records = vec![0u8; n * record_bytes];
+    for word in records.chunks_exact_mut(8) {
+        word.copy_from_slice(&rng.next_u64().to_le_bytes());
+    }
+    for rec in records.chunks_exact_mut(record_bytes) {
+        rec[..4].copy_from_slice(&header[..4]);
+    }
+    records
+}
+
+/// The rerank loop of `search.rs` on synthetic tier-2 records: score the
+/// records at `ids` with `score`, `KPRIME` per simulated query, with the
 /// record `ahead` candidates further on prefetched (0 = no prefetch).
 /// Returns the sum of the scores so the work cannot be optimised away.
-fn rerank_pass(q: &[f32], q_sum: f32, records: &[u8], record_bytes: usize, ids: &[u32], ahead: usize) -> f32 {
+#[inline(always)]
+fn rerank_pass(records: &[u8], record_bytes: usize, ids: &[u32], ahead: usize, score: impl Fn(&[u8]) -> f32) -> f32 {
     let record = |id: u32| &records[id as usize * record_bytes..(id as usize + 1) * record_bytes];
     let mut sum = 0f32;
     for candidates in ids.chunks_exact(KPRIME) {
@@ -527,67 +563,180 @@ fn rerank_pass(q: &[f32], q_sum: f32, records: &[u8], record_bytes: usize, ids: 
                     prefetch_read(record(next));
                 }
             }
-            sum += quant::tier2_score(q, q_sum, RERANK_BITS, record(id));
+            sum += score(record(id));
         }
     }
     sum
 }
 
-fn rerank_prefetch(q: &[f32], rng: &mut SplitMix64, sha: &str) -> std::io::Result<()> {
-    let record_bytes = quant::tier2_record_bytes(DIM, RERANK_BITS);
-    let q_sum: f32 = q.iter().sum();
-    // A real record header (lo, hi) so the scores are ordinary numbers; the
-    // payload is random bits, which is what a 6-bit code of noise looks like.
-    let mut header = vec![0u8; record_bytes];
-    let v: Vec<f32> = (0..DIM).map(|_| 0.1 * rng.next_f32_signed()).collect();
-    quant::tier2_encode(&v, RERANK_BITS, &mut header);
+/// What scores a record in a row of the tier-2 tables.
+#[derive(Clone, Copy)]
+enum How {
+    /// B2 to B4's scalar scorer (four chains): the "before".
+    B4,
+    /// A scorer of `tier2.rs`: the scalar reference or a SIMD one.
+    Scorer(Tier2Scorer),
+}
 
-    println!(
-        "\nrerank prefetch: {KPRIME} tier-2 records ({RERANK_BITS}-bit, {record_bytes} B) at random ids per query, {RERANK_QUERIES} queries per run"
-    );
-    println!("{:<28} {:>6} | {:>14} {:>14} | {:>12}", "tier 2", "ahead", "us per rerank", "(best)", "ns per record");
-    for (label, n) in [("100k records (20 MB)", 100_000usize), ("2M records (392 MB)", 2_000_000)] {
-        let mut records = vec![0u8; n * record_bytes];
-        for word in records.chunks_exact_mut(8) {
-            word.copy_from_slice(&rng.next_u64().to_le_bytes());
+impl How {
+    fn name(self) -> String {
+        match self {
+            How::B4 => "scalar, B4 order (before)".to_string(),
+            How::Scorer(s) if s == Tier2Scorer::SCALAR => "scalar reference".to_string(),
+            How::Scorer(s) => s.name().to_string(),
         }
-        for rec in records.chunks_exact_mut(record_bytes) {
-            rec[..4].copy_from_slice(&header[..4]);
+    }
+
+    fn pass(self, q: &[f32], q_sum: f32, bits: u8, records: &[u8], ids: &[u32], ahead: usize) -> f32 {
+        let record_bytes = quant::tier2_record_bytes(DIM, bits);
+        match self {
+            How::B4 => rerank_pass(records, record_bytes, ids, ahead, |rec| quant::tier2_score_b4(q, q_sum, bits, rec)),
+            How::Scorer(s) => rerank_pass(records, record_bytes, ids, ahead, |rec| s.score(q, q_sum, bits, rec)),
         }
-        let ids: Vec<u32> = (0..RERANK_QUERIES * KPRIME).map(|_| rng.below(n) as u32).collect();
-        // The settings take turns, run by run, so that a clock step or a
-        // noisy neighbour hits all of them alike (unlike `time`, which
-        // finishes one row before starting the next).
-        let settings = [0usize, 4, 8, 16];
-        let mut secs = vec![Vec::with_capacity(RUNS); settings.len()];
-        for run in 0..=RUNS {
-            for (i, &ahead) in settings.iter().enumerate() {
-                let t = Instant::now();
-                black_box(rerank_pass(black_box(q), q_sum, black_box(&records), record_bytes, black_box(&ids), ahead));
-                if run > 0 {
-                    // Run 0 is the warm-up.
-                    secs[i].push(t.elapsed().as_secs_f64());
-                }
+    }
+}
+
+/// Time `cases` (closures that each run one pass) in turns, run by run, so
+/// that a clock step or a noisy neighbour hits all of them alike (unlike
+/// `time`, which finishes one row before starting the next). Run 0 is the
+/// warm-up. Returns (median, best) seconds per case.
+fn time_in_turns(cases: &mut [Box<dyn FnMut() + '_>]) -> Vec<(f64, f64)> {
+    let mut secs = vec![Vec::with_capacity(RUNS); cases.len()];
+    for run in 0..=RUNS {
+        for (i, case) in cases.iter_mut().enumerate() {
+            let t = Instant::now();
+            case();
+            if run > 0 {
+                secs[i].push(t.elapsed().as_secs_f64());
             }
         }
-        for (i, &ahead) in settings.iter().enumerate() {
-            secs[i].sort_by(f64::total_cmp);
-            let (median, best) = (secs[i][RUNS / 2], secs[i][0]);
-            let per_rerank = |secs: f64| secs / RERANK_QUERIES as f64 * 1e6;
+    }
+    secs.into_iter()
+        .map(|mut s| {
+            s.sort_by(f64::total_cmp);
+            (s[RUNS / 2], s[0])
+        })
+        .collect()
+}
+
+/// The two tier-2 tables (B4b).
+///
+/// 1. **ns per record, by width and scorer**, in three settings: 64 records
+///    that stay in L1 (the arithmetic alone), and 500 random records per
+///    query out of 2 M (264 to 520 MB), without and with the record 8
+///    candidates ahead prefetched (what the rerank pays when every record is
+///    a cache miss).
+/// 2. **Prefetch distance** with the detected scorer, 6-bit and 8-bit, on
+///    100,000 records (the size of dbpedia-100k's tier 2) and on 2 M.
+fn tier2_tables(q: &[f32], rng: &mut SplitMix64, sha: &str) -> std::io::Result<()> {
+    let q_sum: f32 = q.iter().sum();
+    let per_record = |secs: f64| secs / (RERANK_QUERIES * KPRIME) as f64 * 1e9;
+    let random_ids = |n: usize, rng: &mut SplitMix64| -> Vec<u32> { (0..RERANK_QUERIES * KPRIME).map(|_| rng.below(n) as u32).collect() };
+    let mut hows = vec![How::B4];
+    hows.extend(Tier2Scorer::available().into_iter().map(How::Scorer));
+
+    println!(
+        "\ntier-2 scorer: ns per record, D = {DIM}; {} records per run; median (best) of {RUNS} runs taken in turns",
+        RERANK_QUERIES * KPRIME
+    );
+    println!(
+        "{:>5} {:>5} {:<26} | {:>17} | {:>19} {:>19}",
+        "bits", "bytes", "scorer", "64 records (L1)", "2M random, no pf", "2M random, pf 8"
+    );
+    // All widths, scorers and settings take turns run by run, so the rows can
+    // be compared with each other even when the machine changes speed.
+    let cached_ids: Vec<u32> = (0..RERANK_QUERIES * KPRIME).map(|i| (i % CACHED_RECORDS) as u32).collect();
+    let big_ids = random_ids(DRAM_RECORDS, rng);
+    let data: Vec<(u8, Vec<u8>, Vec<u8>)> = quant::TIER2_BITS
+        .iter()
+        .map(|&bits| (bits, synthetic_records(CACHED_RECORDS, bits, rng), synthetic_records(DRAM_RECORDS, bits, rng)))
+        .collect();
+    let mut cases: Vec<Box<dyn FnMut() + '_>> = Vec::new();
+    for (bits, cached, big) in &data {
+        // Three settings per scorer.
+        let settings: [(&[u8], &[u32], usize); 3] = [(cached, &cached_ids, 0), (big, &big_ids, 0), (big, &big_ids, PREFETCH_AHEAD)];
+        for &how in &hows {
+            for (records, ids, ahead) in settings {
+                cases.push(Box::new(move || {
+                    black_box(how.pass(black_box(q), q_sum, *bits, black_box(records), black_box(ids), ahead));
+                }));
+            }
+        }
+    }
+    let secs = time_in_turns(&mut cases);
+    drop(cases);
+    for (t, (bits, _, _)) in data.iter().enumerate() {
+        let record_bytes = quant::tier2_record_bytes(DIM, *bits);
+        for (h, how) in hows.iter().enumerate() {
+            let at = 3 * (t * hows.len() + h);
+            let ns: Vec<(f64, f64)> = secs[at..at + 3].iter().map(|&(m, b)| (per_record(m), per_record(b))).collect();
             println!(
-                "{label:<28} {ahead:>6} | {:>14.1} {:>14.1} | {:>12.1}",
-                per_rerank(median),
-                per_rerank(best),
-                median / (RERANK_QUERIES * KPRIME) as f64 * 1e9
+                "{bits:>5} {record_bytes:>5} {:<26} | {:>8.1} ({:>6.1}) | {:>10.1} ({:>6.1}) {:>10.1} ({:>6.1})",
+                how.name(),
+                ns[0].0,
+                ns[0].1,
+                ns[1].0,
+                ns[1].1,
+                ns[2].0,
+                ns[2].1
             );
             append_result(
                 &format!(
-                    r#""case":"rerank","what":"tier-2 rerank, prefetch ahead","records":{n},"record_bytes":{record_bytes},"tier2_bits":{RERANK_BITS},"kprime":{KPRIME},"prefetch_ahead":{ahead},"rerank_us_median":{:.2},"rerank_us_best":{:.2}"#,
-                    per_rerank(median),
-                    per_rerank(best)
+                    r#""case":"tier2","what":"tier-2 scorer, ns per record","scorer":"{}","tier2_bits":{bits},"record_bytes":{record_bytes},"records_per_run":{},"cached_records":{CACHED_RECORDS},"dram_records":{DRAM_RECORDS},"prefetch_ahead":{PREFETCH_AHEAD},"ns_cached_median":{:.2},"ns_cached_best":{:.2},"ns_dram_median":{:.2},"ns_dram_best":{:.2},"ns_dram_prefetch_median":{:.2},"ns_dram_prefetch_best":{:.2}"#,
+                    how.name(),
+                    RERANK_QUERIES * KPRIME,
+                    ns[0].0,
+                    ns[0].1,
+                    ns[1].0,
+                    ns[1].1,
+                    ns[2].0,
+                    ns[2].1
                 ),
                 sha,
             )?;
+        }
+    }
+    drop(data);
+
+    let scorer = Tier2Scorer::detect();
+    println!(
+        "\nrerank prefetch distance: {KPRIME} tier-2 records at random ids per query, {RERANK_QUERIES} queries per run, {} scorer",
+        scorer.name()
+    );
+    println!("{:>5} {:<28} {:>6} | {:>14} {:>14} | {:>12}", "bits", "tier 2", "ahead", "us per rerank", "(best)", "ns per record");
+    for bits in [6u8, 8] {
+        let record_bytes = quant::tier2_record_bytes(DIM, bits);
+        for n in [100_000usize, DRAM_RECORDS] {
+            let label = format!("{}k records ({} MB)", n / 1000, n * record_bytes / 1_000_000);
+            let records = synthetic_records(n, bits, rng);
+            let ids = random_ids(n, rng);
+            let (records, ids) = (&records, &ids);
+            let distances = [0usize, 2, 4, 8, 16, 32, 64];
+            let mut cases: Vec<Box<dyn FnMut()>> = Vec::new();
+            for ahead in distances {
+                cases.push(Box::new(move || {
+                    black_box(How::Scorer(scorer).pass(black_box(q), q_sum, bits, black_box(records), black_box(ids), ahead));
+                }));
+            }
+            let secs = time_in_turns(&mut cases);
+            for (&ahead, &(median, best)) in distances.iter().zip(&secs) {
+                let per_rerank = |secs: f64| secs / RERANK_QUERIES as f64 * 1e6;
+                println!(
+                    "{bits:>5} {label:<28} {ahead:>6} | {:>14.1} {:>14.1} | {:>12.1}",
+                    per_rerank(median),
+                    per_rerank(best),
+                    per_record(median)
+                );
+                append_result(
+                    &format!(
+                        r#""case":"rerank","what":"tier-2 rerank, prefetch ahead","scorer":"{}","records":{n},"record_bytes":{record_bytes},"tier2_bits":{bits},"kprime":{KPRIME},"prefetch_ahead":{ahead},"rerank_us_median":{:.2},"rerank_us_best":{:.2}"#,
+                        scorer.name(),
+                        per_rerank(median),
+                        per_rerank(best)
+                    ),
+                    sha,
+                )?;
+            }
         }
     }
     Ok(())

@@ -16,7 +16,8 @@
 //!                  the best k′ candidates                         (crate::collect)
 //!   rerank         (dedup by id, when replication is on;) re-score the
 //!                  k′ candidates with the b-bit tier-2 record (or exact
-//!                  rows, or not at all), prefetching ahead; return the
+//!                  rows, or not at all), sixteen dimensions per step
+//!                  (crate::tier2), prefetching ahead; return the
 //!                  best k                                         (Searcher::search)
 //! ```
 //!
@@ -64,6 +65,7 @@ use crate::io::Rows;
 use crate::ivf::{Ivf, QueryStats};
 use crate::kernel::{self, Kernel, LutF32, LutU8};
 use crate::quant::{self, Encoder, QueryMode, Reference, Rotation, Scale};
+use crate::tier2::Tier2Scorer;
 use crate::topk::Hit;
 use half::f16;
 use rayon::prelude::*;
@@ -169,6 +171,11 @@ pub struct Codes {
     /// Tier-2 records **by id**: vector `id` owns bytes
     /// `id·tier2_bytes..(id+1)·tier2_bytes`. Empty when tier 2 was skipped.
     pub tier2: Vec<u8>,
+    /// What scores a tier-2 record in the rerank. [`Codes::encode`] picks
+    /// the fastest scorer the CPU has. Every scorer returns the same bits
+    /// ([`crate::tier2`]), so setting this to [`Tier2Scorer::SCALAR`] changes
+    /// the rerank's time and nothing else.
+    pub tier2_scorer: Tier2Scorer,
     /// [`Ivf::fingerprint`] of the partition these codes were encoded for.
     /// Position `j` of `tier1` only means something together with that
     /// index's `ids` and `offsets`; checked on every query (`Codes::check_pairing`).
@@ -330,6 +337,7 @@ impl Codes {
             rotation,
             tier2_bytes,
             tier2,
+            tier2_scorer: Tier2Scorer::detect(),
             partition: ivf.fingerprint,
         }
     }
@@ -520,10 +528,11 @@ impl Ivf {
 // ---------------------------------------------------------------------------
 
 /// Tier-2 records fetched ahead of the one being scored, by default (PLAN
-/// §2.5 says 8). Measured (docs/engine/search.md §8, provisional): with
-/// prefetch the rerank of 500 6-bit records took about 12% less time on
-/// dbpedia-100k (19 MB of tier 2) and about 30% less on 392 MB of synthetic
-/// records; distances 4, 8 and 16 were indistinguishable.
+/// §2.5 says 8). Measured (docs/engine/search.md §8, provisional), with the
+/// SIMD scorer of B4b: prefetch halves the rerank of 500 6-bit records on
+/// dbpedia-100k (19 MB of tier 2) and cuts it to a third on 392 MB of
+/// synthetic records. 8 is the best distance there; 2 is too short (a
+/// record is scored in 25 to 40 ns, a miss takes about 100) and 64 too long.
 pub const PREFETCH_AHEAD: usize = 8;
 
 /// What one query asks for. Small and `Copy`: a caller keeps one and changes
@@ -1001,7 +1010,7 @@ impl<'a> Searcher<'a> {
             Rerank::None => hits.extend_from_slice(&candidates[..k]),
             Rerank::Tier2 => {
                 let kind = codes.params.tier2.expect("these codes were built without tier 2");
-                let bits = codes.params.tier2_bits;
+                let (bits, scorer) = (codes.params.tier2_bits, codes.tier2_scorer);
                 // Σ q_i, the query-only half of the decode-free score.
                 let q_sum: f32 = q.iter().sum();
                 for (i, c) in candidates.iter().enumerate() {
@@ -1018,7 +1027,7 @@ impl<'a> Searcher<'a> {
                             }
                         }
                     }
-                    let mut score = quant::tier2_score(q, q_sum, bits, codes.tier2_record(c.id));
+                    let mut score = scorer.score(q, q_sum, bits, codes.tier2_record(c.id));
                     if kind == Tier2Kind::Residual {
                         // The record encodes x − anchor of the vector's own
                         // list: add ⟨q, anchor⟩ back. Usually the scan has
@@ -1373,6 +1382,33 @@ mod tests {
                     assert_eq!(codes.scan(&ivf, q, 5, 40, &mut st), few_scalar, "{name}, {}", kernel.name());
                 }
                 codes.tier1_scan = default;
+            }
+        }
+    }
+
+    #[test]
+    fn every_tier2_scorer_returns_the_same_hits() {
+        // The whole pipeline with the scalar tier-2 scorer and with every
+        // SIMD scorer the CPU has: the same ids and the same score bits, at
+        // every width, for both tier-2 variants.
+        let (base, queries, ivf) = fixture();
+        for kind in [Tier2Kind::Direct, Tier2Kind::Residual] {
+            for width in quant::TIER2_BITS {
+                let params = CodeParams { tier2: Some(kind), tier2_bits: width, ..CodeParams::default() };
+                let mut codes = Codes::encode(&ivf, &base, &params);
+                assert_eq!(codes.tier2_scorer, Tier2Scorer::detect(), "the fastest scorer should be the default");
+                let mut st = QueryStats::default();
+                for qi in 0..queries.len() {
+                    let q = queries.row(qi);
+                    codes.tier2_scorer = Tier2Scorer::SCALAR;
+                    let want = codes.search(&ivf, q, 30, 6, 200, &Rerank::Tier2, &mut st);
+                    assert_eq!((want.len(), st.tier2_reads), (30, 200));
+                    for scorer in Tier2Scorer::available() {
+                        codes.tier2_scorer = scorer;
+                        let got = codes.search(&ivf, q, 30, 6, 200, &Rerank::Tier2, &mut st);
+                        assert_eq!(bits(&got), bits(&want), "{kind:?} {width}-bit, {}, query {qi}", scorer.name());
+                    }
+                }
             }
         }
     }

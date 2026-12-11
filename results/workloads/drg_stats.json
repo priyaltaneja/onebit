@@ -1,0 +1,253 @@
+{
+  "source": "seeded sample of the DRG log; see data/workloads/drg/sample.meta.json",
+  "sample": {
+    "seed": 0,
+    "multi_sessions": 50000,
+    "single_sessions": 45994,
+    "single_share_of_log": 0.479132988106926,
+    "steps": 345113,
+    "distinct_queries": 246812,
+    "sampling": "uniform without replacement within each of {len == 1, len >= 2}; no length cap"
+  },
+  "embedding": "Snowflake/snowflake-arctic-embed-m-v1.5, query prefix, first 256 dims renormalised (f16 on disk)",
+  "sessions": {
+    "sessions": 95994,
+    "queries": 345113,
+    "single_query_share": 0.479134112548701,
+    "mean_len": 3.595151780319603,
+    "multi_mean_len": 5.98238,
+    "multi_len_percentiles": {
+      "p50": 4.0,
+      "p75": 6.0,
+      "p90": 10.0,
+      "p95": 16.0,
+      "p99": 37.0,
+      "p99.9": 130.0,
+      "p100": 640.0
+    },
+    "multi_share_len_le_10": 0.90112,
+    "len_hist_all_sessions": {
+      "1": 0.479134112548701,
+      "2": 0.1512073671271121,
+      "3": 0.08685959539137862,
+      "4": 0.07272329520595038,
+      "5": 0.06593120403358543,
+      "6-7": 0.04499239535804321,
+      "8-10": 0.04764881138404484,
+      "11-20": 0.034814675917244825,
+      "21-50": 0.013927953830447736,
+      "51+": 0.0027605892034918847
+    }
+  },
+  "gaps": {
+    "n": 249119,
+    "resolution": "whole seconds (time_offset is an integer)",
+    "mean_s": 24.15931743463967,
+    "percentiles_s": {
+      "p10": 0.0,
+      "p25": 1.0,
+      "p50": 5.0,
+      "p75": 25.0,
+      "p90": 60.0,
+      "p95": 94.0,
+      "p99": 289.0
+    },
+    "share_eq_0s": 0.18956803776508416,
+    "share_le_10s": 0.6006246010942562,
+    "share_lt_60s": 0.8996985376466669,
+    "share_ge_300s": 0.009493454935191615
+  },
+  "same_second_runs": {
+    "what": "maximal runs of consecutive steps of one session with the same integer time_offset",
+    "runs": 297888,
+    "mean_width": 1.158532737136105,
+    "query_weighted_mean_width": 1.4664327336263774,
+    "share_of_runs_by_width": {
+      "1": 0.9002175314212053,
+      "2": 0.0668640562896122,
+      "3-4": 0.02851407240305081,
+      "5-8": 0.0040250026855731015,
+      "9-16": 0.0003558384359222258,
+      "17-32": 2.34987646363734e-05,
+      "33+": 0.0
+    },
+    "share_of_queries_in_runs_wider_than_1": 0.2229675497590644,
+    "width_percentiles": {
+      "p50": 1.0,
+      "p90": 1.0,
+      "p99": 4.0,
+      "p99.9": 8.0,
+      "p100": 20.0
+    }
+  },
+  "transitions": {
+    "n": 249119,
+    "n_in_sessions_len_2_10": 137442,
+    "cos256_mean": 0.79191650493582,
+    "cos256_percentiles": {
+      "p5": 0.34166635870933537,
+      "p10": 0.44819593429565435,
+      "p25": 0.6633764207363129,
+      "p50": 0.8605716228485107,
+      "p75": 0.9819091558456421,
+      "p90": 1.0,
+      "p95": 1.0000001192092896
+    },
+    "cos256_hist": {
+      "<0.20": 0.007835612699151812,
+      "0.20-0.25": 0.010107619250237837,
+      "0.25-0.30": 0.015671225398303623,
+      "0.30-0.35": 0.019886078540777702,
+      "0.35-0.40": 0.022663867468960618,
+      "0.40-0.45": 0.02473516672754788,
+      "0.45-0.50": 0.026938932799184325,
+      "0.50-0.55": 0.03131836592150739,
+      "0.55-0.60": 0.035621530272680925,
+      "0.60-0.65": 0.04232916798798968,
+      "0.65-0.70": 0.049931960227842916,
+      "0.70-0.75": 0.05882329328553824,
+      "0.75-0.80": 0.06579185048109538,
+      "0.80-0.85": 0.07213420092405637,
+      "0.85-0.90": 0.08121018469085056,
+      "0.90-0.95": 0.10136521100357661,
+      "0.95-0.999": 0.1371071656517568,
+      ">=0.999": 0.19652856666894136
+    },
+    "random_pair_cos256": {
+      "mean": 0.16238842904567719,
+      "p50": 0.15517693012952805,
+      "p95": 0.3111398518085479,
+      "p99": 0.40681640982627876,
+      "p99.9": 0.5538237641453819
+    },
+    "near_duplicate": {
+      "exact_text": 0.18818717159269266,
+      "normalised_text (casefold, whitespace)": 0.19537249266414847,
+      "cos256_ge_0.99": 0.22606063768720971,
+      "cos256_ge_0.95": 0.33363573232069815,
+      "cos256_ge_0.90": 0.43500094332427475,
+      "cos256_ge_0.95_excluding_exact": 0.1454485607280055,
+      "exact_text_in_sessions_len_2_10": 0.18535091165728088,
+      "cos256_ge_0.95_in_sessions_len_2_10": 0.3397287583125973
+    },
+    "step_repeats_any_earlier_query_of_its_session (exact text)": 0.30251405954583954
+  },
+  "bands": {
+    "method": "rank matching against the paper's label shares, on transitions in sessions of length 2..10; specialization and generalization are merged (their similarity distributions overlap)",
+    "repetition": {
+      "cos_min": 0.9571672677993774,
+      "cos_max": 1.0,
+      "exact_threshold": 0.999,
+      "exact_share": 0.6075946502523253
+    },
+    "n_sub_bins": 4,
+    "sub_bin_edges": {
+      "repetition": [
+        0.9571672677993774,
+        0.9695563167333603,
+        0.980285108089447,
+        0.9899800419807434,
+        0.999
+      ],
+      "specialization": [
+        0.7739549632072448,
+        0.8340393304824829,
+        0.8840864896774292,
+        0.9243604242801666,
+        0.9571672677993774
+      ],
+      "exploration": [
+        0.3212181478738785,
+        0.48223596811294556,
+        0.6090373992919922,
+        0.7018265128135681,
+        0.7739549632072448
+      ]
+    },
+    "specialization": {
+      "cos_min": 0.7739549632072448,
+      "cos_max": 0.9571672677993774
+    },
+    "exploration": {
+      "cos_min": 0.3212181478738785,
+      "cos_max": 0.7739549632072448,
+      "note": "lower edge = 5th percentile of all transitions"
+    },
+    "mixture": {
+      "repetition": 0.3215,
+      "specialization": 0.30779999999999996,
+      "exploration": 0.3707
+    },
+    "per_band_len_2_10": {
+      "repetition": {
+        "share": 0.32151016428748125,
+        "mean_cos": 0.9919616961843918,
+        "median_cos": 1.0,
+        "median_gap_s": 7.0,
+        "exact_text_share": 0.5765009391477517
+      },
+      "specialization": {
+        "share": 0.30778801239795694,
+        "mean_cos": 0.8776565732943082,
+        "median_cos": 0.8840864896774292,
+        "median_gap_s": 9.0,
+        "exact_text_share": 0.0
+      },
+      "exploration": {
+        "share": 0.37070182331456175,
+        "mean_cos": 0.5413167948478886,
+        "median_cos": 0.57361900806427,
+        "median_gap_s": 16.0,
+        "exact_text_share": 0.0
+      }
+    },
+    "per_band_all_sessions": {
+      "repetition": {
+        "share": 0.3155600335582593,
+        "mean_cos": 0.9921849542549291,
+        "median_cos": 1.0,
+        "median_gap_s": 4.0,
+        "exact_text_share": 0.5963593344527554
+      },
+      "specialization": {
+        "share": 0.3076842794006077,
+        "mean_cos": 0.8750159849011657,
+        "median_cos": 0.8791796863079071,
+        "median_gap_s": 4.0,
+        "exact_text_share": 0.0
+      },
+      "exploration": {
+        "share": 0.37675568704113294,
+        "mean_cos": 0.5563125704693704,
+        "median_cos": 0.5915647745132446,
+        "median_gap_s": 9.0,
+        "exact_text_share": 0.0
+      }
+    }
+  },
+  "paper": {
+    "requests": 14440000.0,
+    "sessions": 3970000.0,
+    "single_query_share": 0.4777,
+    "mean_session_len": 3.6372795969773297,
+    "multi_share_len_le_10": 0.9,
+    "gap_share_le_10s": 0.5612,
+    "gap_share_lt_60s": 0.8921,
+    "transition_share": {
+      "specialization": 0.2176,
+      "generalization": 0.0902,
+      "exploration": 0.3707,
+      "repetition": 0.3215
+    },
+    "transition_mean_dense_sim_qwen3": {
+      "specialization": 0.7818,
+      "generalization": 0.8007,
+      "exploration": 0.5508,
+      "repetition": 0.967
+    },
+    "transition_median_gap_s": {
+      "exploration": 14.0,
+      "repetition": 6.0
+    }
+  }
+}

@@ -1,0 +1,113 @@
+{
+  "source": "cx-cmu/deepresearchgym-agentic-search-logs (CC-BY-4.0), whole file after cleaning",
+  "cleaning": {
+    "lines": 14358969,
+    "rows_parsed": 14338698,
+    "rows_kept": 14326259,
+    "rows_dropped_malformed": 20271,
+    "rows_dropped_broken_sessions": 12439
+  },
+  "sessions": {
+    "sessions": 3985597,
+    "queries": 14326259,
+    "single_query_share": 0.479132988106926,
+    "mean_len": 3.5945076735053743,
+    "multi_mean_len": 5.981132638973856,
+    "multi_len_percentiles": {
+      "p50": 4.0,
+      "p75": 6.0,
+      "p90": 10.0,
+      "p95": 16.0,
+      "p99": 37.0,
+      "p99.9": 147.0,
+      "p100": 884.0
+    },
+    "multi_share_len_le_10": 0.9023847211370514,
+    "len_hist_all_sessions": {
+      "1": 0.479132988106926,
+      "2": 0.15153488925247585,
+      "3": 0.08783502195530557,
+      "4": 0.07197817541512601,
+      "5": 0.06498474381629653,
+      "6-7": 0.04626182727455887,
+      "8-10": 0.04742777556285796,
+      "11-20": 0.03405186224297138,
+      "21-50": 0.013909584937965378,
+      "51+": 0.002883131435516436
+    }
+  },
+  "gaps": {
+    "n": 10340662,
+    "resolution": "whole seconds (time_offset is an integer)",
+    "mean_s": 24.0931309813627,
+    "percentiles_s": {
+      "p10": 0.0,
+      "p25": 1.0,
+      "p50": 5.0,
+      "p75": 25.0,
+      "p90": 59.0,
+      "p95": 93.0,
+      "p99": 294.0
+    },
+    "share_eq_0s": 0.19332563040934903,
+    "share_le_10s": 0.602638399746554,
+    "share_lt_60s": 0.9003918704624521,
+    "share_ge_300s": 0.009695607495922407
+  },
+  "same_second_runs": {
+    "what": "maximal runs of consecutive steps of one session with the same integer time_offset",
+    "runs": 12327144,
+    "mean_width": 1.1621717893455288,
+    "query_weighted_mean_width": 1.4874002347716875,
+    "share_of_runs_by_width": {
+      "1": 0.899892627197346,
+      "2": 0.06627601656961256,
+      "3-4": 0.028859888389394982,
+      "5-8": 0.004556692125929574,
+      "9-16": 0.000391737129054386,
+      "17-32": 2.24707361250911e-05,
+      "33+": 5.678525374571759e-07
+    },
+    "share_of_queries_in_runs_wider_than_1": 0.22568020025325522,
+    "width_percentiles": {
+      "p50": 1.0,
+      "p90": 2.0,
+      "p99": 4.0,
+      "p99.9": 8.0,
+      "p100": 59.0
+    }
+  },
+  "retrieval_depth_share": {
+    "5": 0.4398185876717711,
+    "1": 0.24445746792655362,
+    "10": 0.23240840473427152,
+    "3": 0.06160303258512917,
+    "100": 0.007506076778313166,
+    "20": 0.00511103422044792
+  },
+  "paper": {
+    "requests": 14440000.0,
+    "sessions": 3970000.0,
+    "single_query_share": 0.4777,
+    "mean_session_len": 3.6372795969773297,
+    "multi_share_len_le_10": 0.9,
+    "gap_share_le_10s": 0.5612,
+    "gap_share_lt_60s": 0.8921,
+    "transition_share": {
+      "specialization": 0.2176,
+      "generalization": 0.0902,
+      "exploration": 0.3707,
+      "repetition": 0.3215
+    },
+    "transition_mean_dense_sim_qwen3": {
+      "specialization": 0.7818,
+      "generalization": 0.8007,
+      "exploration": 0.5508,
+      "repetition": 0.967
+    },
+    "transition_median_gap_s": {
+      "exploration": 14.0,
+      "repetition": 6.0
+    }
+  }
+}

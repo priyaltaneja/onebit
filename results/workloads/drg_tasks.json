@@ -1,0 +1,44 @@
+{
+  "query_file": "data/workloads/drg/queries.{256,768}.f16",
+  "query_rows": 246812,
+  "drg": {
+    "file": "data/workloads/drg/tasks.jsonl",
+    "tasks": 95994,
+    "rounds": 345113,
+    "sub_queries": 345113,
+    "width": 1,
+    "rounds_per_task": {
+      "mean": 3.595151780319603,
+      "p50": 2.0,
+      "p90": 7.0,
+      "p99": 27.0,
+      "p100": 640.0
+    },
+    "think_ms": {
+      "n": 249119,
+      "median": 5000.0,
+      "mean": 24159.31743463967,
+      "p25": 1000.0,
+      "p75": 25000.0,
+      "p90": 60000.0,
+      "p99": 289000.0,
+      "share_zero": 0.18956803776508416
+    }
+  },
+  "drg-samesec": {
+    "file": "data/workloads/drg/tasks.samesec.jsonl",
+    "tasks": 95994,
+    "rounds": 297888,
+    "sub_queries": 345113,
+    "assumption": "steps logged in the same second were issued in parallel; an upper bound on native width",
+    "round_width": {
+      "mean": 1.158532737136105,
+      "share_width_1": 0.9002175314212053,
+      "p50": 1.0,
+      "p90": 1.0,
+      "p99": 4.0,
+      "p99.9": 8.0,
+      "p100": 20.0
+    }
+  }
+}

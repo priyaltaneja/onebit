@@ -7,12 +7,13 @@
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfk <NLIST> [DIMS] [SLACK]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfs <NLIST> [DIMS] [SLACK]
+//!   cargo run --release --bin bench -- data/dbpedia100k ivft <NLIST> [DIMS] [SLACK]
 //!
 //! Expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
 //!
 //! - DIMS: Matryoshka-truncate base and queries to DIMS and renormalise.
 //!   Omitted, `full`, or equal to the stored dimension = no truncation.
-//! - SLACK (ivf, ivfq, ivfk, ivfs): capacity slack, default 1.2; `inf` = unconstrained.
+//! - SLACK (ivf, ivfq, ivfk, ivfs, ivft): capacity slack, default 1.2; `inf` = unconstrained.
 //! - ENCODERS (ivfq): `all` (default) or a comma-separated list of the preset
 //!   names in `quant::Encoder::PRESETS`, e.g. `residual,rabitq`.
 //!
@@ -30,9 +31,15 @@
 //! **The `ivfs` arm (B4)** runs the real query pipeline
 //! (`Searcher::search` with one reused `Scratch`: no allocation per query)
 //! and reports recall, robustness, work and the stage split over a grid of
-//! nprobe × k′ for 4-bit and 6-bit tier 2, the fixed budget against the
+//! nprobe × k′ for 4-, 6- and 8-bit tier 2, the fixed budget against the
 //! ε-rule at matched mean work, and the rerank with and without prefetch;
 //! see `bench_ivfs`. It needs the same-dimension truth file too.
+//!
+//! **The `ivft` arm (B4b)** checks and times the tier-2 scorer end to end:
+//! the pipeline with the scalar reference and with the SIMD scorer must
+//! return the same hits (ids and score bits) on every query, and recall must
+//! equal that of B4's order of additions; see `bench_ivft`. It needs the
+//! same-dimension truth file too.
 //!
 //! **Same work for every index.** Both arms fetch the top `K` = 50 per query,
 //! so their QPS columns are comparable; recall@10 is read off the first 10 of
@@ -68,6 +75,7 @@ use onebit::ivf::{Ivf, IvfParams, QueryStats};
 use onebit::quant::{self, Encoder};
 use onebit::kernel::{Kernel, LutU8};
 use onebit::search::{CodeParams, Codes, Rerank, Scratch, SearchParams, Searcher, Tier1Scan, Tier2Kind};
+use onebit::tier2::Tier2Scorer;
 use onebit::topk::Hit;
 use onebit::{flat, metrics};
 use std::collections::HashMap;
@@ -76,7 +84,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfs <NLIST> [DIMS] [SLACK]";
+const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfs <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivft <NLIST> [DIMS] [SLACK]";
 
 /// Hits fetched per query by every index.
 const K: usize = 50;
@@ -804,8 +812,10 @@ fn bench_ivfk(base: &Matrix, queries: &Matrix, gt_same: &[Vec<u32>], nlist: usiz
 /// nlist).
 const S_NPROBES: [usize; 7] = [8, 16, 24, 32, 48, 64, 100];
 const S_KPRIMES: [usize; 7] = [200, 300, 500, 750, 1000, 1500, 2000];
-/// Tier-2 widths compared (both residual).
-const S_BITS: [u8; 2] = [4, 6];
+/// Tier-2 widths compared (all residual). 8 was added in B4b.
+const S_BITS: [u8; 3] = [4, 6, 8];
+/// The width the budget and prefetch sweeps run at (as in B4).
+const S_MATCH_BITS: u8 = 6;
 /// B4's exit line: recall@50 against the same-dimension truth.
 const S_TARGET: f64 = 0.95;
 /// "Robustness-0.9@50": the share of queries whose own recall@50 is at
@@ -962,7 +972,7 @@ fn match_epsilon(routed: &[Vec<(f32, usize)>], scores: &[Vec<f32>], p_min: usize
 ///    search, so its recall@50 against the truth must be exactly 1. That
 ///    exercises the collector at its largest and ties the truth file to the
 ///    data.
-/// 1. **Grid.** nprobe × k′ for 4-bit and 6-bit tier 2: recall@10 and @50,
+/// 1. **Grid.** nprobe × k′ for 4-, 6- and 8-bit tier 2: recall@10 and @50,
 ///    Robustness-0.9@50, worst-1% recall, codes scanned, QPS, p50, p99 and
 ///    the mean stage split. Then, per width, the cheapest configuration
 ///    that reaches recall@50 ≥ 0.95 (or the statement that none does).
@@ -995,9 +1005,9 @@ fn bench_ivfs(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, sl
         Tier1Scan::Estimator => "f32 estimator",
     };
     println!(
-        "default encoder, residual tier 2 ({} / {} B per record), tier-1 scan: {scan_name}; hot {} B/vector",
-        tiers[0].1.tier2_bytes,
-        tiers[1].1.tier2_bytes,
+        "default encoder, residual tier 2 ({} B per record, {} scorer), tier-1 scan: {scan_name}; hot {} B/vector",
+        tiers.iter().map(|(_, c)| c.tier2_bytes.to_string()).collect::<Vec<_>>().join(" / "),
+        tiers[0].1.tier2_scorer.name(),
         tiers[0].1.hot_bytes_per_vector()
     );
 
@@ -1085,7 +1095,7 @@ fn bench_ivfs(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, sl
     }
 
     // ---- 2. Fixed vs ε-rule at matched mean codes ---------------------------------
-    let (match_bits, match_codes) = tiers.last().expect("two tiers");
+    let (match_bits, match_codes) = tiers.iter().find(|(bits, _)| *bits == S_MATCH_BITS).expect("S_MATCH_BITS is one of S_BITS");
     let searcher = Searcher::new(&ivf, match_codes);
     let mut scratch = Scratch::with_capacity(&searcher, S_MATCH_KPRIME, K);
     // Fit on the even-numbered queries, evaluate on the odd-numbered ones:
@@ -1188,6 +1198,248 @@ fn bench_ivfs(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, sl
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// B4b: the tier-2 scorer end to end
+// ---------------------------------------------------------------------------
+
+/// (nprobe, k′) of the `ivft` check: B4's two passing points for 6-bit
+/// tier 2 (least work, and fastest as measured), and two points where the
+/// `ivfs` grid shows recall@50 one hit away from B4's record (a tie that
+/// the new order of additions breaks the other way; see `bench_ivft`).
+const T_POINTS: [(usize, usize); 4] = [(32, 750), (48, 500), (16, 1000), (48, 300)];
+/// Timed passes over the query set per row; the rows take turns.
+const T_PASSES: usize = 11;
+/// Largest difference allowed between a tier-2 score and the same score in
+/// B4's order of additions. Both are sums of 256 f32 terms in different
+/// orders. The largest difference seen on dbpedia is 3.0e-7 (4-bit) on
+/// scores of 0.5 to 0.9, where one unit in the last place is 6e-8; this is
+/// about seven times that. Measured, not a proven bound: the worst case of
+/// the two orders' rounding errors is far looser (about 1e-5).
+const T_SCORE_TOL: f32 = 2e-6;
+
+/// B4b exit check: did vectorising the tier-2 scorer change any answer, and
+/// what did it buy end to end?
+///
+/// One partition, the default encoder, residual tier 2 at every width. Per
+/// width and per (nprobe, k′) of `T_POINTS`:
+///
+/// 1. **Scalar against SIMD.** The pipeline runs with `Tier2Scorer::SCALAR`
+///    and with every other scorer the CPU has. The top-50 of every query
+///    must be the same ids with the same score bits. Anything else exits
+///    with status 1.
+/// 2. **Against B4's order of additions.** B4b changed the order in which
+///    the reference adds its 256 terms (16 chains and a fused multiply-add,
+///    where B2 to B4 had 4 chains and a separate multiply and add), so
+///    scores move by float rounding, and two candidates whose scores tie to
+///    the last bits can swap. Here the same candidates are re-scored with
+///    `quant::tier2_score_b4` and ranked by the same rule. Required, or the
+///    run exits with status 1: every score within `T_SCORE_TOL` of its
+///    B4-order value, and the new top-50 is a correct top-50 of the B4-order
+///    scores up to that tolerance (nothing left out that beats the 50th by
+///    more than `2·T_SCORE_TOL`, no two hits out of order by more than
+///    that). Reported: how many queries have the same list, the same set and
+///    the same recall@10 and @50, and the largest score difference.
+/// 3. **Time.** `T_PASSES` passes per (width, point, scorer), all of them
+///    taking turns pass by pass: mean rerank time and QPS of the median
+///    pass and of the best pass. Provisional, like every time here.
+fn bench_ivft(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, slack: f64) -> std::io::Result<()> {
+    let ivf = match Ivf::build(base, &IvfParams { store_rows: false, ..IvfParams::new(nlist, slack) }) {
+        Ok(ivf) => ivf,
+        Err(e) => {
+            eprintln!("ivf build failed: {e}");
+            std::process::exit(2);
+        }
+    };
+    println!("{}", ivf.stats);
+    let sha = git_sha();
+    let nq = queries.len();
+    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    let scorers = Tier2Scorer::available();
+    let names: Vec<&str> = scorers.iter().map(|s| s.name()).collect();
+    println!("default encoder, residual tier 2; tier-2 scorers {names:?}; {nq} queries; {T_PASSES} timed passes per row, in turns");
+    println!(
+        "\n{:>4} {:>5} {:>6} {:>5} | {:>6} {:>6} {:>6} {:>7} | {:>8} {:>9} {:>9} {:>9} {:>7} | {:<6} {:>15} {:>15} {:>15}",
+        "bits", "bytes", "nprobe", "k'", "r@10", "r@50", "rob.9", "worst1%", "r@50 B4", "same list", "same set", "same rec.", "max dS", "scorer", "rerank us (best)", "ns/rec (best)", "QPS/core (best)"
+    );
+    let key_bits = |hits: &[Hit]| hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>();
+    let mut ok = true;
+    let mut tiers: Vec<Codes> = quant::TIER2_BITS
+        .iter()
+        .map(|&bits| Codes::encode(&ivf, base, &CodeParams { tier2_bits: bits, ..CodeParams::default() }))
+        .collect();
+
+    /// What steps 1 and 2 found at one (width, nprobe, k′).
+    struct Check {
+        tier: usize,
+        nprobe: usize,
+        kprime: usize,
+        identical: bool,
+        within_tolerance: bool,
+        same_list: usize,
+        same_set: usize,
+        same_recall: usize,
+        max_diff: f32,
+        b4_r10: f64,
+        b4_r50: f64,
+    }
+    let mut checks: Vec<Check> = Vec::new();
+    for (tier, codes) in tiers.iter_mut().enumerate() {
+        let bits = codes.params.tier2_bits;
+        for (nprobe, kprime) in T_POINTS {
+            let params = SearchParams::new(Budget::Fixed(nprobe), kprime, K);
+
+            // --- 1. Scalar against every other scorer: ids and score bits.
+            let mut reference: Vec<Vec<Hit>> = Vec::new();
+            let mut identical = true;
+            for &scorer in &scorers {
+                codes.tier2_scorer = scorer;
+                let searcher = Searcher::new(&ivf, codes);
+                let mut scratch = Scratch::new(&searcher);
+                let hits: Vec<Vec<Hit>> = (0..nq).map(|qi| searcher.search(queries.row(qi), &params, &mut scratch).to_vec()).collect();
+                if scorer == Tier2Scorer::SCALAR {
+                    reference = hits;
+                } else {
+                    let differ = (0..nq).filter(|&qi| key_bits(&hits[qi]) != key_bits(&reference[qi])).count();
+                    if differ > 0 {
+                        println!("FAIL: {bits}-bit, nprobe {nprobe}, k' {kprime}: {} differs from scalar on {differ} of {nq} queries", scorer.name());
+                        identical = false;
+                    }
+                }
+            }
+
+            // --- 2. The same candidates in B4's order of additions.
+            let (mut same_list, mut same_set, mut max_diff) = (0usize, 0usize, 0f32);
+            let mut within_tolerance = true;
+            let (mut new_r10, mut new_r50) = (Vec::with_capacity(nq), Vec::with_capacity(nq));
+            let (mut b4_r10, mut b4_r50) = (Vec::with_capacity(nq), Vec::with_capacity(nq));
+            let mut st = QueryStats::default();
+            for qi in 0..nq {
+                let q = queries.row(qi);
+                let q_sum: f32 = q.iter().sum();
+                let mut b4: Vec<Hit> = codes
+                    .scan(&ivf, q, nprobe, kprime, &mut st)
+                    .iter()
+                    .map(|c| {
+                        let anchor = flat::dot(ivf.anchors.row(ivf.list_of[c.id as usize] as usize), q);
+                        Hit { score: quant::tier2_score_b4(q, q_sum, bits, codes.tier2_record(c.id)) + anchor, id: c.id }
+                    })
+                    .collect();
+                // The pipeline's order: score descending, then id ascending.
+                b4.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                let b4_score: HashMap<u32, f32> = b4.iter().map(|h| (h.id, h.score)).collect();
+                b4.truncate(K);
+                let (new_ids, b4_ids) = (ids_of(&reference[qi]), ids_of(&b4));
+                same_list += (new_ids == b4_ids) as usize;
+                let (mut a, mut b) = (new_ids.clone(), b4_ids.clone());
+                a.sort_unstable();
+                b.sort_unstable();
+                same_set += (a == b) as usize;
+                // The new hits, with their scores in B4's order.
+                let in_b4_order: Vec<f32> = reference[qi].iter().map(|h| b4_score[&h.id]).collect();
+                for (h, &s) in reference[qi].iter().zip(&in_b4_order) {
+                    max_diff = max_diff.max((h.score - s).abs());
+                    within_tolerance &= (h.score - s).abs() <= T_SCORE_TOL;
+                }
+                // A correct top-K of the B4-order scores, up to the tolerance.
+                let kth = b4.last().map_or(f32::NEG_INFINITY, |h| h.score);
+                within_tolerance &= in_b4_order.iter().all(|&s| s >= kth - 2.0 * T_SCORE_TOL);
+                within_tolerance &= in_b4_order.windows(2).all(|w| w[0] >= w[1] - 2.0 * T_SCORE_TOL);
+                new_r10.push(metrics::recall_at_k(&new_ids, &gt[qi], 10));
+                new_r50.push(metrics::recall_at_k(&new_ids, &gt[qi], K));
+                b4_r10.push(metrics::recall_at_k(&b4_ids, &gt[qi], 10));
+                b4_r50.push(metrics::recall_at_k(&b4_ids, &gt[qi], K));
+            }
+            if !within_tolerance {
+                println!(
+                    "FAIL: {bits}-bit, nprobe {nprobe}, k' {kprime}: the top-{K} is not the B4-order top-{K} up to {T_SCORE_TOL:e} \
+                     (largest score difference {max_diff:e}; recall@{K} {:.5}, in B4's order {:.5})",
+                    mean(&new_r50),
+                    mean(&b4_r50)
+                );
+            }
+            ok &= identical && within_tolerance;
+            // Queries whose recall@10 and @50 are both unchanged.
+            let same_recall = (0..nq).filter(|&qi| new_r10[qi] == b4_r10[qi] && new_r50[qi] == b4_r50[qi]).count();
+            checks.push(Check {
+                tier,
+                nprobe,
+                kprime,
+                identical,
+                within_tolerance,
+                same_list,
+                same_set,
+                same_recall,
+                max_diff,
+                b4_r10: mean(&b4_r10),
+                b4_r50: mean(&b4_r50),
+            });
+        }
+    }
+
+    // --- 3. Time. Every (width, point, scorer) takes one turn per pass, so
+    // that a slow stretch of the machine hits all of them alike and the rows
+    // can be compared with each other.
+    let mut runs: Vec<Vec<Vec<PipelineRun>>> = checks.iter().map(|_| scorers.iter().map(|_| Vec::new()).collect()).collect();
+    for _ in 0..T_PASSES {
+        for (c, check) in checks.iter().enumerate() {
+            let params = SearchParams::new(Budget::Fixed(check.nprobe), check.kprime, K);
+            for (i, &scorer) in scorers.iter().enumerate() {
+                tiers[check.tier].tier2_scorer = scorer;
+                let searcher = Searcher::new(&ivf, &tiers[check.tier]);
+                let mut scratch = Scratch::new(&searcher);
+                runs[c][i].push(run_pipeline(&searcher, queries, gt, &params, &mut scratch));
+            }
+        }
+    }
+    for (c, check) in checks.iter().enumerate() {
+        let Check { nprobe, kprime, same_list, same_set, same_recall, max_diff, b4_r10, b4_r50, identical, within_tolerance, .. } = *check;
+        let codes = &tiers[check.tier];
+        let bits = codes.params.tier2_bits;
+        let first = &runs[c][0][0];
+        let (r10, r50) = (first.mean_r10(), first.mean_r50());
+        for (i, scorer) in scorers.iter().enumerate() {
+            // Median pass and best pass, by rerank time and by QPS.
+            let mut rerank: Vec<f64> = runs[c][i].iter().map(|r| r.stages_us()[3]).collect();
+            let mut qps: Vec<f64> = runs[c][i].iter().map(|r| r.latency().0).collect();
+            rerank.sort_by(f64::total_cmp);
+            qps.sort_by(f64::total_cmp);
+            let (rerank_us, rerank_best, qps, qps_best) = (rerank[T_PASSES / 2], rerank[0], qps[T_PASSES / 2], qps[T_PASSES - 1]);
+            let reads = first.stats[0].tier2_reads.max(1) as f64;
+            let (ns_per_record, ns_best) = (rerank_us * 1e3 / reads, rerank_best * 1e3 / reads);
+            println!(
+                "{bits:>4} {:>5} {nprobe:>6} {kprime:>5} | {r10:>6.4} {r50:>6.4} {:>6.3} {:>7.3} | {b4_r50:>8.4} {:>9} {:>9} {:>9} {max_diff:>7.1e} | {:<6} {rerank_us:>6.1} ({rerank_best:>6.1}) {ns_per_record:>6.1} ({ns_best:>6.1}) {qps:>6.0} ({qps_best:>6.0})",
+                codes.tier2_bytes,
+                first.robustness(),
+                first.worst_1pct(),
+                format!("{same_list}/{nq}"),
+                format!("{same_set}/{nq}"),
+                format!("{same_recall}/{nq}"),
+                scorer.name()
+            );
+            append_result(&format!(
+                concat!(
+                    r#"{{"index":"ivft","encoder":"residual","tier2":"residual","tier2_bits":{},"record_bytes":{},"scorer":"{}","n":{},"dim":{},"queries":{},"k":{},"nlist":{},"slack":{},"nprobe":{},"kprime":{},"#,
+                    r#""recall_at_10":{:.5},"recall_at_50":{:.5},"robustness_0.9_at_50":{:.4},"worst_1pct_recall_at_50":{:.4},"recall_at_10_b4_order":{:.5},"recall_at_50_b4_order":{:.5},"#,
+                    r#""top50_same_list_as_b4_order":{},"top50_same_set_as_b4_order":{},"same_recall_as_b4_order":{},"max_abs_score_diff_vs_b4_order":{:e},"b4_order_top50_within_tolerance":{},"score_tolerance":{:e},"identical_to_scalar":{},"#,
+                    r#""rerank_us_mean_median_pass":{:.2},"rerank_us_mean_best_pass":{:.2},"rerank_ns_per_record":{:.1},"rerank_ns_per_record_best_pass":{:.1},"qps_median_pass":{:.1},"qps_best_pass":{:.1},"passes":{},"git":"{}"}}"#
+                ),
+                bits, codes.tier2_bytes, scorer.name(), base.len(), base.dim, nq, K, nlist, slack_json, nprobe, kprime,
+                r10, r50, first.robustness(), first.worst_1pct(), b4_r10, b4_r50,
+                same_list, same_set, same_recall, max_diff, within_tolerance, T_SCORE_TOL, identical,
+                rerank_us, rerank_best, ns_per_record, ns_best, qps, qps_best, T_PASSES, sha
+            ))?;
+        }
+    }
+    println!(
+        "\nevery scorer == scalar (ids and score bits) on every query, and every top-{K} == the B4-order top-{K} up to {T_SCORE_TOL:e}: {}",
+        if ok { "yes" } else { "NO" }
+    );
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -1207,7 +1459,7 @@ fn main() -> std::io::Result<()> {
             let (base, queries) = maybe_truncate(args.get(3), base, queries);
             bench_flat(&base, &queries, &gt)
         }
-        arm @ ("ivf" | "ivfq" | "ivfk" | "ivfs") => {
+        arm @ ("ivf" | "ivfq" | "ivfk" | "ivfs" | "ivft") => {
             let Some(nlist) = args.get(3).and_then(|s| s.parse::<usize>().ok()) else {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -1242,7 +1494,7 @@ fn main() -> std::io::Result<()> {
                 return bench_ivf(&base, &queries, &gt, gt_same.as_deref(), nlist, slack);
             }
 
-            // ivfq, ivfk, ivfs: every number they report is against the same-dimension truth.
+            // ivfq, ivfk, ivfs, ivft: every number they report is against the same-dimension truth.
             let Some(gt_same) = gt_same else {
                 eprintln!("{arm} needs the same-dimension truth file (see the header of bench.rs)");
                 std::process::exit(2);
@@ -1252,6 +1504,9 @@ fn main() -> std::io::Result<()> {
             }
             if arm == "ivfs" {
                 return bench_ivfs(&base, &queries, &gt_same, nlist, slack);
+            }
+            if arm == "ivft" {
+                return bench_ivft(&base, &queries, &gt_same, nlist, slack);
             }
             let encoders: Vec<(&str, &str, Encoder)> = match args.get(6).map(String::as_str) {
                 None | Some("all") => Encoder::PRESETS.to_vec(),
@@ -1269,7 +1524,7 @@ fn main() -> std::io::Result<()> {
             bench_ivfq(&base, &queries, &gt, &gt_same, nlist, slack, &encoders)
         }
         other => {
-            eprintln!("unknown index '{other}' (implemented: flat, ivf, ivfq, ivfk, ivfs)\n{USAGE}");
+            eprintln!("unknown index '{other}' (implemented: flat, ivf, ivfq, ivfk, ivfs, ivft)\n{USAGE}");
             std::process::exit(2);
         }
     }

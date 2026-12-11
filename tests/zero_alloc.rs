@@ -20,6 +20,7 @@ use onebit::io::Matrix;
 use onebit::ivf::{Ivf, IvfParams, QueryStats, SplitMix64};
 use onebit::quant::Encoder;
 use onebit::search::{CodeParams, Codes, Rerank, Scratch, SearchParams, Searcher, Tier1Scan, Tier2Kind};
+use onebit::tier2::Tier2Scorer;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -229,9 +230,14 @@ fn every_tier2_width_direct_and_residual() {
     let f = fixture();
     for kind in [Tier2Kind::Direct, Tier2Kind::Residual] {
         for bits in [4u8, 5, 6, 8] {
-            let codes = encode(&f, "residual", kind, bits);
-            let what = format!("tier 2 {kind:?} {bits}-bit");
-            assert_zero_alloc(&f, &codes, &SearchParams::new(Budget::Fixed(6), KPRIME, K), &what);
+            let mut codes = encode(&f, "residual", kind, bits);
+            assert_eq!(codes.tier2_scorer, Tier2Scorer::detect(), "the fastest scorer should be the default");
+            // The SIMD scorer and the scalar reference alike.
+            for scorer in Tier2Scorer::available() {
+                codes.tier2_scorer = scorer;
+                let what = format!("tier 2 {kind:?} {bits}-bit, {} scorer", scorer.name());
+                assert_zero_alloc(&f, &codes, &SearchParams::new(Budget::Fixed(6), KPRIME, K), &what);
+            }
         }
     }
 }
