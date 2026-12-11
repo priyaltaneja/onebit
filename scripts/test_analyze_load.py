@@ -395,6 +395,214 @@ def test_tail_attribution_names_the_cause_that_was_injected():
     assert by["rerank"] == k
 
 
+# --- T1: the policy simulator against hand-computed traces -------------------
+
+
+def test_policy_simulator_as_fifo_equals_the_fifo_simulator():
+    rng = np.random.default_rng(11)
+    for c in (1, 3):
+        for w in (1, 4):
+            n_rounds = 400
+            release = np.repeat(np.cumsum(rng.exponential(w * 100 / (0.8 * c), n_rounds)).round(), w)
+            service = rng.exponential(100, n_rounds * w).round()
+            group = np.repeat(np.arange(n_rounds), w)
+            start, done = al.simulate_fifo(release, service, c)
+            p_start, p_done, shed = al.simulate_policy(release, service, group, c, "fifo")
+            assert np.array_equal(start, p_start) and np.array_equal(done, p_done) and not shed.any()
+            # One width: SRPT (pure or aged) and EDF serve in the same order as FIFO.
+            for kw in (dict(sched="round-srpt"), dict(sched="round-srpt", age_ns=250.0), dict(sched="edf", deadline_ns=1e4)):
+                assert np.array_equal(al.simulate_policy(release, service, group, c, **kw)[1], done), kw
+
+
+def test_srpt_simulator_by_hand():
+    # One server, every service 1. Round A = 3 sub-queries released at 0,
+    # round B = 1 sub-query released at 0.5.
+    arrival = [0, 0, 0, 0.5]
+    service = [1, 1, 1, 1]
+    group = [0, 0, 0, 1]
+    # FIFO: A0 0-1, A1 1-2, A2 2-3, B 3-4. Round latencies: A 3, B 3.5.
+    _, done, _ = al.simulate_policy(arrival, service, group, 1, "fifo")
+    assert done.tolist() == [1, 2, 3, 4]
+    # Pure SRPT: A0 is already in service when B arrives (no preemption). At
+    # t = 1, A has 2 unserved and B has 1: B runs 1-2, then A1 2-3, A2 3-4.
+    # Round latencies: A 4, B 1.5. The mean falls from 3.25 to 2.75.
+    start, done, shed = al.simulate_policy(arrival, service, group, 1, "round-srpt")
+    assert start.tolist() == [0, 2, 3, 1] and done.tolist() == [1, 3, 4, 2] and not shed.any()
+    # Aged SRPT, key = release + unserved × age. At t = 1: A = 0 + 2 × age,
+    # B = 0.5 + 1 × age. B passes only if age > 0.5.
+    assert al.simulate_policy(arrival, service, group, 1, "round-srpt", age_ns=0.4)[1].tolist() == [1, 2, 3, 4]
+    assert al.simulate_policy(arrival, service, group, 1, "round-srpt", age_ns=0.6)[1].tolist() == [1, 3, 4, 2]
+    # A tie on the key goes to the round released first.
+    assert al.simulate_policy(arrival, service, group, 1, "round-srpt", age_ns=0.5)[1].tolist() == [1, 2, 3, 4]
+
+    # The count is of *unserved* sub-queries. A = 4 at t = 0, B = 3 at t = 1.5:
+    # at t = 2 A has 2 left and keeps the server; B runs last.
+    _, done, _ = al.simulate_policy([0, 0, 0, 0, 1.5, 1.5, 1.5], [1] * 7, [0, 0, 0, 0, 1, 1, 1], 1, "round-srpt")
+    assert done.tolist() == [1, 2, 3, 4, 5, 6, 7]
+    # … whereas a round of 1 arriving then would pass: A0 0-1, A1 1-2, C 2-3, A2 3-4, A3 4-5.
+    _, done, _ = al.simulate_policy([0, 0, 0, 0, 1.5], [1] * 5, [0, 0, 0, 0, 1], 1, "round-srpt")
+    assert done.tolist() == [1, 2, 4, 5, 3]
+
+    # Two servers, rounds are not interleaved: A = 3 and B = 2 both at 0, C = 1 at 0.
+    # Pure SRPT order: C, B, B, A, A, A on two servers with service 1:
+    # C 0-1, B0 0-1, B1 1-2, A0 1-2, A1 2-3, A2 2-3.
+    _, done, _ = al.simulate_policy([0] * 6, [1] * 6, [0, 0, 0, 1, 1, 2], 2, "round-srpt")
+    assert done.tolist() == [2, 3, 3, 1, 2, 1]
+
+
+def test_edf_simulator_by_hand():
+    # One relative deadline: the earliest release has the earliest deadline.
+    # One server, service 1. A (2 sub-queries) at 0, B (1) at 0.2, C (2) at 0.1,
+    # given out of release order on purpose: C must be served before B.
+    arrival = [0, 0, 0.2, 0.1, 0.1]
+    group = [0, 0, 1, 2, 2]
+    start, done, _ = al.simulate_policy(arrival, [1] * 5, group, 1, "edf", deadline_ns=10)
+    # A0 0-1, A1 1-2, C0 2-3, C1 3-4, B 4-5.
+    assert done.tolist() == [1, 2, 5, 3, 4]
+    assert start.tolist() == [0, 1, 4, 2, 3]
+    with pytest.raises(ValueError):
+        al.simulate_policy(arrival, [1] * 5, group, 1, "edf")
+
+
+def test_shed_round_simulator_by_hand():
+    # One server, service 1, known in advance (ewma0 = 1), deadline 3, rounds
+    # of 2. Rule: shed if (queued + w) × ewma ÷ c > deadline.
+    #   t = 0    queue empty:            (0 + 2) × 1 = 2 <= 3   admit; A0 0-1
+    #   t = 0.5  A1 queued:              (1 + 2) × 1 = 3 <= 3   admit (on the deadline is not past it)
+    #   t = 1    A1, B0, B1 queued:      (3 + 2) × 1 = 5 >  3   shed  (the release is seen before the dequeue at t = 1)
+    #   t = 4    queue empty again:      (0 + 2) × 1 = 2 <= 3   admit; D0 4-5, D1 5-6
+    arrival = [0, 0, 0.5, 0.5, 1, 1, 4, 4]
+    group = [0, 0, 1, 1, 2, 2, 3, 3]
+    start, done, shed = al.simulate_policy(arrival, [1] * 8, group, 1, "fifo", deadline_ns=3, admit="shed-round", ewma0=1)
+    assert shed.tolist() == [False, False, False, False, True, True, False, False]
+    assert done.tolist() == [1, 2, 3, 4, 1, 1, 5, 6]
+    assert start[4] == done[4] == 1  # the "busy" answer is immediate
+    # Without a first estimate nothing can be shed until a service has completed.
+    _, _, shed = al.simulate_policy(arrival[:6], [1] * 6, group[:6], 1, "fifo", deadline_ns=0.5, admit="shed-round")
+    assert shed.tolist() == [False, False, False, False, True, True]  # t = 1: A0 done, ewma = 1, (3 + 2) > 0.5
+
+    # The moving average follows the completed services: services of 2,
+    # estimate 1. Deadline 4.2, rounds of 2 at 0 and 2.
+    #   t = 0  (0 + 2) × 1 = 2                  admit; A0 0-2
+    #   t = 2  A0 done: ewma = 1 + (2 − 1)/8 = 1.125; A1 queued: (1 + 2) × 1.125 = 3.375 <= 4.2  admit
+    #   t = 4  A1 done (2-4): ewma = 1.234375; B0, B1 queued: (2 + 2) × 1.234 = 4.94 > 4.2  shed
+    _, done, shed = al.simulate_policy([0, 0, 2, 2, 4, 4], [2] * 6, [0, 0, 1, 1, 2, 2], 1, "fifo", deadline_ns=4.2,
+                                       admit="shed-round", ewma0=1)
+    assert shed.tolist() == [False, False, False, False, True, True]
+    assert done.tolist() == [2, 4, 6, 8, 4, 4]
+    # No lock-out. A wildly inflated estimate (1000 per query against a
+    # deadline of 3) would shed everything for ever, since nothing served
+    # means nothing to correct it with. A round that finds the queue empty is
+    # admitted regardless, and its services pull the average down:
+    #   t = 0   empty: admit; A0 0-1, A1 1-2
+    #   t = 0.5 A1 queued, (1 + 2) × 1000 > 3: shed
+    #   t = 10  empty: admit; ewma = 1000 → 875.1 → 765.8 after A's two services
+    arr = [0, 0, 0.5, 0.5, 10, 10]
+    _, l_done, lock = al.simulate_policy(arr, [1] * 6, [0, 0, 1, 1, 2, 2], 1, "fifo", deadline_ns=3, admit="shed-round",
+                                         ewma0=1000)
+    assert lock.tolist() == [False, False, True, True, False, False] and l_done.tolist() == [1, 2, 0.5, 0.5, 11, 12]
+    # Without the rule the same trace is locked out from the first round on.
+    assert al.simulate_policy(arr, [1] * 6, [0, 0, 1, 1, 2, 2], 1, "fifo", deadline_ns=3, admit="shed-round", ewma0=1000,
+                              admit_into_empty=False)[2].all()
+    # Deterministic: the same inputs give the same decisions.
+    again = al.simulate_policy([0, 0, 2, 2, 4, 4], [2] * 6, [0, 0, 1, 1, 2, 2], 1, "fifo", deadline_ns=4.2,
+                               admit="shed-round", ewma0=1)
+    assert np.array_equal(again[2], shed) and np.array_equal(again[1], done)
+
+
+def _policy_run(seed: int, sched: str, c: int = 3, n_rounds: int = 3000, **kw) -> pd.DataFrame:
+    """An ideal trace under a policy, built with the policy simulator: rounds
+    of width 2 and 8 alternate, so the disciplines really differ."""
+    rng = np.random.default_rng(seed)
+    widths = np.where(np.arange(n_rounds) % 2 == 0, 2, 8)
+    group = np.repeat(np.arange(n_rounds), widths)
+    release = np.repeat(np.cumsum(rng.exponential(5 * 100_000 / (0.8 * c), n_rounds)).round(), widths)
+    service = rng.exponential(100_000, len(group)).round()
+    start, done, shed = al.simulate_policy(release, service, group, c, sched, **kw)
+    pos = np.arange(len(group)) - np.repeat(np.cumsum(widths) - widths, widths)
+    df = pd.DataFrame([_row(int(group[i]), 0, int(pos[i]), int(release[i]), int(start[i]), int(done[i]))
+                       for i in range(len(group))], columns=COLS)
+    df["shed"] = shed.astype(int)
+    return df
+
+
+def test_measured_over_simulated_is_one_under_each_discipline():
+    # The analysis replays the run's own discipline, so an ideal SRPT / EDF
+    # trace has ratio 1; replayed as FIFO it does not.
+    for sched, cfg, kw in (
+        ("round-srpt", {"sched": "round-srpt", "srpt_age_ms": "inf"}, {}),
+        ("round-srpt", {"sched": "round-srpt", "srpt_age_ms": 0.5}, {"age_ns": 500_000.0}),
+        ("edf", {"sched": "edf", "deadline_ms": 5, "serve_late": True}, {"deadline_ns": 5e6}),
+    ):
+        df = _policy_run(21, sched, **kw)
+        res = al.analyze(_meta(workers=3, **cfg), df, n_boot=30)
+        for p in al.ROUND_PCTS:
+            assert res["metrics_ns"][f"ratio_round_p{p}"]["value"] == pytest.approx(1.0), (sched, p)
+        assert res["policy"]["sched"] == sched and "shed_rate" not in res["metrics_ns"]
+    # SRPT really reordered this trace: a FIFO replay disagrees.
+    df = _policy_run(21, "round-srpt")
+    as_fifo = al.analyze(_meta(workers=3), df, n_boot=30)["metrics_ns"]
+    assert as_fifo["ratio_round_p50"]["value"] < 0.99
+    # And it does what SRPT is for: the median round is faster than under FIFO.
+    fifo = al.analyze(_meta(workers=3), _policy_run(21, "fifo"), n_boot=30)["metrics_ns"]
+    assert as_fifo["round_p50"]["value"] < fifo["round_p50"]["value"]
+
+
+def test_shed_rounds_are_counted_and_kept_out_of_the_latencies():
+    # tiny_trace plus a shed round (task 2, released and answered at 3000)
+    # and a deadline of 300 ns: rounds have latency 250, 150, 600.
+    df = tiny_trace()
+    df["shed"] = 0
+    shed_rows = pd.DataFrame([_row(2, 0, 0, 3000, 3000, 3000), _row(2, 0, 1, 3000, 3000, 3000)], columns=COLS)
+    shed_rows["shed"] = 1
+    df = pd.concat([df, shed_rows], ignore_index=True)
+    meta = _meta(admit="shed-round", deadline_ms=300e-6, serve_late=True)
+    res = al.analyze(meta, df, n_boot=50)
+    m = res["metrics_ns"]
+    assert (res["n_rounds_offered"], res["n_rounds"], res["n_rounds_shed"], res["n_queries"]) == (4, 3, 1, 5)
+    assert m["shed_rate"]["value"] == pytest.approx(0.25)
+    # Latencies are those of the admitted rounds: unchanged by the shed one.
+    assert m["round_p50"]["value"] == 250 and m["round_p99"]["value"] == 600
+    assert m["ratio_round_p99"]["value"] == pytest.approx(1.0)
+    # Two of four offered rounds (250, 150) met the deadline; two of three admitted.
+    assert m["deadline_ok_offered"]["value"] == pytest.approx(0.5)
+    assert m["deadline_ok_admitted"]["value"] == pytest.approx(2 / 3)
+    # Goodput: 2 rounds within the deadline over the 3000 ns between the first and last release.
+    assert m["goodput_rps"]["value"] == pytest.approx(2 / 3000e-9)
+    assert 0.0 <= m["shed_rate"]["ci_lo"] <= 0.25 <= m["shed_rate"]["ci_hi"] <= 1.0
+    md = al.render_markdown(res)
+    assert "shed rate" in md and "1 of 4 offered rounds" in md and "goodput" in md
+    # A pre-T1 CSV (no `shed` column) and a FIFO config report no policy rows.
+    old = al.analyze(_meta(), tiny_trace(), n_boot=20)
+    assert "shed_rate" not in old["metrics_ns"] and "goodput_rps" not in old["metrics_ns"]
+    assert old["n_rounds_offered"] == old["n_rounds"] == 3
+
+
+def test_shedding_simulation_trades_shed_rate_for_tail():
+    # An overloaded stretch: admission caps the admitted rounds' latency near
+    # the deadline, and what it sheds is reported.
+    rng = np.random.default_rng(4)
+    n_rounds, w, c = 4000, 4, 3
+    release = np.repeat(np.cumsum(rng.exponential(w * 100 / (0.9 * c), n_rounds)), w)
+    service = np.full(n_rounds * w, 100.0)
+    group = np.repeat(np.arange(n_rounds), w)
+    _, done, _ = al.simulate_policy(release, service, group, c, "fifo")
+    lat = (done - release).reshape(n_rounds, w).max(axis=1)
+    deadline = 2 * float(np.median(lat))
+    _, s_done, shed = al.simulate_policy(release, service, group, c, "fifo", deadline_ns=deadline, admit="shed-round",
+                                         ewma0=100.0)
+    r_shed = shed.reshape(n_rounds, w)
+    assert (r_shed.all(axis=1) | ~r_shed.any(axis=1)).all(), "rounds are shed whole"
+    kept = ~r_shed[:, 0]
+    s_lat = (s_done - release).reshape(n_rounds, w).max(axis=1)[kept]
+    assert 0.01 < 1 - kept.mean() < 0.5
+    # The estimate is a fluid one: it ignores the residual of the queries in
+    # service (under one service time) and the rounding of the last wave of c
+    # (under another). An admitted round is at most two service times late.
+    assert s_lat.max() <= deadline + 200.0
+    assert np.percentile(s_lat, 99) < np.percentile(lat, 99)
+
+
 def test_cli_end_to_end(tmp_path, capsys):
     df = _synthetic_run(9, "burst", n_rounds=400)
     for name in ("a", "b"):

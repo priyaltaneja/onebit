@@ -1,0 +1,120 @@
+{
+  "config": {
+    "deadline_ms": null,
+    "engine": "coded(nlist=2200,dim=256,budget=Fixed(220),kprime=2000,rerank=6bit-residual)",
+    "idle": "park",
+    "index": {
+      "copies": 0,
+      "encoder": "residual",
+      "fingerprint": "81b94cdba1d33680",
+      "git": "7e77f2f-dirty",
+      "n": 8841823,
+      "path": "data/index/msmarco_n2200_s1.2_b6",
+      "slack": 1.2,
+      "tier2": {
+        "bits": 6,
+        "kind": "residual",
+        "record_bytes": 196
+      },
+      "verified": false
+    },
+    "k": 50,
+    "mode": "burst",
+    "n_queries": 3040,
+    "n_tasks": 507,
+    "pin_base": null,
+    "qos_requested": true,
+    "queries": {
+      "dim": 256,
+      "path": "data/workloads/subq/queries.256.f16",
+      "rows": 28273
+    },
+    "query_rate_qps": 1117.3500000000001,
+    "rho": 0.9,
+    "seed": 1,
+    "think_dist": "fixed",
+    "think_ms": 0.0,
+    "warmup_secs": 1.0,
+    "workers": 3,
+    "workload": {
+      "distinct_tasks": 210,
+      "path": "data/workloads/t1/trecrag.wmix.tasks.jsonl",
+      "source": "file"
+    }
+  },
+  "config_hash": "eda937e18a511b4f",
+  "csv": "results/raw/t1/smoke/subq-trecrag_wmix_r0.9_fifo__s1b.csv",
+  "git": "6a0a51b-dirty",
+  "kind": "load",
+  "loadavg_after": [
+    3.95068359375,
+    3.56396484375,
+    3.40673828125
+  ],
+  "loadavg_before": [
+    3.95068359375,
+    3.56396484375,
+    3.40673828125
+  ],
+  "machine": {
+    "arch": "aarch64",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "os": "macos",
+    "performance_cores": 4
+  },
+  "name": "subq-trecrag_wmix_r0.9_fifo__s1b.json",
+  "placement_ok": true,
+  "provisional": true,
+  "quick_us": {
+    "generator_lag": {
+      "max": 0.1,
+      "mean": 0.1,
+      "p50": 0.1,
+      "p99": 0.1,
+      "p99_9": 0.1
+    },
+    "response": {
+      "max": 43911.0,
+      "mean": 11767.0,
+      "p50": 8497.0,
+      "p99": 38947.0,
+      "p99_9": 43364.7
+    },
+    "service": {
+      "max": 4818.0,
+      "mean": 2282.6,
+      "p50": 2234.8,
+      "p99": 2900.0,
+      "p99_9": 2986.3
+    },
+    "wait": {
+      "max": 41771.2,
+      "mean": 9484.3,
+      "p50": 6311.0,
+      "p99": 36690.8,
+      "p99_9": 40852.4
+    }
+  },
+  "run": {
+    "completed_qps": 1037.8942652701019,
+    "dropped": 0,
+    "elapsed_secs": 2.929007416,
+    "measured_records": 2016,
+    "queue_capacity_before_after": [
+      3040,
+      3040
+    ],
+    "records": 3040,
+    "rounds": 507,
+    "service_ewma_end_us": 0.0,
+    "service_init_us": 0.0,
+    "shed_records": 0,
+    "shed_rounds": 0,
+    "utilisation": 0.8070639771754451
+  },
+  "saturation": {
+    "measured": false,
+    "qps": 1241.5
+  }
+}

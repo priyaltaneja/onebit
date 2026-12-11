@@ -1,0 +1,16 @@
+{
+ "subq-trecrag_w8": {
+  "round_p50_ms_rho0.5": 5.493819,
+  "2": 10.988,
+  "4": 21.975,
+  "rounds": 316,
+  "run": "calib_subq-trecrag_w8_r0.5_fifo__s101"
+ },
+ "subq-trecrag_wmix": {
+  "round_p50_ms_rho0.5": 5.206489,
+  "2": 10.413,
+  "4": 20.826,
+  "rounds": 318,
+  "run": "calib_subq-trecrag_wmix_r0.5_fifo__s101"
+ }
+}

@@ -14,6 +14,8 @@
 //!   probed lists).
 //! - [`CodedEngine`]: the real pipeline (B4): route, budget, tier-1 kernel
 //!   scan, tier-2 rerank, through [`Searcher`] and its [`Scratch`].
+//! - [`BatchedEngine`]: the same pipeline with the burst-batched scan (T4): a
+//!   round handed to [`Engine::search_round`] is one shared tier-1 pass.
 //! - later: FAISS through a C shim (P2).
 //!
 //! **Contract.** `search` is called by one worker at a time *per scratch*:
@@ -29,6 +31,7 @@
 use crate::flat;
 use crate::io::Matrix;
 use crate::ivf::{Ivf, QueryStats};
+use crate::batch::RoundScratch;
 use crate::search::{Rerank, Scratch, SearchParams, Searcher, Tier2Kind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -90,6 +93,26 @@ pub trait Engine: Sync {
 
     /// Answer one query. Overwrites `rec` and returns the number of results.
     fn search(&self, q: &[f32], k: usize, scratch: &mut Self::Scratch, rec: &mut WorkRecord) -> usize;
+
+    /// Answer the queries of one **round**: sub-queries of one agent step
+    /// that a worker holds at the same moment (T4, PLAN §5). Overwrites
+    /// `recs[i]` with query `i`'s record (`recs.len() == queries.len()`) and
+    /// returns the total number of results.
+    ///
+    /// The default answers them one after the other with
+    /// [`Engine::search`], so every engine can be driven by rounds and an
+    /// engine with nothing to share is its own unbatched control. An engine
+    /// that can share work across the round overrides this
+    /// ([`BatchedEngine`]). Either way the results are those of `search`,
+    /// query by query; only the time may differ.
+    ///
+    /// The call returns when the whole round is answered: all its queries
+    /// complete at the same instant, on this worker. It never waits for
+    /// queries that are not in `queries`.
+    fn search_round(&self, queries: &[&[f32]], k: usize, scratch: &mut Self::Scratch, recs: &mut [WorkRecord]) -> usize {
+        assert_eq!(queries.len(), recs.len(), "one work record per query of the round");
+        queries.iter().zip(recs).map(|(q, rec)| self.search(q, k, scratch, rec)).sum()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +293,75 @@ impl Engine for CodedEngine<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// BatchedEngine
+// ---------------------------------------------------------------------------
+
+/// [`CodedEngine`] with the burst-batched scan of [`crate::batch`] (T4): the
+/// same searcher and parameters, but a round handed to
+/// [`Engine::search_round`] is answered with one shared tier-1 scan.
+///
+/// It is a separate adapter rather than an override on [`CodedEngine`]
+/// because the per-worker state differs: a [`RoundScratch`] holds one
+/// [`Scratch`] per query of the widest round. `CodedEngine` keeps the
+/// trait's default `search_round` (a loop over `search`), which makes the
+/// pair the two arms of the T4 comparison under one harness: same call,
+/// same queries, same results bit for bit, different scan.
+///
+/// A single query ([`Engine::search`]) is [`Searcher::search`] on slot 0 of
+/// the round scratch: the unbatched path, unchanged.
+pub struct BatchedEngine<'a> {
+    pub searcher: Searcher<'a>,
+    /// As in [`CodedEngine`].
+    pub params: SearchParams<'a>,
+    /// The widest round the workers' scratches are sized for. A wider round
+    /// is still answered; its first occurrence on a worker allocates.
+    pub max_w: usize,
+    /// Cap on the distinct lists of one shared scan
+    /// ([`RoundScratch::max_union_lists`]); `usize::MAX` = none.
+    pub max_union_lists: usize,
+}
+
+impl Engine for BatchedEngine<'_> {
+    type Scratch = RoundScratch;
+
+    fn describe(&self) -> String {
+        let coded = CodedEngine { searcher: self.searcher, params: self.params }.describe();
+        let cap = if self.max_union_lists == usize::MAX { "none".to_string() } else { self.max_union_lists.to_string() };
+        format!("batched-{coded}[max_w={},max_union_lists={cap}]", self.max_w)
+    }
+
+    /// Sized for rounds of `max_w` queries of `params`, so a worker's first
+    /// round allocates nothing (as long as the harness asks for
+    /// `k ≤ params.k`).
+    fn new_scratch(&self) -> RoundScratch {
+        let p_cap = self.params.budget.cap(self.searcher.ivf().nlist);
+        let mut round = RoundScratch::new(&self.searcher, self.max_w, p_cap, self.params.kprime, self.params.k);
+        round.max_union_lists = self.max_union_lists.max(1);
+        round
+    }
+
+    fn search(&self, q: &[f32], k: usize, scratch: &mut RoundScratch, rec: &mut WorkRecord) -> usize {
+        let params = SearchParams { k, ..self.params };
+        let single = scratch.single();
+        let n = std::hint::black_box(self.searcher.search(q, &params, single)).len();
+        *rec = WorkRecord::from(single.stats);
+        n
+    }
+
+    fn search_round(&self, queries: &[&[f32]], k: usize, scratch: &mut RoundScratch, recs: &mut [WorkRecord]) -> usize {
+        assert_eq!(queries.len(), recs.len(), "one work record per query of the round");
+        let params = SearchParams { k, ..self.params };
+        self.searcher.search_round(queries, &params, scratch);
+        let mut n = 0;
+        for (i, rec) in recs.iter_mut().enumerate() {
+            *rec = WorkRecord::from(*scratch.query_stats(i));
+            n += std::hint::black_box(scratch.hits(i)).len();
+        }
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +487,59 @@ mod tests {
         }
         let none = CodedEngine { searcher, params: SearchParams { rerank: Rerank::None, ..params } };
         assert!(none.describe().ends_with("rerank=none)"));
+    }
+
+    /// The round hook: the default (a loop over `search`) and the batched
+    /// engine return the same results and the same work records, and a
+    /// single query through the batched engine is the coded engine's.
+    #[test]
+    fn a_round_through_either_engine_is_the_same_answers() {
+        let base = toy_matrix(900, 16, 3);
+        let queries = toy_matrix(12, 16, 4);
+        let ivf = Ivf::build(&base, &IvfParams { codes: Some(CodeParams::default()), ..IvfParams::new(8, 1.2) })
+            .expect("build");
+        let searcher = Searcher::of(&ivf);
+        let params = SearchParams::new(Budget::Fixed(3), 40, 5);
+        let coded = CodedEngine { searcher, params };
+        let batched = BatchedEngine { searcher, params, max_w: 4, max_union_lists: usize::MAX };
+        assert_eq!(
+            batched.describe(),
+            "batched-coded(nlist=8,dim=16,budget=Fixed(3),kprime=40,rerank=4bit-residual)[max_w=4,max_union_lists=none]"
+        );
+        let (mut s_coded, mut s_batched) = (coded.new_scratch(), batched.new_scratch());
+        let mut reference = Scratch::new(&searcher);
+        let work = |r: &WorkRecord| (r.lists_probed, r.codes_scanned, r.largest_list, r.candidates, r.tier2_reads);
+
+        // Rounds of 1, 4 (the scratch's size) and 12 (beyond it).
+        for round in [&[0usize][..], &[1, 2, 3, 4], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]] {
+            let qs: Vec<&[f32]> = round.iter().map(|&i| queries.row(i)).collect();
+            let (mut r_coded, mut r_batched) = (vec![WorkRecord::default(); qs.len()], vec![WorkRecord::default(); qs.len()]);
+            let n_coded = coded.search_round(&qs, 7, &mut s_coded, &mut r_coded);
+            let n_batched = batched.search_round(&qs, 7, &mut s_batched, &mut r_batched);
+            assert_eq!((n_coded, n_batched), (7 * qs.len(), 7 * qs.len()));
+            for (i, q) in qs.iter().enumerate() {
+                let want = searcher.search(q, &SearchParams { k: 7, ..params }, &mut reference).to_vec();
+                assert_eq!(s_batched.hits(i), &want[..], "round of {}, query {i}", qs.len());
+                assert_eq!(work(&r_batched[i]), work(&r_coded[i]));
+                assert_eq!(work(&r_batched[i]), (3, reference.stats.codes_scanned, reference.stats.largest_list, 40, 40));
+            }
+            // The default leaves the last query's hits in the scratch.
+            assert_eq!(s_coded.hits(), s_batched.hits(qs.len() - 1));
+        }
+
+        // One query at a time through the batched engine.
+        let (mut rec, mut want) = (WorkRecord::default(), WorkRecord::default());
+        for qi in 0..queries.len() {
+            assert_eq!(batched.search(queries.row(qi), 7, &mut s_batched, &mut rec), 7);
+            assert_eq!(coded.search(queries.row(qi), 7, &mut s_coded, &mut want), 7);
+            assert_eq!(s_batched.single().hits(), s_coded.hits());
+            assert_eq!(work(&rec), work(&want));
+        }
+
+        // Engines with nothing to share take rounds through the default.
+        let null = NullEngine::new(Duration::from_micros(5));
+        let mut recs = [WorkRecord { codes_scanned: 9, ..Default::default() }; 3];
+        assert_eq!(null.search_round(&[&[], &[], &[]], 10, &mut (), &mut recs), 0);
+        assert_eq!(recs, [WorkRecord::default(); 3]);
     }
 }

@@ -55,6 +55,19 @@
 //!           --duration SECS [10]  or  --tasks N
 //!           --warmup-secs S [1]   --seed N [1]   --deadline-ms D [none]
 //! server    --workers C [3]   --idle park|spin [park]   --no-qos   --pin BASE_CORE (Linux)
+//! policy    --sched fifo|round-srpt|edf [fifo]        (T1. round-srpt: the round with the fewest unserved
+//!                                                      sub-queries first; edf: earliest round deadline
+//!                                                      first, needs --deadline-ms)
+//!           --srpt-age-ms A|inf [10]                  (round-srpt: each unserved sub-query counts as A ms
+//!                                                      of later release, which bounds waiting; inf = pure)
+//!           --admit none|shed-round [none]            (shed-round: at release, reject the whole round if
+//!                                                      (queued + w) x EWMA(service) / C > --deadline-ms;
+//!                                                      burst mode only)
+//!           --service-est-ms S                        (shed-round: service estimate before the first
+//!                                                      completion [the saturation run's mean, if measured])
+//!           --serve-late                              (with --deadline-ms: do not drop sub-queries that are
+//!                                                      dequeued past the deadline; it then only orders
+//!                                                      and admits)
 //! modes     --saturate [--sat-secs S [2]]             (closed loop: report max throughput and exit)
 //! output    --out PREFIX   writes PREFIX.json, and the records to --csv PATH
 //!           [results/raw/<basename of PREFIX>.csv]
@@ -68,7 +81,7 @@ use onebit::engine::{CodedEngine, Engine, FlatEngine, IvfEngine, NullEngine};
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{self, F16Matrix, Matrix};
 use onebit::ivf::{Ivf, IvfParams};
-use onebit::loadgen::{self, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Think};
+use onebit::loadgen::{self, Admit, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Sched, Think};
 use onebit::search::{CodeParams, SearchParams, Searcher};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -77,7 +90,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Flags that take no value.
-const SWITCHES: &[&str] = &["saturate", "no-qos", "help", "no-verify", "ignore-think-ms"];
+const SWITCHES: &[&str] = &["saturate", "no-qos", "help", "no-verify", "ignore-think-ms", "serve-late"];
 
 struct Args(HashMap<String, String>);
 
@@ -224,11 +237,47 @@ fn write_json(path: &Path, v: &Value) -> std::io::Result<()> {
 /// the config hash, only when present.
 fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) -> std::io::Result<()> {
     let workers: usize = args.or("workers", 3);
-    let cfg = RunCfg {
+    let sched = match args.str("sched").unwrap_or("fifo") {
+        "fifo" => Sched::Fifo,
+        "round-srpt" => Sched::RoundSrpt,
+        "edf" => Sched::Edf,
+        other => die(&format!("--sched must be fifo, round-srpt or edf, got '{other}'")),
+    };
+    let admit = match args.str("admit").unwrap_or("none") {
+        "none" => Admit::None,
+        "shed-round" => Admit::ShedRound,
+        other => die(&format!("--admit must be none or shed-round, got '{other}'")),
+    };
+    let srpt_age_ns = match args.str("srpt-age-ms") {
+        None => loadgen::SRPT_DEFAULT_AGE_NS,
+        Some("inf") => loadgen::SRPT_PURE_AGE_NS,
+        Some(a) => match a.parse::<f64>() {
+            Ok(ms) if ms.is_finite() && ms >= 0.0 => ((ms * 1e6) as u64).min(loadgen::SRPT_PURE_AGE_NS),
+            _ => die("--srpt-age-ms must be a non-negative number of milliseconds or 'inf'"),
+        },
+    };
+    if (sched == Sched::Edf || admit != Admit::None) && !args.has("deadline-ms") {
+        die("--sched edf and --admit shed-round need --deadline-ms");
+    }
+    if args.has("srpt-age-ms") && sched != Sched::RoundSrpt {
+        die("--srpt-age-ms is for --sched round-srpt");
+    }
+    if args.has("service-est-ms") && admit == Admit::None {
+        die("--service-est-ms is for --admit shed-round");
+    }
+    if args.has("serve-late") && !args.has("deadline-ms") {
+        die("--serve-late is for --deadline-ms");
+    }
+    let mut cfg = RunCfg {
         workers,
         k: args.or("k", 50),
         warmup_ns: (args.or("warmup-secs", 1.0f64) * 1e9) as u64,
         deadline_ns: args.get::<f64>("deadline-ms").map(|ms| (ms * 1e6) as u64),
+        serve_late: args.has("serve-late"),
+        sched,
+        srpt_age_ns,
+        admit,
+        service_init_ns: (args.or("service-est-ms", 0.0f64) * 1e6) as u64,
         idle: match args.str("idle").unwrap_or("park") {
             "park" => Idle::Park,
             "spin" => Idle::Spin,
@@ -279,6 +328,9 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
                 None => {
                     let s = loadgen::saturate(engine, queries, &cfg, Duration::from_secs_f64(sat_secs));
                     println!("saturation: {:.0} QPS, mean service {:.1} us", s.qps, s.mean_service_ns / 1e3);
+                    if admit != Admit::None && !args.has("service-est-ms") {
+                        cfg.service_init_ns = s.mean_service_ns as u64;
+                    }
                     (s.qps, saturation_json(&s))
                 }
             };
@@ -353,6 +405,10 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
         }
     };
     let plan = Plan::build(&tasks, &PlanCfg { mode, query_rate, n_tasks, think, seed });
+    if admit != Admit::None && mode != Mode::Burst {
+        die("--admit shed-round rejects whole rounds and needs --mode burst");
+    }
+    let cfg = cfg;
 
     // Everything that defines the experiment (and nothing that is measured).
     let mut config = json!({
@@ -367,18 +423,42 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     for (key, value) in setup.as_object().into_iter().flatten() {
         config[key.as_str()] = value.clone();
     }
+    // The server policy enters the config (and its hash) only when it is not
+    // the baseline, so a FIFO run hashes as it did before T1.
+    if sched != Sched::Fifo {
+        config["sched"] = json!(sched.as_str());
+    }
+    if sched == Sched::RoundSrpt {
+        config["srpt_age_ms"] =
+            if srpt_age_ns >= loadgen::SRPT_PURE_AGE_NS { json!("inf") } else { json!(srpt_age_ns as f64 / 1e6) };
+    }
+    if admit != Admit::None {
+        config["admit"] = json!(admit.as_str());
+        // The estimate before the first completion; a measured one (the
+        // in-process saturation run) differs from run to run and stays out.
+        if args.has("service-est-ms") {
+            config["service_est_ms"] = json!(cfg.service_init_ns as f64 / 1e6);
+        }
+    }
+    if cfg.serve_late {
+        config["serve_late"] = json!(true);
+    }
     println!(
-        "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed}",
+        "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed} sched={} admit={}",
         mode.as_str(),
         plan.n_queries(),
-        rho.map_or(String::new(), |r| format!(" (rho={r})"))
+        rho.map_or(String::new(), |r| format!(" (rho={r})")),
+        sched.as_str(),
+        admit.as_str()
     );
 
     // ---- run --------------------------------------------------------------
     let out = loadgen::run(engine, queries, &plan, &cfg);
     let load_after = loadavg();
 
-    let measured: Vec<&Record> = out.records.iter().filter(|r| !r.warmup).collect();
+    // Shed rounds were never served: they are counted, not timed.
+    let measured: Vec<&Record> = out.records.iter().filter(|r| !r.warmup && !r.shed).collect();
+    let shed_queries = out.records.iter().filter(|r| r.shed).count();
     let field = |f: fn(&Record) -> u64| measured.iter().map(|r| f(r)).collect::<Vec<u64>>();
     let response = dist_us(field(|r| r.t_done_ns - r.t_intended_ns));
     let wait = dist_us(field(|r| r.t_dequeue_ns - r.t_intended_ns));
@@ -394,8 +474,17 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
         out.records.len() as f64 / elapsed_s,
         utilisation,
         measured.len(),
-        out.records.len() - measured.len()
+        out.records.iter().filter(|r| r.warmup).count()
     );
+    if admit != Admit::None {
+        println!(
+            "  shed: {} of {} rounds ({:.2}%), {shed_queries} sub-queries; times below are of admitted sub-queries; service EWMA at the end {:.1} us",
+            out.shed_rounds,
+            plan.rounds.len(),
+            100.0 * out.shed_rounds as f64 / plan.rounds.len() as f64,
+            out.ewma_service_ns as f64 / 1e3
+        );
+    }
     println!("  response us: {response}\n  wait     us: {wait}\n  service  us: {service}\n  gen lag  us: {lag}");
     println!("  (quick look only; scripts/analyze_load.py computes rounds, tasks, CIs and the simulation)");
     if load_after[0] > workers as f64 + 1.0 {
@@ -430,6 +519,8 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
             "completed_qps": out.records.len() as f64 / elapsed_s,
             "utilisation": utilisation,
             "records": out.records.len(), "measured_records": measured.len(), "dropped": dropped,
+            "rounds": plan.rounds.len(), "shed_rounds": out.shed_rounds, "shed_records": shed_queries,
+            "service_init_us": cfg.service_init_ns as f64 / 1e3, "service_ewma_end_us": out.ewma_service_ns as f64 / 1e3,
             "queue_capacity_before_after": [out.queue_capacity.0, out.queue_capacity.1],
         },
         "quick_us": { "response": response, "wait": wait, "service": service, "generator_lag": lag },

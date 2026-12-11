@@ -384,7 +384,7 @@ impl Codes {
 
     /// The transposed blocks of one list.
     #[inline]
-    fn list_blocks(&self, list: usize) -> &[u8] {
+    pub(crate) fn list_blocks(&self, list: usize) -> &[u8] {
         let block_bytes = kernel::BLOCK * self.code_bytes;
         &self.tier1[self.block_offsets[list] * block_bytes..self.block_offsets[list + 1] * block_bytes]
     }
@@ -744,14 +744,14 @@ impl Scratch {
     }
 
     /// `k′` as the pipeline uses it: at least `k`, at most every vector.
-    fn clamp_kprime(&self, kprime: usize, k: usize) -> usize {
+    pub(crate) fn clamp_kprime(&self, kprime: usize, k: usize) -> usize {
         kprime.max(k).min(self.n_vectors).max(1)
     }
 
     /// Candidates the scan keeps so that about `k′` *distinct* ids survive
     /// the dedup: `⌈k′ · widen⌉`, at most every stored code. Exactly `k′`
     /// for an index without copies (`widen` = 1).
-    fn width(&self, kprime: usize) -> usize {
+    pub(crate) fn width(&self, kprime: usize) -> usize {
         if self.widen <= 1.0 {
             return kprime;
         }
@@ -867,7 +867,7 @@ impl<'a> Searcher<'a> {
 
     /// Panic unless `q` and `scratch` fit this index. Three integer
     /// compares per query.
-    fn check(&self, q: &[f32], scratch: &Scratch) {
+    pub(crate) fn check(&self, q: &[f32], scratch: &Scratch) {
         assert_eq!(q.len(), self.codes.dim, "query dimension mismatch");
         assert_eq!(
             (scratch.dim, scratch.nlist, scratch.n_codes, scratch.n_vectors),
@@ -1172,6 +1172,108 @@ impl<'a> Searcher<'a> {
         scratch.stats.duplicate_candidates = duplicates as u32;
         scratch.stats.tier2_reads = tier2_reads as u32;
         scratch.stats.rerank_ns = t.elapsed().as_nanos() as u64;
+    }
+
+    // -----------------------------------------------------------------------
+    // T4: the per-query halves of a burst-batched round (crate::batch).
+    //
+    // `Searcher::search_round` runs the same three stages as `search`, but
+    // the tier-1 scan of all queries of a round is one shared pass over the
+    // union of their lists. These helpers are the parts of `route_and_scan`
+    // that stay per query, cut at the two points where the shared scan sits.
+    // Each computes what `route_and_scan` computes, with the same operations
+    // on the same inputs, which is what makes the round bit-identical
+    // (docs/engine/batch.md §4).
+    // -----------------------------------------------------------------------
+
+    /// The kernel of the tier-1 scan, when the scan is the lookup-table
+    /// kernel on an f32 query: the only scan a round shares. `None` for the
+    /// scalar reference estimator and the Hamming presets, which
+    /// `search_round` answers one query at a time.
+    pub(crate) fn round_kernel(&self) -> Option<Kernel> {
+        match self.codes.tier1_scan {
+            Tier1Scan::Kernel(kernel) if self.codes.params.encoder.query == QueryMode::Float => Some(kernel),
+            _ => None,
+        }
+    }
+
+    /// Before the shared scan: route `q` into `scratch` (its probe list is
+    /// `scratch.probes()` afterwards) and build its u8 lookup tables into
+    /// `lut`. Starts the query's stats record (`lists_probed`, `centroid_ns`,
+    /// `lut_ns`; `scan_ns` holds the query rotation so far).
+    pub(crate) fn round_prepare(&self, q: &[f32], budget: Budget, scratch: &mut Scratch, lut: &mut LutU8) {
+        let codes = self.codes;
+        let l1: f32 = q.iter().map(|x| x.abs()).sum();
+        assert!(l1.is_finite(), "the query is not finite (NaN or infinity)");
+        scratch.begin();
+
+        let t0 = Instant::now();
+        self.route(q, budget, scratch);
+        let t1 = Instant::now();
+        let Scratch { rotated, luts, .. } = scratch;
+        let q_scan: &[f32] = match &codes.rotation {
+            Some(rot) => {
+                rotated.copy_from_slice(q);
+                rot.apply(rotated);
+                &rotated[..]
+            }
+            None => q,
+        };
+        let t_lut = Instant::now();
+        let (lut_f32, _) = luts.as_mut().expect("the kernel scan needs a dimension with lookup tables");
+        lut_f32.fill(q_scan);
+        lut.requantise(lut_f32);
+        let t2 = Instant::now();
+        scratch.stats = QueryStats {
+            lists_probed: scratch.probes as u32,
+            centroid_ns: (t1 - t0).as_nanos() as u64,
+            lut_ns: (t2 - t_lut).as_nanos() as u64,
+            scan_ns: (t_lut - t1).as_nanos() as u64,
+            ..QueryStats::default()
+        };
+    }
+
+    /// During the shared scan: the exact term `⟨q, reference⟩` of `list` for
+    /// this query, remembered for the rerank exactly as the unbatched scan
+    /// remembers it.
+    #[inline]
+    pub(crate) fn round_reference(&self, q: &[f32], list: u32, scratch: &mut Scratch) -> f32 {
+        let enc = self.codes.params.encoder;
+        let reference = reference_row(enc.reference, &self.codes.global_mean, self.ivf, list);
+        let reference_dot = reference.map_or(0.0, |m| dot(m, q));
+        if enc.reference == Reference::Anchor {
+            scratch.anchor_dot[list as usize] = reference_dot;
+            scratch.touched.push(list);
+        }
+        reference_dot
+    }
+
+    /// After the shared scan: take the query's candidates out of its
+    /// collector and run the rerank stage. `kprime` is already clamped,
+    /// `width` is the collector's size, `scan_ns` this query's share of the
+    /// shared scan (added to what [`Searcher::round_prepare`] recorded).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn round_finish(
+        &self,
+        q: &[f32],
+        params: &SearchParams,
+        kprime: usize,
+        width: usize,
+        collector: &mut Collector,
+        scan_ns: u64,
+        scratch: &mut Scratch,
+    ) {
+        let dedup = params.dedup || self.ivf.copies() > 0;
+        let sorted = matches!(params.rerank, Rerank::None) && !dedup;
+        let t = Instant::now();
+        scratch.candidates.clear();
+        scratch.candidates.reserve(width);
+        scratch.candidates.extend(collector.finish(sorted).iter().map(|&key| collect::unkey(key)));
+        scratch.stats.candidates = scratch.candidates.len() as u32;
+        scratch.stats.scan_ns += scan_ns + t.elapsed().as_nanos() as u64;
+        // `rerank_stage` writes the rerank fields of the record and leaves
+        // the others, like after `route_and_scan`.
+        self.rerank_stage(q, params, dedup.then_some(kprime), scratch);
     }
 }
 

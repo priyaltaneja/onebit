@@ -473,6 +473,37 @@ fn scan_list_scalar<S: Sink>(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[
     }
 }
 
+/// Scan one list for several queries of a round, scalar: every block is
+/// scored for each member in turn. [`Kernel::scan_list_round`] has the
+/// contract.
+fn scan_list_round_scalar<S: Sink>(
+    luts: &[LutU8],
+    tops: &mut [S],
+    members: &[u16],
+    s_m: &[f32],
+    blocks: &[u8],
+    scales: &[f16],
+    ids: &[u32],
+) {
+    let mut pad = [f16::ZERO; BLOCK];
+    let mut scores = [0f32; BLOCK];
+    let block_bytes = luts[members[0] as usize].block_bytes();
+    for (b, block) in blocks.chunks_exact(block_bytes).enumerate() {
+        let start = b * BLOCK;
+        let valid = (ids.len() - start).min(BLOCK);
+        let alpha = block_alpha(scales, start, &mut pad);
+        for (&member, &s_m) in members.iter().zip(s_m) {
+            let (lut, top) = (&luts[member as usize], &mut tops[member as usize]);
+            let mut keep = score_block_scalar(lut, block, alpha, s_m, top.threshold(), &mut scores) & low_bits(valid);
+            while keep != 0 {
+                let t = keep.trailing_zeros() as usize;
+                keep &= keep - 1;
+                top.push(scores[t], ids[start + t]);
+            }
+        }
+    }
+}
+
 /// A mask with the lowest `n` of 32 bits set.
 #[inline]
 fn low_bits(n: usize) -> u32 {
@@ -591,6 +622,196 @@ mod neon {
                     keep &= keep - 1; // clear the lowest set bit
                     top.push(scores[t], ids[start + t]);
                 }
+            }
+        }
+    }
+
+    // ---- T4: several queries of one round over the same block.
+
+    /// The integer stage of [`score_block`] for `N` queries at once: the
+    /// block's 16-byte nibble vector of each position is loaded and split
+    /// into its low and high halves **once**, and then looked up in each
+    /// query's table for that position. `acc[n]` is exactly the four
+    /// accumulators `score_block` would hold for `luts[n]`: the same u8
+    /// table entries added in the same u16 lanes (integer adds, so the order
+    /// could not matter anyway).
+    ///
+    /// Every table must be for this block size (the caller checks).
+    #[target_feature(enable = "neon,fp16")]
+    #[inline]
+    fn accumulate<const N: usize>(luts: [&LutU8; N], block: &[u8]) -> [[uint16x8_t; 4]; N] {
+        let low_nibble = vdupq_n_u8(0x0F);
+        let mut acc = [[vdupq_n_u16(0); 4]; N];
+        for (j, codes) in block.chunks_exact(16).enumerate() {
+            // SAFETY: `chunks_exact(16)` yields exactly 16 bytes.
+            let codes = unsafe { vld1q_u8(codes.as_ptr()) };
+            let low = vandq_u8(codes, low_nibble);
+            let high = vshrq_n_u8::<4>(codes);
+            for n in 0..N {
+                let table: &[u8] = &luts[n].tables[16 * j..16 * j + 16];
+                // SAFETY: the slice above is exactly 16 bytes (bounds-checked).
+                let table = unsafe { vld1q_u8(table.as_ptr()) };
+                let from_low = vqtbl1q_u8(table, low);
+                let from_high = vqtbl1q_u8(table, high);
+                acc[n][0] = vaddw_u8(acc[n][0], vget_low_u8(from_low));
+                acc[n][1] = vaddw_high_u8(acc[n][1], from_low);
+                acc[n][2] = vaddw_u8(acc[n][2], vget_low_u8(from_high));
+                acc[n][3] = vaddw_high_u8(acc[n][3], from_high);
+            }
+        }
+        acc
+    }
+
+    /// The float and mask stages of [`score_block`], from accumulators that
+    /// [`accumulate`] filled: the same two fused multiply-adds per slot, the
+    /// same compare, the same nibble masks. A copy of that code rather than a
+    /// shared helper so that the single-query kernel stays exactly the
+    /// function B3 measured; `round_kernels_are_bit_identical_to_single`
+    /// holds the two together.
+    #[target_feature(enable = "neon,fp16")]
+    #[inline]
+    fn finish_block(
+        acc: [uint16x8_t; 4],
+        lut: &LutU8,
+        alpha: &[f16; BLOCK],
+        s_m: f32,
+        threshold: f32,
+        scores: &mut [f32; BLOCK],
+    ) -> [u64; 2] {
+        let (delta, c) = (vdupq_n_f32(lut.delta), vdupq_n_f32(lut.c));
+        let (s_m, threshold) = (vdupq_n_f32(s_m), vdupq_n_f32(threshold));
+        let mut keep = [vdupq_n_u32(0); 8];
+        for (g, (alpha4, scores4)) in alpha.chunks_exact(4).zip(scores.chunks_exact_mut(4)).enumerate() {
+            let sums = acc[g / 2];
+            let sums = if g % 2 == 0 { vmovl_u16(vget_low_u16(sums)) } else { vmovl_high_u16(sums) };
+            let sums = vcvtq_f32_u32(sums);
+            // SAFETY: as in `score_block`: exactly 4 `f16`s = 4 u16s.
+            let alpha4 = unsafe { vld1_u16(alpha4.as_ptr().cast::<u16>()) };
+            let alpha4 = vcvt_f32_f16(vreinterpret_f16_u16(alpha4));
+            let sign_dot = vfmaq_f32(c, delta, sums);
+            let score = vfmaq_f32(s_m, alpha4, sign_dot);
+            // SAFETY: as in `score_block`: exactly 4 f32s.
+            unsafe { vst1q_f32(scores4.as_mut_ptr(), score) };
+            keep[g] = vcgeq_f32(score, threshold);
+        }
+        let halves = |a: uint32x4_t, b: uint32x4_t| vuzp1q_u16(vreinterpretq_u16_u32(a), vreinterpretq_u16_u32(b));
+        let bytes = |a: uint16x8_t, b: uint16x8_t| vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b));
+        let nibbles = |m: uint8x16_t| vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(m))));
+        let first = bytes(halves(keep[0], keep[1]), halves(keep[2], keep[3]));
+        let second = bytes(halves(keep[4], keep[5]), halves(keep[6], keep[7]));
+        [nibbles(first), nibbles(second)]
+    }
+
+    /// [`score_block`] for `N` queries: one pass over the block's nibble
+    /// vectors, then each query's float stage. `scores[n]` and the returned
+    /// masks are what `score_block` gives for query `n` alone.
+    #[target_feature(enable = "neon,fp16")]
+    #[inline]
+    pub(super) fn score_block_multi<const N: usize>(
+        luts: [&LutU8; N],
+        block: &[u8],
+        alpha: &[f16; BLOCK],
+        s_m: [f32; N],
+        threshold: [f32; N],
+        scores: &mut [[f32; BLOCK]; N],
+    ) -> [[u64; 2]; N] {
+        let acc = accumulate(luts, block);
+        let mut keep = [[0u64; 2]; N];
+        for n in 0..N {
+            keep[n] = finish_block(acc[n], luts[n], alpha, s_m[n], threshold[n], &mut scores[n]);
+        }
+        keep
+    }
+
+    /// Push the surviving slots of one block (the tail of [`scan_list`]'s
+    /// loop body).
+    #[inline(always)]
+    fn push_survivors<S: Sink>(keep: [u64; 2], valid: usize, scores: &[f32; BLOCK], ids: &[u32], start: usize, top: &mut S) {
+        for (half, nibbles) in keep.into_iter().enumerate() {
+            let valid = valid.saturating_sub(16 * half).min(16);
+            let mut keep = nibbles & ONE_PER_NIBBLE & low_nibbles(valid);
+            while keep != 0 {
+                let t = 16 * half + (keep.trailing_zeros() / 4) as usize;
+                keep &= keep - 1;
+                top.push(scores[t], ids[start + t]);
+            }
+        }
+    }
+
+    /// `N` members of a round, starting at `members[j]`, over one block.
+    #[target_feature(enable = "neon,fp16")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn round_group<const N: usize, S: Sink>(
+        luts: &[LutU8],
+        tops: &mut [S],
+        members: &[u16],
+        s_m: &[f32],
+        block: &[u8],
+        alpha: &[f16; BLOCK],
+        valid: usize,
+        ids: &[u32],
+        start: usize,
+        scores: &mut [[f32; BLOCK]; 4],
+    ) {
+        let q: [usize; N] = std::array::from_fn(|n| members[n] as usize);
+        let scores: &mut [[f32; BLOCK]; N] = (&mut scores[..N]).try_into().expect("N <= 4");
+        let keep = score_block_multi(
+            std::array::from_fn(|n| &luts[q[n]]),
+            block,
+            alpha,
+            std::array::from_fn(|n| s_m[n]),
+            std::array::from_fn(|n| tops[q[n]].threshold()),
+            scores,
+        );
+        for n in 0..N {
+            push_survivors(keep[n], valid, &scores[n], ids, start, &mut tops[q[n]]);
+        }
+    }
+
+    /// Scan one list for several queries of a round
+    /// ([`super::Kernel::scan_list_round`] has the contract). Block-outer:
+    /// each block is scored for every member before the next block is
+    /// touched. With `interleave`, members go four (then two) at a time
+    /// through [`score_block_multi`], which also shares the load and the
+    /// nibble split of every position; without it, each member runs the
+    /// unchanged [`score_block`] on the block while it is in L1.
+    #[target_feature(enable = "neon,fp16")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_list_round<S: Sink>(
+        luts: &[LutU8],
+        tops: &mut [S],
+        members: &[u16],
+        s_m: &[f32],
+        blocks: &[u8],
+        scales: &[f16],
+        ids: &[u32],
+        interleave: bool,
+    ) {
+        let mut pad = [f16::ZERO; BLOCK];
+        let mut scores = [[0f32; BLOCK]; 4];
+        let block_bytes = luts[members[0] as usize].block_bytes();
+        let m = members.len();
+        for (b, block) in blocks.chunks_exact(block_bytes).enumerate() {
+            let start = b * BLOCK;
+            let valid = (ids.len() - start).min(BLOCK);
+            let alpha = block_alpha(scales, start, &mut pad);
+            let mut j = 0;
+            if interleave {
+                while j + 4 <= m {
+                    round_group::<4, S>(luts, tops, &members[j..], &s_m[j..], block, alpha, valid, ids, start, &mut scores);
+                    j += 4;
+                }
+                if j + 2 <= m {
+                    round_group::<2, S>(luts, tops, &members[j..], &s_m[j..], block, alpha, valid, ids, start, &mut scores);
+                    j += 2;
+                }
+            }
+            while j < m {
+                let q = members[j] as usize;
+                let keep = score_block(&luts[q], block, alpha, s_m[j], tops[q].threshold(), &mut scores[0]);
+                push_survivors(keep, valid, &scores[0], ids, start, &mut tops[q]);
+                j += 1;
             }
         }
     }
@@ -720,6 +941,39 @@ mod avx2 {
             }
         }
     }
+
+    /// Scan one list for several queries of a round
+    /// ([`super::Kernel::scan_list_round`] has the contract): every block is
+    /// scored for each member in turn, with the unchanged [`score_block`],
+    /// while it is in L1. (No interleaved variant yet: P2's business.)
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub(super) fn scan_list_round<S: Sink>(
+        luts: &[LutU8],
+        tops: &mut [S],
+        members: &[u16],
+        s_m: &[f32],
+        blocks: &[u8],
+        scales: &[f16],
+        ids: &[u32],
+    ) {
+        let mut pad = [f16::ZERO; BLOCK];
+        let mut scores = [0f32; BLOCK];
+        let block_bytes = luts[members[0] as usize].block_bytes();
+        for (b, block) in blocks.chunks_exact(block_bytes).enumerate() {
+            let start = b * BLOCK;
+            let valid = (ids.len() - start).min(BLOCK);
+            let alpha = block_alpha(scales, start, &mut pad);
+            for (&member, &s_m) in members.iter().zip(s_m) {
+                let (lut, top) = (&luts[member as usize], &mut tops[member as usize]);
+                let mut keep = score_block(lut, block, alpha, s_m, top.threshold(), &mut scores) & low_bits(valid);
+                while keep != 0 {
+                    let t = keep.trailing_zeros() as usize;
+                    keep &= keep - 1;
+                    top.push(scores[t], ids[start + t]);
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -835,6 +1089,84 @@ impl Kernel {
             Imp::Avx2 => unsafe { avx2::scan_list(lut, blocks, scales, ids, s_m, top) },
         }
     }
+
+    /// T4: scan one list **once for several queries** of a round.
+    ///
+    /// `members[j]` is the index of a query that probes this list: its
+    /// tables are `luts[members[j]]`, its sink `tops[members[j]]`, and its
+    /// exact term for this list `s_m[j]` (parallel to `members`). Members
+    /// must be distinct. `blocks`, `scales` and `ids` are the list, as for
+    /// [`Kernel::scan_list`].
+    ///
+    /// **What every member's sink receives is exactly what
+    /// [`Kernel::scan_list`] would give it for this list**: the same scores
+    /// (bit for bit: the same integer sums and the same two FMAs), offered
+    /// in the same slot order, filtered by that sink's own threshold read
+    /// once per block. The members share only the *loads* of the list; no
+    /// member's result depends on another's.
+    ///
+    /// `order` is the loop nest ([`RoundLoop`]). One member is always the
+    /// plain [`Kernel::scan_list`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_list_round<S: Sink>(
+        self,
+        order: RoundLoop,
+        luts: &[LutU8],
+        tops: &mut [S],
+        members: &[u16],
+        s_m: &[f32],
+        blocks: &[u8],
+        scales: &[f16],
+        ids: &[u32],
+    ) {
+        assert_eq!(members.len(), s_m.len(), "one exact term per member");
+        if members.len() == 1 || order == RoundLoop::ListOuter {
+            for (&member, &s_m) in members.iter().zip(s_m) {
+                self.scan_list(&luts[member as usize], blocks, scales, ids, s_m, &mut tops[member as usize]);
+            }
+            return;
+        }
+        for (&member, &s_m) in members.iter().zip(s_m) {
+            assert!((member as usize) < tops.len(), "member {member} has no sink");
+            check_list(&luts[member as usize], blocks, scales, ids, s_m);
+        }
+        match self.0 {
+            Imp::Scalar => scan_list_round_scalar(luts, tops, members, s_m, blocks, scales, ids),
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: `Imp::Neon` is only constructed in `available`, after
+            // `neon` and `fp16` were detected on this CPU.
+            Imp::Neon => unsafe {
+                neon::scan_list_round(luts, tops, members, s_m, blocks, scales, ids, order == RoundLoop::Interleaved)
+            },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `Imp::Avx2` is only constructed in `available`, after
+            // `avx2`, `fma` and `f16c` were detected on this CPU.
+            Imp::Avx2 => unsafe { avx2::scan_list_round(luts, tops, members, s_m, blocks, scales, ids) },
+        }
+    }
+}
+
+/// The loop nest of [`Kernel::scan_list_round`] (T4). All three give every
+/// query the same candidates; they differ in where the list's bytes are when
+/// the second and later members read them. Measured in docs/engine/batch.md
+/// §3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoundLoop {
+    /// Each member scans the whole list, one after the other: the list
+    /// (about 130 KB at 4,000 codes) is read from L2 by the second and later
+    /// members. The single-query kernel, unchanged.
+    ListOuter,
+    /// Each 32-code block (1 KB) is scored for every member before the next
+    /// block is touched: the block is read from L1 by the second and later
+    /// members. The single-query block kernel, unchanged.
+    BlockOuter,
+    /// Block-outer, with members taken four (then two) at a time through one
+    /// pass over the block's nibble vectors: each 16-byte vector is loaded
+    /// and split into nibbles once and looked up in four tables while it is
+    /// in a register. NEON only so far; the other kernels run
+    /// [`RoundLoop::BlockOuter`].
+    #[default]
+    Interleaved,
 }
 
 #[cfg(test)]
@@ -1186,6 +1518,135 @@ mod tests {
             assert_kernels_agree(&lut, &codes, &random_scales(n, &mut rng), 0.4, &format!("n = {n}"));
             assert_kernels_agree(&lut, &codes, &extreme_scales(n, &mut rng), -0.7, &format!("n = {n}, extreme α′"));
         }
+    }
+
+    // --- T4: the round kernels ------------------------------------------------
+
+    /// A sink that keeps everything it is offered, in the order offered,
+    /// with a threshold the test moves by hand.
+    struct Tape {
+        threshold: f32,
+        pushed: Vec<(u32, u32)>,
+    }
+
+    impl Sink for Tape {
+        fn threshold(&self) -> f32 {
+            self.threshold
+        }
+
+        fn push(&mut self, score: f32, id: u32) {
+            self.pushed.push((score.to_bits(), id));
+        }
+    }
+
+    /// The contract of `scan_list_round`: every member's sink is offered
+    /// exactly what `scan_list` offers it alone: the same scores (bits), for
+    /// the same ids, in the same order, under that member's own threshold.
+    /// For every kernel, every loop nest, 1 to 11 members (so groups of
+    /// four, two and one all occur), members that are not `0..m`, and lists
+    /// with and without a partial last block, at three dimensions.
+    #[test]
+    fn round_kernels_are_bit_identical_to_single() {
+        let mut rng = SplitMix64::new(17);
+        for dim in [8usize, 64, DIM, MAX_DIM] {
+            let code_bytes = dim / 8;
+            for n in [0usize, 1, 31, 32, 33, 100, 321] {
+                let codes = random_codes(n, code_bytes, &mut rng);
+                let blocks = pack_blocks(&codes, code_bytes);
+                let scales = if n % 2 == 0 { random_scales(n, &mut rng) } else { extreme_scales(n, &mut rng) };
+                let ids = ids_for(n);
+                // Twelve queries; a round uses some of them.
+                let luts: Vec<LutU8> = (0..12).map(|_| LutU8::new(&random_query(dim, &mut rng))).collect();
+                for m in 1..=11usize {
+                    // Members: distinct, not in order of index, not from 0.
+                    let members: Vec<u16> = (0..m).map(|j| ((5 + 7 * j) % 12) as u16).collect();
+                    let s_m: Vec<f32> = (0..m).map(|j| 0.3 - 0.11 * j as f32).collect();
+                    // A different threshold per member: none, low, mid-range.
+                    let threshold = |j: usize| [f32::NEG_INFINITY, -0.2, 0.25][j % 3] + s_m[j] * (j % 3 != 0) as u32 as f32;
+                    for kernel in Kernel::available() {
+                        let alone: Vec<Vec<(u32, u32)>> = (0..m)
+                            .map(|j| {
+                                let mut tape = Tape { threshold: threshold(j), pushed: Vec::new() };
+                                kernel.scan_list(&luts[members[j] as usize], &blocks, &scales, &ids, s_m[j], &mut tape);
+                                tape.pushed
+                            })
+                            .collect();
+                        for order in [RoundLoop::ListOuter, RoundLoop::BlockOuter, RoundLoop::Interleaved] {
+                            let mut tapes: Vec<Tape> =
+                                (0..12).map(|_| Tape { threshold: f32::INFINITY, pushed: Vec::new() }).collect();
+                            for j in 0..m {
+                                tapes[members[j] as usize].threshold = threshold(j);
+                            }
+                            kernel.scan_list_round(order, &luts, &mut tapes, &members, &s_m, &blocks, &scales, &ids);
+                            for j in 0..m {
+                                assert_eq!(
+                                    tapes[members[j] as usize].pushed,
+                                    alone[j],
+                                    "{}, {order:?}, dim {dim}, n {n}, member {j} of {m}",
+                                    kernel.name()
+                                );
+                            }
+                            // Queries that are not members are never touched.
+                            let untouched = (0..12u16).filter(|q| !members.contains(q));
+                            assert!(untouched.into_iter().all(|q| tapes[q as usize].pushed.is_empty()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// With real collectors, whose thresholds move as they fill: the round
+    /// scan leaves every collector with the candidates the single scan does.
+    #[test]
+    fn round_kernels_fill_collectors_like_the_single_scan() {
+        use crate::collect::Collector;
+        let mut rng = SplitMix64::new(23);
+        let n = 3000;
+        let codes = random_codes(n, CODE, &mut rng);
+        let blocks = pack_blocks(&codes, CODE);
+        let (scales, ids) = (random_scales(n, &mut rng), ids_for(n));
+        let luts: Vec<LutU8> = (0..7).map(|_| LutU8::new(&random_query(DIM, &mut rng))).collect();
+        let members: Vec<u16> = vec![6, 0, 3, 1, 5, 2, 4];
+        let s_m: Vec<f32> = (0..7).map(|j| 0.05 * j as f32).collect();
+        for kernel in Kernel::available() {
+            for k in [1usize, 10, 200] {
+                let alone: Vec<Vec<u64>> = (0..7)
+                    .map(|j| {
+                        let mut c = Collector::with_capacity(k);
+                        kernel.scan_list(&luts[members[j] as usize], &blocks, &scales, &ids, s_m[j], &mut c);
+                        c.finish(true).to_vec()
+                    })
+                    .collect();
+                for order in [RoundLoop::ListOuter, RoundLoop::BlockOuter, RoundLoop::Interleaved] {
+                    let mut tops: Vec<Collector> = (0..7).map(|_| Collector::with_capacity(k)).collect();
+                    kernel.scan_list_round(order, &luts, &mut tops, &members, &s_m, &blocks, &scales, &ids);
+                    for j in 0..7 {
+                        let q = members[j] as usize;
+                        assert_eq!(tops[q].finish(true), &alone[j][..], "{}, {order:?}, k {k}, member {j}", kernel.name());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not finite")]
+    fn a_round_refuses_a_non_finite_list_term() {
+        let mut rng = SplitMix64::new(1);
+        let codes = random_codes(40, CODE, &mut rng);
+        let luts = vec![LutU8::new(&random_query(DIM, &mut rng)), LutU8::new(&random_query(DIM, &mut rng))];
+        let mut tops = vec![TopK::new(5), TopK::new(5)];
+        Kernel::detect().scan_list_round(
+            RoundLoop::Interleaved,
+            &luts,
+            &mut tops,
+            &[0, 1],
+            &[0.1, f32::NAN],
+            &pack_blocks(&codes, CODE),
+            &random_scales(40, &mut rng),
+            &ids_for(40),
+        );
     }
 
     #[test]

@@ -1,0 +1,15 @@
+{
+ "passes_qps": [
+  1241.4855073260476
+ ],
+ "qps": 1241.4855073260476,
+ "mean_service_us": 2416.4588590604026,
+ "config": {
+  "index": "data/index/msmarco_n2200_s1.2_b6",
+  "nprobe": 220,
+  "kprime": 2000,
+  "workers": 3,
+  "sat_secs": 3
+ },
+ "git": "6a0a51b-dirty"
+}

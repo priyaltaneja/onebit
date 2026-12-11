@@ -45,11 +45,25 @@ Statistics:
   real.
 
 Trace-driven simulation: replay the recorded intended arrival times and the
-recorded per-query service times through an ideal `c`-server FIFO queue (no
+recorded per-query service times through an ideal `c`-server queue (no
 wake-up cost, no lock, no generator lag). "measured / simulated" then says how
 much of the round latency the ideal queue already explains. A ratio near 1
 means the tail is queueing; above 1 is harness or interference overhead
 *beyond* what the service times already contain.
+
+Server policies (T1). The run's config names the queue discipline (`sched`:
+fifo, round-srpt, edf) and the admission rule (`admit`: none, shed-round):
+
+- The simulation replays the *same discipline* (`simulate_policy`), so
+  measured / simulated keeps its meaning under every policy. Admission
+  decisions are taken as recorded: a shed round has no service time to
+  replay, so the simulated queue holds exactly the admitted rounds.
+- A shed round was never served. Latency percentiles are over **admitted**
+  rounds, and the **shed rate** (shed rounds / offered rounds) is reported
+  next to them, with the same bootstrap.
+- With a deadline: **goodput** = rounds completed within the deadline per
+  second (shed rounds and late rounds do not count), and the share of
+  offered / of admitted rounds that met it.
 """
 
 from __future__ import annotations
@@ -111,6 +125,137 @@ def simulate_fifo(arrival, service, c: int) -> tuple[np.ndarray, np.ndarray]:
     out_start[order] = start
     out_done[order] = done
     return out_start, out_done
+
+
+SRPT_DEFAULT_AGE_NS = 10e6  # loadgen::SRPT_DEFAULT_AGE_NS
+
+
+def simulate_policy(arrival, service, group, c: int, sched: str = "fifo", age_ns: float = math.inf,
+                    deadline_ns: float | None = None, admit: str = "none", ewma0: float = 0.0,
+                    admit_into_empty: bool = True):
+    """Ideal c-server queue under the server policies of `loadgen.rs` (T1).
+
+    One row per sub-query: its arrival (release) time, its service time and
+    the round it belongs to (`group`). Rows of one round with one arrival time
+    are released together, as a burst. Returns (start, done, shed) in the
+    input order.
+
+    Disciplines (which queued sub-query a free server takes):
+
+      fifo        release order (ties: input order)
+      round-srpt  the round with the smallest  release + unserved × age_ns,
+                  ties to the round released first. `age_ns = inf` is pure
+                  "fewest unserved sub-queries first".
+      edf         the round with the earliest  release + deadline_ns
+
+    Admission (`admit="shed-round"`): at its release a round of w sub-queries
+    is rejected whole when something is queued and
+
+        (queued sub-queries + w) × ewma ÷ c  >  deadline_ns
+
+    where `ewma` is the moving average (weight 1/8, first sample replaces
+    `ewma0 = 0`) of the service times completed so far. A round that finds
+    the queue empty is always admitted: the average only moves when
+    something is served, so without that rule one stall could lock every
+    later round out (`loadgen::shed_decision`). `admit_into_empty=False`
+    switches the rule off, to show that lock-out. A shed row has
+    start = done = arrival and shed = True. The default (`admit="none"`)
+    admits everything; to replay a measured run, pass only its admitted rows.
+
+    Arrivals are replayed as given: a round that the workload chained on an
+    earlier round's completion keeps its recorded release time.
+
+    Event loop: `free` holds the instants at which the c servers become free.
+    The next event is the next release, if it is no later than the next
+    possible dequeue (a tie goes to the release), otherwise a dequeue at
+    max(earliest free server, last release). The queue is a heap of rounds;
+    serving from the top round can only lower its key, so it stays on top
+    (the same argument as `SchedQueue::pop`).
+    """
+    if sched not in ("fifo", "round-srpt", "edf"):
+        raise ValueError(f"unknown discipline {sched!r}")
+    if admit not in ("none", "shed-round"):
+        raise ValueError(f"unknown admission rule {admit!r}")
+    if (sched == "edf" or admit != "none") and deadline_ns is None:
+        raise ValueError("edf and shed-round need a deadline")
+    arrival = np.asarray(arrival, dtype=np.float64)
+    service = np.asarray(service, dtype=np.float64)
+    group = np.asarray(group)
+    n = len(arrival)
+    order = np.argsort(arrival, kind="stable")
+    a, g, s = arrival[order].tolist(), group[order].tolist(), service[order].tolist()
+    # Release units: maximal runs of equal (arrival, round) in arrival order.
+    bounds = [0] + [i for i in range(1, n) if a[i] != a[i - 1] or g[i] != g[i - 1]] + [n]
+    start, done, shed = [0.0] * n, [0.0] * n, [False] * n
+    free = [-math.inf] * c
+    heap: list[list] = []  # [key, seq, next, end, release]
+    completions: list[tuple[float, float]] = []  # (done, service), for the moving average
+    ewma, queued, now, u, n_units = float(ewma0), 0, -math.inf, 0, len(bounds) - 1
+    pure = math.isinf(age_ns)
+
+    def key(release: float, unserved: int, seq: int):
+        if sched == "fifo":
+            return seq
+        if sched == "edf":
+            return release + deadline_ns
+        return (unserved, release) if pure else release + unserved * age_ns
+
+    while u < n_units or heap:
+        if u < n_units and (not heap or a[bounds[u]] <= max(free[0], now)):
+            lo, hi = bounds[u], bounds[u + 1]
+            now = a[lo]
+            if admit == "shed-round":
+                while completions and completions[0][0] <= now:
+                    x = heapq.heappop(completions)[1]
+                    ewma = x if ewma == 0 else ewma + (x - ewma) / 8
+                if (queued > 0 or not admit_into_empty) and (queued + hi - lo) * ewma / c > deadline_ns:
+                    for i in range(lo, hi):
+                        start[i] = done[i] = now
+                        shed[i] = True
+                    u += 1
+                    continue
+            heapq.heappush(heap, [key(now, hi - lo, u), u, lo, hi, now])
+            queued += hi - lo
+            u += 1
+            continue
+        t = max(free[0], now)
+        top = heap[0]
+        i = top[2]
+        start[i], done[i] = t, t + s[i]
+        heapq.heapreplace(free, done[i])
+        if admit == "shed-round":
+            heapq.heappush(completions, (done[i], s[i]))
+        queued -= 1
+        if i + 1 == top[3]:
+            heapq.heappop(heap)
+        else:
+            top[2] = i + 1
+            top[0] = key(top[4], top[3] - top[2], top[1])  # falls or stays: still the top
+    out = [np.empty(n, dtype=np.float64), np.empty(n, dtype=np.float64), np.empty(n, dtype=bool)]
+    out[0][order], out[1][order], out[2][order] = start, done, shed
+    return tuple(out)
+
+
+def policy_of(cfg: dict) -> dict:
+    """The server policy named by a run's config (absent keys = the baseline)."""
+    age = cfg.get("srpt_age_ms", SRPT_DEFAULT_AGE_NS / 1e6)
+    deadline = cfg.get("deadline_ms")
+    return {
+        "sched": cfg.get("sched", "fifo"),
+        "admit": cfg.get("admit", "none"),
+        "age_ns": math.inf if age == "inf" else float(age) * 1e6,
+        "deadline_ns": float(deadline) * 1e6 if deadline else None,
+        "serve_late": bool(cfg.get("serve_late", False)),
+    }
+
+
+def policy_label(pol: dict) -> str:
+    out = pol["sched"]
+    if pol["sched"] == "round-srpt":
+        out += " (pure)" if math.isinf(pol["age_ns"]) else f" (age {pol['age_ns'] / 1e6:g} ms)"
+    if pol["admit"] != "none":
+        out += f" + {pol['admit']}"
+    return out
 
 
 def aggregate_rounds(q: pd.DataFrame, response_col: str = "response") -> pd.DataFrame:
@@ -381,27 +526,52 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
     c, mode = int(cfg["workers"]), cfg["mode"]
     rng = np.random.default_rng(seed)
 
+    pol = policy_of(cfg)
+    deadline_ns = pol["deadline_ns"]
+
     df = df.copy()
     df["wait"] = df["t_dequeue_ns"] - df["t_intended_ns"]
     df["service"] = df["t_done_ns"] - df["t_dequeue_ns"]
     df["response"] = df["t_done_ns"] - df["t_intended_ns"]
+    if "shed" not in df:
+        df["shed"] = 0  # records written before T1
+    if "run" not in df:
+        df["run"] = 0
 
     # Simulate on the full trace (warm-up included: its backlog is real).
     # Pooled runs are separated by an idle gap, so one pass simulates each alone.
-    _, sim_done = simulate_fifo(df["t_intended_ns"].to_numpy(), df["service"].to_numpy(), c)
-    df["sim_response"] = sim_done - df["t_intended_ns"].to_numpy()
-    if "run" not in df:
-        df["run"] = 0
+    # Shed rounds are left out: they were never queued and have no service time.
+    adm = (df["shed"] == 0).to_numpy()
+    t_int, svc = df["t_intended_ns"].to_numpy()[adm], df["service"].to_numpy()[adm]
+    if pol["sched"] == "fifo":
+        _, sim_done = simulate_fifo(t_int, svc, c)
+    else:
+        rid = df["task"].to_numpy()[adm] * (int(df["round_idx"].max()) + 1) + df["round_idx"].to_numpy()[adm]
+        _, sim_done, _ = simulate_policy(t_int, svc, rid, c, pol["sched"], pol["age_ns"], deadline_ns)
+    df["sim_response"] = 0.0
+    df.loc[adm, "sim_response"] = sim_done - t_int
 
     # A round is dropped if any member is warm-up; a task if any round is.
     rounds_all = aggregate_rounds(df)
     tasks_all = aggregate_tasks(rounds_all)
     keep_round = rounds_all.loc[rounds_all["warmup"] == 0, ["task", "round_idx"]]
     q = df.merge(keep_round, on=["task", "round_idx"])
-    q, starts, lens = _round_layout(q)
+    # Offered rounds (the bootstrap units), in (task, round) order …
+    q_all, starts_all, _ = _round_layout(q)
+    n_offered = len(starts_all)
+    r_shed = q_all["shed"].to_numpy()[starts_all] == 1
+    n_shed = int(r_shed.sum())
+    r_release = np.minimum.reduceat(q_all["t_intended_ns"].to_numpy(dtype=np.float64), starts_all)
+    span_all = q_all.groupby("run")["t_intended_ns"].agg(["min", "max"])
+    span_s = float((span_all["max"] - span_all["min"]).sum()) / 1e9
+    # … and the admitted ones, which are the only ones with a latency.
+    # `adm_of[i]` is offered round i's position among the admitted (−1: shed).
+    q, starts, lens = _round_layout(q_all[q_all["shed"] == 0])
     n_rounds = len(starts)
+    adm_of = np.where(r_shed, -1, np.cumsum(~r_shed) - 1)
+    has_policy_rows = pol["admit"] != "none" or n_shed > 0
     if n_rounds < 2:
-        sys.exit("fewer than 2 measured rounds: nothing to analyse (shorter --warmup-secs?)")
+        sys.exit("fewer than 2 measured (admitted) rounds: nothing to analyse (shorter --warmup-secs?)")
 
     resp = q["response"].to_numpy(dtype=np.float64)
     sim = q["sim_response"].to_numpy(dtype=np.float64)
@@ -409,19 +579,23 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
     r_sim = np.maximum.reduceat(sim, starts)
     tasks = tasks_all[tasks_all["warmup"] == 0]
     t_lat = tasks["latency"].to_numpy(dtype=np.float64)
-    # Bootstrap units. Rounds are in (task, round) order, the order of `starts`.
-    r_release = q["t_intended_ns"].to_numpy(dtype=np.float64)
-    r_release = np.minimum.reduceat(r_release, starts)
     block_ns = block_secs * 1e9
     r_blocks = time_blocks(r_release, block_ns) if bootstrap == "block" else []
     t_blocks = time_blocks(tasks["first_release"].to_numpy(), block_ns) if bootstrap == "block" else []
 
     def round_stats(pick: np.ndarray | None) -> dict[str, float]:
-        """All round-resampled statistics for one (re)sample of rounds."""
+        """All round-resampled statistics for one (re)sample of *offered*
+        rounds. Latencies are of the admitted rounds among them."""
         if pick is None:
-            qr, rm, rs = resp, r_meas, r_sim
+            qr, rm, rs, offered = resp, r_meas, r_sim, n_offered
         else:
-            qr, rm, rs = resp[_gather(starts, lens, pick)], r_meas[pick], r_sim[pick]
+            offered = len(pick)
+            pick = adm_of[pick]
+            pick = pick[pick >= 0]
+            if len(pick) == 0:  # a resample in which every round was shed
+                qr = rm = rs = np.array([math.nan])
+            else:
+                qr, rm, rs = resp[_gather(starts, lens, pick)], r_meas[pick], r_sim[pick]
         out = {}
         for p, v in zip(QUERY_PCTS, pct(qr, QUERY_PCTS)):
             out[f"query_p{p:g}"] = v
@@ -432,12 +606,23 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
             out[f"ratio_round_p{p:g}"] = vm / vs if vs > 0 else math.nan
         for ms in slo_ms:
             out[f"slo_{ms:g}ms"] = float(np.mean(rm <= ms * 1e6))
+        admitted = int(np.sum(~np.isnan(rm)))
+        if has_policy_rows:
+            out["shed_rate"] = 1.0 - admitted / offered
+        if deadline_ns is not None:
+            ok = int(np.sum(rm <= deadline_ns))
+            out["deadline_ok_offered"] = ok / offered
+            out["deadline_ok_admitted"] = ok / admitted if admitted else math.nan
+            # Rounds within the deadline per second. The time span of a block
+            # resample is the original one (same number of blocks), so the
+            # resampled rate is the offered rate times the share that made it.
+            out["goodput_rps"] = ok / offered * (n_offered / span_s) if span_s > 0 else math.nan
         return out
 
     point = round_stats(None)
     reps: dict[str, list[float]] = {k: [] for k in point}
     for _ in range(n_boot):
-        pick = block_resample(r_blocks, rng) if bootstrap == "block" else rng.integers(0, n_rounds, n_rounds)
+        pick = block_resample(r_blocks, rng) if bootstrap == "block" else rng.integers(0, n_offered, n_offered)
         for k, v in round_stats(pick).items():
             reps[k].append(v)
 
@@ -461,8 +646,6 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
     wait = q["wait"].to_numpy(dtype=np.float64)
     lag = (q["t_enqueue_ns"] - q["t_intended_ns"]).to_numpy(dtype=np.float64)
     widths = np.unique(lens)
-    span = q.groupby("run")["t_intended_ns"].agg(["min", "max"])
-    span_s = float((span["max"] - span["min"]).sum()) / 1e9
 
     # Per-run values of the headline percentiles (the spread across arrival seeds).
     per_run = []
@@ -476,6 +659,12 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
         for p_, v in zip(QUERY_PCTS, pct(qm, QUERY_PCTS)):
             row[f"query_p{p_:g}"] = float(v)
         row["service_p50"] = float(pct(service[run_of_query == r], 50))
+        if has_policy_rows:
+            in_run = q_all["run"].to_numpy()[starts_all] == r
+            row["n_rounds_offered"] = int(in_run.sum())
+            row["shed_rate"] = float(r_shed[in_run].mean())
+        if deadline_ns is not None:
+            row["deadline_ok_offered"] = float(np.sum(rm <= deadline_ns) / max(1, row.get("n_rounds_offered", len(rm))))
         per_run.append(row)
 
     res = {
@@ -501,9 +690,21 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
         "n_blocks": len(r_blocks) if bootstrap == "block" else None,
         "slo_ms": [float(x) for x in slo_ms],
         "per_run": per_run,
+        # Round latency by width (admitted rounds): a discipline that favours
+        # narrow rounds moves these apart while the pooled percentiles hide it.
+        "by_width": [
+            {"width": int(w), "n_rounds": int((lens == w).sum()),
+             **{f"round_p{p_:g}": float(v) for p_, v in zip(ROUND_PCTS, pct(r_meas[lens == w], ROUND_PCTS))},
+             **{f"sim_round_p{p_:g}": float(v) for p_, v in zip(ROUND_PCTS, pct(r_sim[lens == w], ROUND_PCTS))}}
+            for w in widths
+        ],
         "tail_attribution": attribute_tail(q, c, tail_frac),
+        "policy": {**pol, "age_ns": None if math.isinf(pol["age_ns"]) else pol["age_ns"], "label": policy_label(pol)},
         "n_queries": int(len(q)),
         "n_rounds": int(n_rounds),
+        "n_rounds_offered": int(n_offered),
+        "n_rounds_shed": n_shed,
+        "offered_rounds_per_sec": float(n_offered / span_s) if span_s > 0 else None,
         "n_tasks": int(len(tasks)),
         "widths": [int(w) for w in widths],
         "measured_qps": float(len(q) / span_s) if span_s > 0 else None,
@@ -694,13 +895,30 @@ def render_markdown(res: dict) -> str:
             k = f"{kind}_p{p:g}"
             if k in m:
                 lines.append(f"| {LABELS[kind]} p{p:g} | {_ms(m[k]['value'])} | {_ms(m[k]['ci_lo'])} – {_ms(m[k]['ci_hi'])} |")
+    pol = res.get("policy") or {}
+    if "shed_rate" in m or "goodput_rps" in m:
+        lines += ["", f"| policy: {pol.get('label', 'fifo')} | value | 95% CI |", "|---|---:|---|"]
+        if "shed_rate" in m:
+            x = m["shed_rate"]
+            lines.append(f"| **shed rate** ({res['n_rounds_shed']} of {res['n_rounds_offered']} offered rounds; the latencies "
+                         f"above are of the admitted ones) | {x['value'] * 100:.2f}% | {x['ci_lo'] * 100:.2f} – {x['ci_hi'] * 100:.2f}% |")
+        if "goodput_rps" in m:
+            d = pol["deadline_ns"] / 1e6
+            for k, label, scale, unit in (
+                ("goodput_rps", f"goodput: rounds completed within {d:g} ms, per second "
+                                f"(offered {res['offered_rounds_per_sec']:.1f}/s)", 1.0, ""),
+                ("deadline_ok_offered", f"share of offered rounds within {d:g} ms", 100.0, "%"),
+                ("deadline_ok_admitted", f"share of admitted rounds within {d:g} ms", 100.0, "%"),
+            ):
+                x = m[k]
+                lines.append(f"| {label} | {x['value'] * scale:.2f}{unit} | {x['ci_lo'] * scale:.2f} – {x['ci_hi'] * scale:.2f}{unit} |")
     lines += ["", "| SLO: rounds within | attainment | 95% CI |", "|---|---:|---|"]
     for ms in res.get("slo_ms", SLO_MS):
         s = m[f"slo_{ms:g}ms"]
         lines.append(f"| {ms:g} ms | {s['value'] * 100:.2f}% | {s['ci_lo'] * 100:.2f} – {s['ci_hi'] * 100:.2f}% |")
     lines += [
         "",
-        f"| round latency | measured (ms) | simulated ideal {res['workers']}-server FIFO (ms) | measured ÷ simulated | 95% CI |",
+        f"| round latency | measured (ms) | simulated ideal {res['workers']}-server {res.get('policy', {}).get('sched', 'fifo')} queue (ms) | measured ÷ simulated | 95% CI |",
         "|---|---:|---:|---:|---|",
     ]
     for p in ROUND_PCTS:
@@ -771,7 +989,7 @@ def plot_ccdf(res: dict, path: Path) -> None:
     series = [
         ("query response", res["_curves"]["query"], "#257de0", "-"),
         ("round latency, measured", res["_curves"]["round"], "#f47230", "-"),
-        ("round latency, ideal FIFO simulation", res["_curves"]["sim_round"], "#00b894", "--"),
+        (f"round latency, ideal {(res.get('policy') or {}).get('sched', 'fifo')} simulation", res["_curves"]["sim_round"], "#00b894", "--"),
     ]
     fig, ax = plt.subplots(figsize=(7.2, 4.4), dpi=160)
     for label, x, color, style in series:

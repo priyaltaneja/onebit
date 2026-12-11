@@ -119,22 +119,125 @@ Two runs count as an A/A pair when their `config_hash` matches. Pass `--sat-qps`
 
 `scripts/e3_runs.py` is the E3 measurement plan as code (phases `null`, `sat`, `grid`, `aa`, `dispersed`, `drg`; interleaved order; resumable), and `scripts/e3_report.py` pools, analyses, attaches quality from the offline `bench index --out-ids` runs of the same configuration, and writes `results/e3/report.md` and the plots.
 
+## 7b. Server policies (T1): queue discipline and admission control
+
+The server model in `src/loadgen.rs` has two policy knobs. Both live in the harness, not in the engine: they decide *which* queued sub-query a free worker takes and *whether* a round is queued at all.
+
+**New `load` flags**
+
+| Flag | Meaning |
+|---|---|
+| `--sched fifo` | Default. Sub-queries in enqueue order: the E1/E3 baseline, same code path and same `config_hash` as before. |
+| `--sched round-srpt` | A free worker takes the next sub-query of the round with the **fewest unserved sub-queries** (ties: the round released first). Adapted from Rein's Shortest Bottleneck First (below). |
+| `--srpt-age-ms A` or `inf` | Ageing step of `round-srpt`, default 10. The priority is `release + unserved × A`, smallest first. `inf` is pure SRPT; 0 is release order. |
+| `--sched edf` | Earliest round deadline first: `release + --deadline-ms`. Needs `--deadline-ms`. |
+| `--admit shed-round` | At a round's release, reject the whole round if the queue is not empty and `lag + (queued + w) × EWMA(service) ÷ c > --deadline-ms`. Burst mode only. |
+| `--service-est-ms S` | The service estimate before the first completion. Default: the mean of the in-process saturation run, or none (admit until a query has been served) with `--sat-qps`. |
+| `--serve-late` | With `--deadline-ms`: do not drop sub-queries dequeued past the deadline. The deadline then only orders (EDF) and admits (shed-round), so quality does not depend on load. Without it, the E1 behaviour stays: late sub-queries are dropped and count as zero. |
+
+The CSV gains a last column `shed` (1 for every sub-query of a rejected round; such rows have `t_dequeue = t_done = t_enqueue`, the instant of the "busy" answer). The summary's `run` object gains `rounds`, `shed_rounds`, `shed_records`, `service_init_us`, `service_ewma_end_us`. Policy keys (`sched`, `srpt_age_ms`, `admit`, `service_est_ms`, `serve_late`) enter `config`, and so the hash, only when they differ from the baseline.
+
+**Rein, adapted.** Rein (Reda et al., EuroSys'17) schedules multiget requests in a key-value store. A multiget is done when its slowest operation is done, and that is decided by its *bottleneck*: the server on which it has the most work queued. Shortest Bottleneck First serves the multigets with the smallest bottleneck first, and gives the slack of their non-bottleneck operations to other requests. A round here is a multiget, with two simplifications. The whole round is on one node, so its bottleneck is this queue. And a sub-query costs about the same whatever it is (E3: work varies ~7% at a fixed nprobe on fixed-size lists), so the size of the bottleneck is just the *count* of the round's sub-queries not yet handed to a worker. That gives "fewest unserved first". There is no slack to hand out on a single node.
+
+**What FIFO already does.** A burst is enqueued under one lock, so a FIFO queue serves a round's sub-queries consecutively. It never interleaves two rounds. When every round has the same width, FIFO, round-srpt (any ageing) and edf serve in exactly the same order: a round in service has fewer unserved sub-queries than any round behind it, and equal relative deadlines mean release order. This is tested on random interleavings in Rust (`uniform_width_makes_all_three_disciplines_identical`) and in the simulator, and the replay of all 16 E3 points gives identical completion times to the nanosecond (`results/t1/whatif.md` §1). The disciplines differ only when widths are mixed, which is why `scripts/t1_runs.py` adds mixed-width cells (the w = 4 and w = 8 rounds of one source, alternating).
+
+**No starvation.** Pure SRPT can keep a wide round waiting behind an endless stream of narrow ones. With the aged key `release + unserved × A`, a round X released at `t` with `r` unserved sub-queries has key ≤ `t + r·A`, and the key only falls. A round released after `t + (r − 1)·A` has key > `t + r·A` for as long as anything of it is queued, so it never passes X. Only rounds released in a window of `(r − 1)·A` after X can; that is a finite amount of work. Test: `aged_srpt_cannot_starve_a_wide_round` (pure SRPT starves X for the whole stream; aged, exactly the rounds inside the window pass).
+
+**Data structure.** FIFO is the same ring buffer of record indices as before. The other two use a binary min-heap with one entry per *queued round* (key, arrival sequence, the range of its unserved records), reserved for every round of the plan before the clock starts. A dequeue reads the root and advances its range; the root's key can only fall (SRPT) or stay (EDF), so it is still the root and nothing moves: O(1). Only the dequeue that empties a round, and a round's enqueue, cost O(log R) for R queued rounds. Per sub-query that is O(1 + log R ÷ w) amortised under a lock held for tens of nanoseconds, against milliseconds of service. One bucket per unserved-count would be O(1) for pure SRPT but cannot hold an aged key or a deadline; a tree map allocates. The run reports the heap's capacity before and after (`queue_capacity_before_after`); the tests assert they are equal.
+
+**Admission control.** The estimate is everything ahead of the round plus the round itself, shared among the workers, at the recent service time:
+
+```text
+estimate = (queued sub-queries + w) × EWMA(service) ÷ c        shed if queued > 0 and lag + estimate > deadline
+```
+
+- The EWMA has weight 1/8 and is updated at every completed service (only when admission is on, so the baseline path is untouched). It follows the load-dependent service time E3 measured.
+- **The empty-queue exception is a liveness rule.** The average only moves when something is served. Replaying E3's traces without the exception, a stall inflated the average past `deadline × c ÷ w` and the rule then shed every remaining round: 11 of the 32 (point, deadline) rows shed more than 99% of their rounds (`results/t1/whatif.md` §2; `simulate_policy(..., admit_into_empty=False)` reproduces it). A round that finds the queue empty is always admitted, and its `w` services pull the average back.
+- The estimate is a fluid one. It ignores the residual of the queries already on workers and the rounding of the last wave of `c`, so an admitted round can be up to two service times late even with exact service times. It assumes FIFO order.
+- A shed round is rejected **whole and at once**: no worker time is spent on it, the agent has its answer at the decision instant and could retry elsewhere. The task's next round is released one think time later.
+- The decision is a pure function of (queued, w, EWMA, c, lag, deadline), taken under the queue lock: `loadgen::shed_decision`.
+
+**What the analysis reports** (`scripts/analyze_load.py`, from the run's config):
+
+- **Shed rate** = shed rounds ÷ offered rounds, with a block-bootstrap interval, printed next to the latencies. Latency percentiles are over admitted rounds only.
+- With a deadline: **goodput** = rounds completed within the deadline per second, and the share of offered and of admitted rounds within it.
+- **The simulation replays the run's own discipline** (`simulate_policy`: fifo, round-srpt with the run's ageing, edf), so measured ÷ simulated keeps its meaning. Admission decisions are taken as recorded: a shed round has no service time to replay. `simulate_policy` can also *decide* admissions (`admit="shed-round"`), which is how the predictions in `results/t1/whatif.md` were made.
+- Round latency by width (`by_width`), since a discipline that favours narrow rounds moves the widths apart while the pooled percentiles hardly change.
+
+**Quality with shedding** is reported twice (`scripts/t1_report.py`): over the served sub-queries (the shed rounds are assumed retried elsewhere), and with every sub-query of a shed round counted as recall 0 (PLAN §4.3's partial-result rule).
+
+### Running T1
+
+```sh
+cargo test --release --lib loadgen          # 26 tests: dequeue orders, no starvation, shedding, capacities
+uv run scripts/test_analyze_load.py         # 28 tests: the policy simulator by hand, shed accounting
+
+# Predictions from E3's recorded traces (no timing; runs anywhere)
+uv run scripts/t1_report.py whatif          # results/t1/whatif.md
+
+# The measurement. Must be on AC power, Low Power Mode off; the driver refuses
+# otherwise and re-executes itself under `caffeinate -dims`. Lid open, nothing
+# else running (it waits for stray bench / load processes).
+cargo build --release
+uv run scripts/t1_runs.py sat               # 3 × 10 s closed loop at nprobe 220, k' 2000, c = 3  -> results/t1/saturation.json
+uv run scripts/t1_runs.py calib             # FIFO, rho 0.5, 2,100 rounds per cell, seed 101      -> results/t1/deadlines.json (D = 2x, 4x round p50)
+uv run scripts/t1_runs.py grid              # 5 seeds x rho {0.5, 0.7, 0.8, 0.9} x 6 cells x policies, 2,100 rounds each; resumable
+uv run scripts/t1_report.py analyze         # pools the seeds per point: results/t1/points/*.json
+uv run scripts/t1_report.py tables          # results/t1/report.md (the README's T1 tables)
+
+uv run scripts/t1_runs.py list              # prints every `load` command of the grid without running it
+```
+
+The grid, innermost loop first, so that the policies being compared run back to back inside each seed:
+
+| Loop | Values |
+|---|---|
+| policy | `fifo`; `fifo` again with the same seed (the A/A pair, on trecrag w = 8, bcp w = 8, trecrag mixed); `round-srpt`; `edf` (D = 4×, `--serve-late`); `shed-round` at D = 2× and D = 4× (`--serve-late`; not on the mixed cells) |
+| cell | trecrag, bcp × w = 4, 8, mixed 4 + 8 (tasks cycled, one round per task) |
+| ρ | 0.5, 0.7, 0.8, 0.9 of the frozen saturation QPS, so every policy of a point is offered the same rate |
+| seed | 1 … 5 |
+
+That is 580 runs of 2,100 measured rounds: 29 per (seed, ρ), about 3 to 6 hours on the M5 depending on the saturation rate. One `load` command of the grid looks like this (`SAT`, `S`, `D` come from the two frozen files):
+
+```sh
+target/release/load --engine coded --index data/index/msmarco_n2200_s1.2_b6 --no-verify \
+    --queries data/workloads/subq/queries.256.f16 --queries-meta data/workloads/subq/queries.meta.json \
+    --nprobe 220 --kprime 2000 --workers 3 --mode burst --tasks-file data/workloads/subq/trecrag.w8.tasks.jsonl \
+    --rho 0.8 --sat-qps SAT --tasks N --warmup-secs 1 --seed 1 \
+    --admit shed-round --deadline-ms D --serve-late --service-est-ms S \
+    --out results/t1/runs/subq-trecrag_w8_r0.8_shed2__s1.json --csv results/raw/t1/subq-trecrag_w8_r0.8_shed2__s1.csv
+# fifo: no policy flags.   round-srpt: --sched round-srpt.   edf: --sched edf --deadline-ms D4 --serve-late
+```
+
+The offline quality run that the report reads (recall@50 of the same index and parameters; not a latency run):
+
+```sh
+target/release/bench index --index data/index/msmarco_n2200_s1.2_b6 \
+    --queries data/workloads/subq/queries.256.f16 --queries-meta data/workloads/subq/queries.meta.json \
+    --truth data/msmarco/gt/subq.d256.top100.ivecs --truth-scores data/msmarco/gt/subq.d256.top100.fvecs \
+    --nprobe 220 --kprime 2000 --out-ids results/raw/t1/quality/subq.p220.k2000.ivecs
+```
+
+**How a gain is judged.** Paired by seed: `policy(seed) ÷ fifo(seed) − 1` for round p95 and p99, against the same quantity for the A/A copy of the cell and load. A change counts only if the median of its per-seed deltas is larger than the largest A/A per-seed delta and at least 4 of 5 seeds agree in sign (`t1_report.py`, column "verdict").
+
+`uv run scripts/t1_runs.py smoke` runs one seed of two cells at 300 rounds through the same code path, into `results/t1/smoke/`. With `ONEBIT_ALLOW_DIRTY_MACHINE=1` it runs on battery; it records the machine state and its report is headed "NOT A RESULT".
+
 ## 8. How the generator is built
 
 ```text
- dispatcher ──push──▶ Mutex<VecDeque<u32>> + Condvar ──pop──▶ worker 0 … c−1
+ dispatcher ──push──▶ Mutex<SchedQueue> + Condvar ──pop──▶ worker 0 … c−1
      ▲                                                          │
      └──── inbox: Mutex<Vec<(release_ns, round)>> ◀─────────────┘
 ```
 
 - **One dispatcher thread** on its own core. It walks the precomputed schedule and **spin-waits** to each instant. It never sleeps, because a sleeping thread wakes up late by an amount the OS chooses.
-- **`c` worker threads**, one shared FIFO queue, one query per worker at a time, one scratch per worker allocated before the clock starts. On the Mac c = 3: the M5 has 4 performance cores and the dispatcher needs one.
+- **`c` worker threads**, one shared queue (FIFO unless `--sched` says otherwise, §7b), one query per worker at a time, one scratch per worker allocated before the clock starts. On the Mac c = 3: the M5 has 4 performance cores and the dispatcher needs one.
 - **Round chaining (burst).** Each worker publishes its `t_done` into a per-round atomic maximum, then decrements the round's remaining count. Whoever takes the count to zero reads the maximum (the exact completion time) and posts "release the next round at completion + think" to the dispatcher's inbox. The dispatcher polls the inbox while it spins and keeps pending releases in a min-heap.
 - **Queue choice.** A `std::sync::Mutex` + `Condvar`, not a lock-free queue. The critical section is a pointer bump, there are 4 threads, and it is trivially FIFO, which the simulation assumes. Its real cost is waking a parked worker; `--idle spin` makes workers busy-poll instead, to measure how much of the null-engine tail is wake-up latency.
 - **No allocation in the timed path.** Record slots (one per sub-query, 128-byte aligned so two workers never write the same cache line), the queue, the inbox and the heap are all sized before the run. A test checks the queue capacity is unchanged afterwards. The *engines* at B1 still allocate inside `flat::search` / `Ivf::search`; B4's `Scratch` removes that.
 - **Thread priority.** macOS has no core pinning on Apple silicon. The harness sets `QOS_CLASS_USER_INTERACTIVE` on every thread, which keeps them on performance cores. On Linux, `--pin BASE` pins worker `i` to core `BASE + i` and the dispatcher to `BASE + c`.
 - **Warm-up.** Records whose intended time falls inside `--warmup-secs` are flagged. The analysis drops them (a round with any warm-up member, a task with any warm-up round) but still feeds them to the simulation, because the backlog they leave is real.
-- **Deadline (optional).** With `--deadline-ms`, a query dequeued after its deadline is dropped unserved and flagged. The round still completes. This is the hook for T1's admission control.
+- **Deadline (optional).** With `--deadline-ms`, a query dequeued after its deadline is dropped unserved and flagged. The round still completes. T1 adds `--serve-late` (keep serving) and admission control at release (§7b).
 
 ### The `Engine` trait
 
@@ -225,6 +328,7 @@ Each load run writes `<out>.json` (config, config hash, git SHA with `-dirty` if
 ## 10. Limitations and open points
 
 - **Records are CSV, not Parquet.** PLAN §4.2 says Parquet; CSV avoids a heavy dependency for now and holds the same columns. At 10⁶ sub-queries the file is about 85 MB.
+- **The admission estimate is FIFO-shaped.** Under `round-srpt` a narrow round can finish sooner than `(queued + w) × service ÷ c` says and a wide one later; T1 only measures shedding with FIFO.
 - **The simulation replays recorded release times.** For multi-round burst tasks, later rounds' release times already contain the measured delay of earlier rounds. A stricter version would re-derive them inside the simulator. For single-round tasks the two are identical.
 - **Dispersed mode drops a whole round if any member is in the warm-up window.** With w = 8 and 10% warm-up that keeps about 43% of rounds. It is unbiased, because the permutation is random, but wasteful; use a short warm-up relative to the run.
 - **Block-bootstrap intervals assume independent seconds.** That holds for stalls and busy periods shorter than a block; it does not cover a machine that is in a different state for minutes (thermal state, a background job). Pooled seeds, interleaved runs and the A/A spread cover that.

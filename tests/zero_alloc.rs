@@ -21,9 +21,17 @@
 //! `a_replicated_index_allocates_nothing` (T2) runs it on an index with
 //! boundary replication, where every query also widens the collector, sorts
 //! the candidates by id, drops the duplicates and cuts back to `k′`.
+//!
+//! The last section (T4) does the same for **rounds**:
+//! [`Searcher::search_round`] on a [`RoundScratch`] sized by its bounds
+//! (widest round, probe cap, `k′`, `k`) makes no allocator call and leaves
+//! every buffer of the round scratch at its capacity, for every width, loop
+//! nest and union cap, on built, replicated and memory-mapped indexes, and
+//! through the `BatchedEngine` adapter.
 
+use onebit::batch::{RoundLoop, RoundScratch};
 use onebit::budget::Budget;
-use onebit::engine::{CodedEngine, Engine, WorkRecord};
+use onebit::engine::{BatchedEngine, CodedEngine, Engine, WorkRecord};
 use onebit::index::{self, LoadOptions, Provenance, Verify};
 use onebit::io::Matrix;
 use onebit::ivf::{Ivf, IvfParams, QueryStats, Replication, SecondList, SplitMix64};
@@ -608,6 +616,224 @@ fn a_loaded_replicated_index_allocates_nothing() {
         for qi in 0..queries.len() {
             let (n, allocations, frees) = counted(|| engine.search(queries.row(qi), K, &mut scratch, &mut rec));
             assert_eq!((n, allocations, frees), (K, 0, 0), "engine, query {qi}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T4: rounds (the burst-batched scan)
+// ---------------------------------------------------------------------------
+
+/// The widest round of these tests.
+const MAX_W: usize = 16;
+
+/// The rounds one check runs: every width from 1 to `MAX_W` that matters
+/// (1 = the unbatched path, 2 and 3 = the kernel's pair and its tail, 5 =
+/// four and one, 8, 16), each as neighbours (overlapping probe sets),
+/// strangers and repeats, as rows of the query matrix.
+fn rounds(nq: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    for (step, w) in [1usize, 2, 3, 5, 8, MAX_W, 3, 1, MAX_W].into_iter().enumerate() {
+        // Queries i and i + 12 share a cluster centre (see `clustered`).
+        out.push((0..w).map(|j| (step + 12 * j) % nq).collect());
+        out.push((0..w).map(|j| (5 * step + j) % nq).collect());
+        out.push((0..w).map(|j| (step + (j % 2) * 7) % nq).collect());
+    }
+    out
+}
+
+/// The zero-allocation check for rounds, on any index.
+///
+/// For every loop nest and a few union caps: a `RoundScratch` sized up
+/// front for `MAX_W` queries of `params` (no warm-up round at all), then
+/// every round of [`rounds`] twice. Each `search_round` must
+///
+/// - make no allocator call (allocations and frees), and
+/// - leave every buffer of the round scratch, including each query's own
+///   `Scratch` and collector, at the capacity it was created with.
+///
+/// And the answers are real: every query's hits are the hits of
+/// `Searcher::search` alone.
+fn assert_round_zero_alloc_on(ivf: &Ivf, queries: &Matrix, codes: &Codes, params: &SearchParams, what: &str) {
+    let searcher = Searcher::new(ivf, codes);
+    let p_cap = params.budget.cap(ivf.nlist);
+    let mut alone = Scratch::with_capacity(&searcher, params.kprime, params.k);
+    let rounds = rounds(queries.len());
+    let mut shared = 0u64;
+    for scan in [RoundLoop::ListOuter, RoundLoop::BlockOuter, RoundLoop::Interleaved] {
+        for cap in [usize::MAX, p_cap, 2 * p_cap + 1] {
+            let mut round = RoundScratch::new(&searcher, MAX_W, p_cap, params.kprime, params.k).with_max_union_lists(cap);
+            round.scan = scan;
+            let capacities = round.capacities();
+            for (step, rows) in rounds.iter().chain(rounds.iter().rev()).enumerate() {
+                // The round's query references are the caller's, made
+                // outside the measured call (the load generator keeps one
+                // reusable buffer of them per worker).
+                let qs: Vec<&[f32]> = rows.iter().map(|&r| queries.row(r)).collect();
+                let at = format!("{what}, {scan:?}, cap {cap}: step {step}, round {rows:?}");
+                let ((), allocations, frees) = counted(|| searcher.search_round(&qs, params, &mut round));
+                assert_eq!((allocations, frees), (0, 0), "{at} called the allocator");
+                assert_eq!(round.capacities(), capacities, "{at} changed a buffer capacity");
+                assert_eq!(round.len(), rows.len(), "{at}");
+                for (i, q) in qs.iter().enumerate() {
+                    assert_eq!(round.hits(i), searcher.search(q, params, &mut alone), "{at}, query {i}");
+                    assert!(round.query_stats(i).codes_scanned > 0 && !round.hits(i).is_empty(), "{at}, query {i}");
+                }
+                let st = round.stats;
+                assert!(cap != usize::MAX || rows.len() == 1 || st.groups == 1, "{at}: {} groups without a cap", st.groups);
+                shared += (st.list_scans - st.list_loads) as u64;
+            }
+        }
+    }
+    assert!(shared > 0, "{what}: no round shared a list, so the shared scan was never exercised");
+}
+
+/// Rounds on the default index: the production shape, both budgets, every
+/// rerank mode, forced dedup, tiny and huge candidate budgets.
+#[test]
+fn a_round_allocates_nothing() {
+    let f = fixture();
+    let codes = encode(&f, "residual", Tier2Kind::Residual, 6);
+    for (name, params) in [
+        ("fixed 5", SearchParams::new(Budget::Fixed(5), KPRIME, K)),
+        ("fixed, all lists", SearchParams::new(Budget::Fixed(NLIST), KPRIME, K)),
+        ("epsilon", SearchParams::new(Budget::Epsilon { eps: 0.1, p_min: 2, p_cap: 8 }, KPRIME, K)),
+        ("exact rerank", SearchParams { rerank: Rerank::Exact(&f.base), ..SearchParams::new(Budget::Fixed(5), KPRIME, K) }),
+        ("no rerank", SearchParams { rerank: Rerank::None, ..SearchParams::new(Budget::Fixed(5), KPRIME, K) }),
+        ("forced dedup", SearchParams { dedup: true, ..SearchParams::new(Budget::Fixed(5), KPRIME, K) }),
+        ("k' = k = 1", SearchParams::new(Budget::Fixed(3), 1, 1)),
+        ("k' = N", SearchParams::new(Budget::Fixed(NLIST), N, K)),
+        ("k' beyond N", SearchParams::new(Budget::Fixed(4), 10 * N, K)),
+    ] {
+        assert_round_zero_alloc_on(&f.ivf, &f.queries, &codes, &params, name);
+    }
+}
+
+/// Rounds for every encoder preset. The presets without a kernel scan
+/// (Hamming) and a forced scalar estimator take the round through the
+/// unbatched path, which must not allocate either; the scalar u8 kernel
+/// takes it through the shared scan.
+#[test]
+fn a_round_allocates_nothing_for_every_encoder() {
+    let f = fixture();
+    let params = SearchParams::new(Budget::Fixed(6), KPRIME, K);
+    for (name, _, _) in Encoder::PRESETS {
+        let mut codes = encode(&f, name, Tier2Kind::Direct, 4);
+        let kernel_path = matches!(codes.tier1_scan, Tier1Scan::Kernel(_)) && !name.starts_with("hamming");
+        if kernel_path {
+            assert_round_zero_alloc_on(&f.ivf, &f.queries, &codes, &params, name);
+            codes.tier1_scan = Tier1Scan::Kernel(onebit::kernel::Kernel::SCALAR);
+            assert_round_zero_alloc_on(&f.ivf, &f.queries, &codes, &params, &format!("{name}, scalar u8 kernel"));
+        } else {
+            // Nothing is shared here, so the helper's "something was
+            // shared" assert does not apply: count directly.
+            let searcher = Searcher::new(&f.ivf, &codes);
+            let mut round = RoundScratch::new(&searcher, 8, 6, KPRIME, K);
+            let capacities = round.capacities();
+            let qs: Vec<&[f32]> = (0..8).map(|i| f.queries.row(i)).collect();
+            for step in 0..3 {
+                let ((), allocations, frees) = counted(|| searcher.search_round(&qs, &params, &mut round));
+                assert_eq!((allocations, frees), (0, 0), "{name}, step {step}");
+                assert_eq!(round.capacities(), capacities, "{name}, step {step}");
+                assert_eq!((round.stats.list_loads, round.stats.batched_queries), (round.stats.list_scans, 0), "{name}");
+            }
+        }
+    }
+}
+
+/// A round scratch that is too small grows once, where the test can see it,
+/// and then stays: the claim "sized by the bounds, never by what a round
+/// happened to need".
+#[test]
+fn an_undersized_round_scratch_grows_once() {
+    let f = fixture();
+    let codes = encode(&f, "residual", Tier2Kind::Residual, 6);
+    let searcher = Searcher::new(&f.ivf, &codes);
+    let params = SearchParams::new(Budget::Fixed(6), KPRIME, K);
+    let mut round = RoundScratch::new(&searcher, 2, 3, 10, 5);
+    let narrow: Vec<&[f32]> = (0..2).map(|i| f.queries.row(i)).collect();
+    let wide: Vec<&[f32]> = (0..8).map(|i| f.queries.row(12 * i % NQ)).collect();
+
+    // Wider probes and a larger k′ than it was sized for: one growth.
+    let ((), allocations, _) = counted(|| searcher.search_round(&narrow, &params, &mut round));
+    assert!(allocations > 0, "a larger nprobe and k' must grow the buffers");
+    let ((), allocations, frees) = counted(|| searcher.search_round(&narrow, &params, &mut round));
+    assert_eq!((allocations, frees), (0, 0));
+    // A wider round: one more growth, then none, for this and every
+    // narrower round, in any order.
+    let ((), allocations, _) = counted(|| searcher.search_round(&wide, &params, &mut round));
+    assert!(allocations > 0, "a wider round must grow the buffers");
+    assert_eq!(round.max_w(), 8);
+    let capacities = round.capacities();
+    for step in 0..6 {
+        let qs = if step % 2 == 0 { &wide } else { &narrow };
+        let rotated: Vec<&[f32]> = qs.iter().cycle().skip(step).take(qs.len()).copied().collect();
+        let ((), allocations, frees) = counted(|| searcher.search_round(&rotated, &params, &mut round));
+        assert_eq!((allocations, frees), (0, 0), "step {step}");
+        assert_eq!(round.capacities(), capacities, "step {step}");
+    }
+}
+
+/// Rounds on a replicated index (the widened collector, the dedup and the
+/// cut, per query, after the shared scan), built and loaded back.
+#[test]
+fn a_round_on_a_replicated_index_allocates_nothing() {
+    for second in [SecondList::Closest, SecondList::Soar { lambda: 1.0 }] {
+        let f = replicated_fixture(second);
+        let codes = encode(&f, "residual", Tier2Kind::Residual, 6);
+        for (name, params) in [
+            ("tier 2", SearchParams::new(Budget::Fixed(6), KPRIME, K)),
+            ("all lists, k' = N", SearchParams::new(Budget::Fixed(NLIST), N, K)),
+            ("no rerank", SearchParams { rerank: Rerank::None, ..SearchParams::new(Budget::Fixed(6), K, K) }),
+        ] {
+            assert_round_zero_alloc_on(&f.ivf, &f.queries, &codes, &params, &format!("replicated ({}), {name}", second.name()));
+        }
+    }
+}
+
+/// Rounds on a saved and loaded index (memory-mapped arrays, the first
+/// touch of a page inside the shared scan), and the load generator's path:
+/// `BatchedEngine` through the `Engine` trait with the scratch the engine
+/// hands out, no warm-up round.
+#[test]
+fn a_round_on_a_loaded_index_and_the_batched_engine_allocate_nothing() {
+    let queries = clustered(NQ, 2);
+    let (_tmp, _base, _built, loaded) = saved_and_loaded("round", CodeParams { tier2_bits: 6, ..CodeParams::default() }, Verify::Shape);
+    let codes = loaded.codes.as_ref().unwrap();
+    assert!(codes.tier1.is_mapped() && codes.tier2.is_mapped());
+    for params in [
+        SearchParams::new(Budget::Fixed(6), KPRIME, K),
+        SearchParams::new(Budget::Epsilon { eps: 0.1, p_min: 2, p_cap: 8 }, KPRIME, K),
+    ] {
+        assert_round_zero_alloc_on(&loaded, &queries, codes, &params, "loaded index");
+    }
+
+    for max_union_lists in [usize::MAX, 9] {
+        let engine = BatchedEngine {
+            searcher: Searcher::of(&loaded),
+            params: SearchParams::new(Budget::Fixed(5), KPRIME, K),
+            max_w: MAX_W,
+            max_union_lists,
+        };
+        let coded = CodedEngine { searcher: engine.searcher, params: engine.params };
+        let (mut scratch, mut plain) = (engine.new_scratch(), coded.new_scratch());
+        let capacities = scratch.capacities();
+        let mut recs = [WorkRecord::default(); MAX_W];
+        let mut rec = WorkRecord::default();
+        for (step, rows) in rounds(NQ).iter().enumerate() {
+            let qs: Vec<&[f32]> = rows.iter().map(|&r| queries.row(r)).collect();
+            let w = qs.len();
+            let (n, allocations, frees) = counted(|| engine.search_round(&qs, K, &mut scratch, &mut recs[..w]));
+            assert_eq!((n, allocations, frees), (K * w, 0, 0), "batched engine, step {step}");
+            assert_eq!(scratch.capacities(), capacities, "batched engine, step {step}");
+            // The default implementation (a loop over `search`) on the
+            // coded engine: the unbatched arm of the same harness.
+            let (n, allocations, frees) = counted(|| coded.search_round(&qs, K, &mut plain, &mut recs[..w]));
+            assert_eq!((n, allocations, frees), (K * w, 0, 0), "coded engine round, step {step}");
+            assert_eq!(scratch.hits(w - 1), plain.hits(), "step {step}");
+            // And single queries through the batched engine, in between.
+            let (n, allocations, frees) = counted(|| engine.search(qs[0], K, &mut scratch, &mut rec));
+            assert_eq!((n, allocations, frees), (K, 0, 0), "batched engine, single query, step {step}");
         }
     }
 }

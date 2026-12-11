@@ -366,6 +366,7 @@ Units: G codes/s/core. For scale, the f32 estimator on row-major codes (rung 1) 
 - **No hardware prefetch hints and no 64-byte alignment** of the blocks. The DRAM numbers suggest the hardware prefetcher keeps up with a sequential scan; alignment was not measured.
 - **Allocation.** Fixed in B4: the tables are rebuilt in place (`LutF32::fill`, `LutU8::requantise`) inside a per-worker `Scratch`, and the query path makes no allocator call ([search.md](search.md) §2). `LutU8::new` still exists for tests and tools and allocates.
 - **The f16 → f32 conversion on aarch64 needs `fp16`** (ARMv8.2). Every Apple silicon chip and every recent server ARM core has it; on a CPU without it the scalar kernel is used.
+- **Several queries per block** is T4: `Kernel::scan_list_round` scores each block for all the queries of a round that probe the list, with three loop nests (`RoundLoop`); the NEON `score_block_multi` loads and splits each nibble vector once for four queries. Bit-identical per query to `scan_list` (`round_kernels_are_bit_identical_to_single`). Design and measurements: [batch.md](batch.md) §3. AVX2 has the block-outer nest only, unrun like the rest of AVX2.
 - **Scalar u8 is not tuned.** It is a reference: 64 dependent table reads per code, about ten times slower than NEON.
 
 ## 16. Questions an interviewer might ask

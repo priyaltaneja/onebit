@@ -477,6 +477,7 @@ Routing and tables add about 3 µs and 1 µs to every row. (The nprobe-32 rows a
 - ~~Dedup happens after the collector's cut.~~ Done in T2 (§7.1): the collector is widened and the cut to `k′` follows the dedup.
 - **The default widening is an expectation, not a bound** (§7.1): under 1% of queries rerank slightly fewer than `k′` on a replicated index. `Searcher::with_widen(2.0)` is the bound.
 - **`WorkRecord` has no `duplicate_candidates` column**: the load generator's CSV is unchanged by T2.
+- ~~One query at a time.~~ T4 adds `Searcher::search_round`: the queries of one agent round share one tier-1 pass over the union of their lists, each with a result bit-identical to `search` ([batch.md](batch.md)). The per-query stages of this document (route, tables, collector, dedup, rerank) are reused unchanged, through `round_prepare`, `round_reference` and `round_finish`.
 - **Page faults** are not in the stats record.
 - **`Ivf::route` and `Searcher::route` are two implementations** of the same routing (one allocating, for the exact-rows path). A test ties them together.
 - **`FlatEngine` and `IvfEngine` still allocate.** They are reference engines; only `CodedEngine` is held to the rule.

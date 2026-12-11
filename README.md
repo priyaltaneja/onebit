@@ -1492,3 +1492,221 @@ nDCG@10 and MRR@10 of the cheapest ≥ 0.95 configuration of each variant, as pa
 - `src/bin/build.rs`: `--replicate`, `--second-list`, `--soar-lambda`, `--replicate-tau`; `--reuse-partition` + `--replicate` keeps the home partition and recomputes the copies. `src/bin/bench.rs`: routing recall, duplicate and candidate counts, `--widen`, the new JSON fields.
 - Tests: 238 (`cargo test --release`), 23 of them new: 10 in `ivf.rs`, 7 in `search.rs`, 3 in `index.rs`, 2 in `tests/zero_alloc.rs`, 1 in `tests/cli.rs` (build from scratch = build on a reused partition, byte for byte; `bench index` on a replicated index). [ivf.md](docs/engine/ivf.md) §12.8 and [search.md](docs/engine/search.md) §11 say what each pins down. One existing engine test compared each stage time with zero and failed about one run in five on this clock (a stage of a 16-d toy query can take less than one 42 ns tick); it now checks the sum.
 - Scripts: `t2_build.sh`, `t2_sweep.sh`, `t2_report.py`, `t2_oracle.py`, `t2_eval.py`.
+
+### T1: round-aware scheduling and admission control
+
+PLAN §5, T1 row. E3 found that queue wait is 96–100% of the slowest 0.1% of sub-queries and that a burst costs 3.7–6.3× the round p95 of the same load dispersed. T1 puts two policies into the load generator's server model: the order in which workers take sub-queries, and whether a round is queued at all. Design, flags and commands: [docs/eval.md](docs/eval.md) §7b.
+
+**Status: built and tested; not yet measured.** The timed grid has not been run. `scripts/machine_guard.py` refused (the laptop was on battery), which is what it is for. Everything below the next heading is either a proof, a test, or a **trace-driven prediction** from E3's recorded runs, and is labelled as such. The measured tables (round p50/p95/p99, query p99, shed rate, goodput, measured ÷ simulated, recall@50) come from three commands on AC power:
+
+```sh
+uv run scripts/t1_runs.py all        # saturation, deadlines, then 580 interleaved runs (3 to 6 h); refuses on battery / Low Power Mode
+uv run scripts/t1_report.py analyze  # pool the 5 seeds per point, block bootstrap, paired per-seed deltas vs the A/A copy
+uv run scripts/t1_report.py tables   # results/t1/report.md
+```
+
+A short smoke pass of the same code path was run on battery, with another benchmark competing for the cores (`results/t1/smoke/`, headed "NOT A RESULT"). It shows the pipeline works end to end, shedding included. None of its numbers is quoted here.
+
+#### The policies
+
+| Flag | Policy |
+|---|---|
+| `--sched fifo` | The E1/E3 baseline, unchanged (same code path, same config hash). |
+| `--sched round-srpt` | A free worker takes the next sub-query of the round with the fewest **unserved** sub-queries, ties to the round released first. Priority `release + unserved × age` (`--srpt-age-ms`, default 10; `inf` = pure SRPT), which bounds how long a wide round can be passed. |
+| `--sched edf` | Earliest round deadline first (`release + --deadline-ms`). |
+| `--admit shed-round` | At release, reject the **whole** round if something is queued and `lag + (queued + w) × EWMA(service) ÷ c > deadline`. The agent gets "busy" at once. |
+| `--serve-late` | The deadline orders and admits but nothing is dropped at dequeue, so quality does not depend on load. |
+
+- **Rein, adapted.** Rein (Reda et al., EuroSys'17) orders multigets by their bottleneck, the server holding most of their work (Shortest Bottleneck First), because a multiget is as slow as its slowest operation. A round is a multiget whose operations all sit on one node and all cost about the same (E3: ~7% spread in work). Its bottleneck is then simply the count of its sub-queries not yet handed to a worker. Rein's second idea, giving the slack of non-bottleneck operations to others, has nothing to act on with one node.
+- **Queue.** FIFO keeps its ring buffer. The other two use a preallocated binary heap of *rounds*. Serving from the root round lowers or keeps its key, so it stays the root: O(1) per dequeue, O(log R) only when a round is exhausted or enqueued (R = queued rounds). Nothing is allocated in the timed path; the capacity is checked before and after each run.
+- **No starvation.** A round released more than `(r − 1) × age` after a round with `r` unserved sub-queries can never pass it. Proof sketch in `loadgen.rs`; the test feeds an endless stream of narrow rounds past a wide one (pure SRPT starves it, aged SRPT serves it after exactly the rounds inside the window).
+
+#### Findings so far (proofs, tests, and replays of E3's traces; no T1 timing)
+
+1. **FIFO already serves rounds together.** PLAN's T1 row says "serve one task's round together instead of interleaving rounds". This server never interleaved them: a burst is enqueued under one lock, so its sub-queries are consecutive in a FIFO queue. With one width per run, a round in service always has fewer unserved sub-queries than any round behind it, and equal relative deadlines are release order. **FIFO, round-srpt and edf then serve in exactly the same order.** Tested on random interleavings in Rust and in the simulator; replaying all 16 E3 points (trecrag / bcp × w 4, 8 × ρ 0.5–0.9, ~10.6k rounds each) under each discipline gives completion times identical to the nanosecond. On the E3 workloads the three-way comparison is an A/A/A by construction. **No gain is possible there, and any measured difference will be noise.**
+2. **With mixed widths SRPT moves latency from narrow rounds to wide ones; it does not lower the tail.** Model (not measurement): Poisson rounds alternating w = 4 and w = 8, service times resampled from E3's trecrag w = 8 run of that load, 40k rounds, times in ms:
+
+   | ρ | discipline | all rounds p50 / p95 / p99 | w = 4 p50 / p95 / p99 | w = 8 p50 / p95 / p99 |
+   |---:|---|---|---|---|
+   | 0.8 | fifo (= edf) | 15.5 / 40.6 / 56.3 | 14.6 / 39.1 / 54.9 | 16.4 / 42.0 / 57.7 |
+   | 0.8 | round-srpt, age 3 ms | 14.1 / 40.8 / 56.6 | 10.9 / 27.9 / 44.0 | 18.7 / 46.1 / 61.8 |
+   | 0.8 | round-srpt, age 10 ms (default) | 13.3 / 43.1 / 62.1 | 10.1 / 17.3 / 23.5 | 19.4 / 51.7 / 69.3 |
+   | 0.8 | round-srpt, pure | 13.1 / 43.9 / 65.4 | 9.8 / 15.4 / 17.5 | 19.4 / 53.2 / 75.0 |
+   | 0.9 | fifo (= edf) | 19.2 / 57.7 / 82.5 | 18.0 / 56.0 / 81.0 | 20.8 / 59.2 / 84.1 |
+   | 0.9 | round-srpt, age 3 ms | 17.4 / 57.0 / 82.1 | 12.8 / 44.9 / 70.5 | 24.2 / 63.8 / 88.3 |
+   | 0.9 | round-srpt, age 10 ms (default) | 14.9 / 61.0 / 86.3 | 11.1 / 25.2 / 49.1 | 25.3 / 71.6 / 95.7 |
+   | 0.9 | round-srpt, pure | 13.7 / 62.9 / 97.8 | 10.4 / 16.0 / 18.1 | 25.5 / 78.6 / 112.5 |
+
+   At ρ 0.9 the default cuts the median round by 22% and the narrow rounds' p95 by 55%, and raises the wide rounds' p95 by 21% and the pooled p95 / p99 by 6% / 5%. That is what SRPT is known for (better mean, worse for the large jobs). **Predicted verdict for scheduling: the exit criterion (round p95/p99 down) is not met by any discipline, on any cell.** The mixed cells are in the grid so the measurement can confirm or refute this.
+3. **EDF with one relative deadline is FIFO**, with any mix of widths. It would differ only with per-round deadlines, which no workload here has.
+4. **Admission control is predicted to cut the admitted rounds' p95 by 43–87% at ρ 0.9 (8–78% at ρ 0.7–0.8, the low end at the looser deadline), for a shed rate that must be read with it.** Replay of E3's FIFO traces (recorded arrivals and service times; nprobe 256; provisional Mac absolutes) with the shedding rule deciding. D = 2× and 4× the cell's round p50 at ρ 0.5. Times in ms; w = 8 rows (w = 4 and the per-row detail: `results/t1/whatif.md`):
+
+   | source | ρ | D (ms) | FIFO round p95 / p99 | **shed rate** | admitted round p50 / p95 / p99 | Δ p95 | Δ p99 | offered rounds within D: FIFO → shed-round | goodput, rounds/s within D: FIFO → shed-round |
+   |---|---:|---:|---|---:|---|---:|---:|---|---|
+   | trecrag | 0.5 | 19.2 (2×) | 20.8 / 32.1 | **2.6%** | 9.5 / 18.1 / 21.5 | −13% | −33% | 93.1% → 94.1% | 33.6 → 33.9 (+1%) |
+   | trecrag | 0.5 | 38.5 (4×) | 20.8 / 32.1 | **0.2%** | 9.6 / 20.5 / 29.1 | −2% | −10% | 99.4% → 99.6% | 35.8 → 35.9 (+0%) |
+   | trecrag | 0.7 | 19.2 (2×) | 48.6 / 102.7 | **12.9%** | 13.2 / 22.2 / 25.1 | −54% | −76% | 65.1% → 74.5% | 32.8 → 37.6 (+15%) |
+   | trecrag | 0.7 | 38.5 (4×) | 48.6 / 102.7 | **2.5%** | 14.2 / 34.2 / 41.0 | −30% | −60% | 91.3% → 95.3% | 46.1 → 48.1 (+4%) |
+   | trecrag | 0.8 | 19.2 (2×) | 76.2 / 189.0 | **18.9%** | 14.1 / 23.0 / 25.4 | −70% | −87% | 48.2% → 65.5% | 27.8 → 37.8 (+36%) |
+   | trecrag | 0.8 | 38.5 (4×) | 76.2 / 189.0 | **4.9%** | 17.4 / 37.5 / 42.5 | −51% | −78% | 82.0% → 91.4% | 47.4 → 52.8 (+11%) |
+   | trecrag | 0.9 | 19.2 (2×) | 108.9 / 316.0 | **23.0%** | 14.6 / 23.0 / 25.1 | −79% | −92% | 35.2% → 60.2% | 22.9 → 39.1 (+71%) |
+   | trecrag | 0.9 | 38.5 (4×) | 108.9 / 316.0 | **7.3%** | 20.4 / 38.7 / 42.6 | −64% | −87% | 70.2% → 87.8% | 45.6 → 57.1 (+25%) |
+   | bcp | 0.5 | 18.2 (2×) | 19.7 / 28.6 | **2.5%** | 9.0 / 17.0 / 20.2 | −13% | −29% | 93.5% → 94.5% | 33.7 → 34.1 (+1%) |
+   | bcp | 0.5 | 36.5 (4×) | 19.7 / 28.6 | **0.1%** | 9.1 / 19.6 / 27.3 | −1% | −5% | 99.8% → 99.8% | 36.0 → 36.0 (+0%) |
+   | bcp | 0.7 | 18.2 (2×) | 34.8 / 57.6 | **8.9%** | 10.9 / 19.9 / 23.1 | −43% | −60% | 76.0% → 82.1% | 38.3 → 41.4 (+8%) |
+   | bcp | 0.7 | 36.5 (4×) | 34.8 / 57.6 | **1.5%** | 12.1 / 29.3 / 36.9 | −16% | −36% | 95.5% → 97.4% | 48.2 → 49.1 (+2%) |
+   | bcp | 0.8 | 18.2 (2×) | 48.2 / 80.1 | **14.7%** | 12.9 / 21.3 / 23.7 | −56% | −70% | 58.4% → 71.1% | 33.7 → 41.1 (+22%) |
+   | bcp | 0.8 | 36.5 (4×) | 48.2 / 80.1 | **3.0%** | 14.6 / 33.7 / 38.8 | −30% | −52% | 89.7% → 94.5% | 51.8 → 54.5 (+5%) |
+   | bcp | 0.9 | 18.2 (2×) | 72.9 / 132.5 | **21.4%** | 13.8 / 21.7 / 23.6 | −70% | −82% | 40.1% → 62.2% | 26.1 → 40.5 (+55%) |
+   | bcp | 0.9 | 36.5 (4×) | 72.9 / 132.5 | **6.0%** | 18.4 / 36.1 / 40.2 | −50% | −70% | 76.8% → 89.7% | 49.9 → 58.4 (+17%) |
+
+   How to read it:
+   - **The latency gain is bought with the shed rate, not found.** At D = 2× and ρ 0.9 a fifth of the rounds are turned away. What the server gains is goodput: more of the *offered* rounds finish within D (60–62% against 35–40%), because it stops spending worker time on rounds that would be late anyway.
+   - **At ρ 0.5 there is almost nothing to shed** (0.1–2.6%) and almost nothing to gain.
+   - **Admitted rounds overshoot D by up to two service times** (p99 of 25 ms against D = 19.2): the estimate ignores the residual of the queries in service and rounds a partial wave of c down.
+   - **The replay is pessimistic about service time and silent about it.** It reuses the service times recorded under the full FIFO load; with a fifth of the work shed the workers would be less busy and E3 showed service time rising ~1.5× with load. The measurement can come out better than this table on latency, and its shed rate lower.
+5. **The rule as first specified had a lock-out state.** The service-time average only moves when a query is served. In the replay a stall pushed it past `D × c ÷ w`; from then on every round was shed and nothing was left to pull the average back. With that rule 11 of the 32 (point, deadline) rows of the replay shed more than 99% of their rounds and four more shed 44–60% (`results/t1/whatif.md` §2 lists them). A round that finds the queue empty is now always admitted. Unit-tested in Rust and in the simulator.
+6. **Quality.** recall@50 at this operating point (nprobe 220, k′ 2000; exact 256-d truth, tie-tolerant), averaged over the sub-queries of each workload: trecrag 0.970 (w = 4) / 0.969 (w = 8), bcp 0.929 / 0.927; Robustness-0.9@50 0.964 / 0.967 and 0.814 / 0.803. No policy changes it for a served sub-query, and nothing is dropped (`--serve-late`). With shedding the report gives two numbers per row: over admitted rounds (shed rounds retried elsewhere: unchanged), and with shed rounds as zero (recall × (1 − shed rate) to first order, e.g. 0.969 → about 0.79 at a 19% shed rate).
+
+#### Exit (PLAN: round p95/p99 down beyond the A/A spread, at equal quality and offered QPS, shed rate reported)
+
+- **Not met yet: there is no clean measurement.** The guard refused; the grid is one command away.
+- **Scheduling (fifo vs round-srpt vs edf): expected to fail the exit, by proof on uniform widths and by the model on mixed ones.** Round-aware ordering is not a tail fix for a single node whose sub-queries cost the same, because FIFO over bursts is already round-aware. Rein's gain comes from heterogeneous request sizes and from several servers; neither is in this workload.
+- **Admission control: expected to meet the latency half of the exit for admitted rounds at ρ ≥ 0.7, with shed rates of 0.7–23%.** "Equal quality" holds only in the retried-elsewhere view. In the zero-for-shed view quality falls by the shed rate; that is the trade, and the tables carry both.
+
+#### What changed in the code
+
+- `src/loadgen.rs`: `Sched`, `Admit`, `SchedQueue` (ring buffer or round heap), `shed_decision`, `completion_estimate_ns`, `ewma_step`; `RunCfg` gains `sched`, `srpt_age_ns`, `admit`, `service_init_ns`, `serve_late`; the dispatcher decides admission under the queue lock and chains the next round after a rejection; records and the CSV gain `shed`. The FIFO path is the same `VecDeque`; the service average is only maintained when admission is on.
+- `src/bin/load.rs`: `--sched`, `--srpt-age-ms`, `--admit`, `--service-est-ms`, `--serve-late`; policy keys enter the config hash only when not the baseline.
+- `scripts/analyze_load.py`: `simulate_policy` (the three disciplines, optional admission), policy-aware replay so measured ÷ simulated stays meaningful, shed rate / goodput / deadline shares with block-bootstrap intervals, latencies over admitted rounds, round latency by width.
+- `scripts/t1_runs.py` (guarded, interleaved, resumable driver; `smoke`, `list`), `scripts/t1_report.py` (`analyze`, `tables`, `whatif`).
+- Tests: 9 new in `loadgen.rs` (26; dequeue order of each discipline on hand-made queues, the three disciplines identical at one width, no starvation under aged SRPT, shedding as a pure function, whole-round shedding and task chaining in a run, queue capacity unchanged under every discipline in both modes, a narrow round passing a wide one in a run). 7 new in `scripts/test_analyze_load.py` (28; the simulator under SRPT, EDF and shedding against hand-computed traces, the lock-out case, FIFO equivalence, ratio 1 on ideal traces of each discipline, shed accounting).
+
+### T4: burst-batched scan (gate + kernel)
+
+PLAN §5, the T4 paragraph: scan each probed list once for all the sub-queries of one agent round that probe it. This stage is the **gate**, the **kernel** (`Searcher::search_round`), its tests and a **single-thread microbenchmark**. The load-generator runs (round p95 / p99 at equal QPS) come after T1. Design, proof and Q&A: [docs/engine/batch.md](docs/engine/batch.md).
+
+```sh
+# Step 0, the gate: overlap on the real index centroids at the operating nprobe (seconds)
+W=data/workloads; C=data/index/msmarco_n2200_s1.2_b6/centroids.fvecs
+uv run scripts/overlap.py compute --centroids $C --queries $W/subq/queries.256.f16 --nprobe 64,220,256 --min-tasks 1 \
+    --out results/t4/gate_overlap.msmarco_n2200_s1.2_b6.json --tasks $W/subq/{trecrag,bcp}.w{4,8,16}.tasks.jsonl
+uv run scripts/overlap.py compute --centroids $C --queries $W/subq/queries.256.f16 --nprobe 64,220,256 --min-tasks 1 \
+    --out results/t4/gate_overlap_shuffled.msmarco_n2200_s1.2_b6.json --tasks $W/shuffled/subq-{trecrag,bcp}.w{4,8,16}.tasks.jsonl
+
+# The microbenchmark: real rounds, every arm checked bit for bit, then timed (results/t4/roundbench.{jsonl,md})
+uv run scripts/t4_roundbench.py
+```
+
+**How to read this section.** The gate numbers, the sharing fractions, the block counts and the bit-identity are deterministic. **Every time is provisional**: the machine was on battery (Low Power Mode off) with another build-and-test job running, so the run is labelled dirty (`ONEBIT_ALLOW_DIRTY_MACHINE=1`, recorded in every result line). Ratios between arms of one run are more trustworthy than the absolute milliseconds; they have to be re-taken on AC under `scripts/machine_guard.py`.
+
+**The result in five lines**
+
+1. **The gate passes.** At the operating nprobe the eight sub-queries of a decomposed round share **63 to 66% of their list visits** (bar: 25%), 13 to 18 points above the shuffled control.
+2. **The shuffled control is not zero: it shares 45 to 53%.** A query at nprobe 220 probes a tenth of all lists, so unrelated queries collide by chance. PLAN's exit "the shuffled control shows ~no gain" cannot hold at this nprobe; the control gains about two thirds of what real rounds gain, as its sharing predicts.
+3. **The kernel is exact.** Every query of a batched round returns the same ids and the same score bits as `search` alone: a proof (per-list pushes are bit-identical, and the collector does not depend on push order) and a property test over widths 1 to 32, budgets, k′, all ten encoders, three rerank modes, replication on and off, three loop nests and the union cap. Zero allocations per round.
+4. **Sharing the loads saves almost no time: 2 to 4% of a single-thread round at w = 8, for 63% fewer bytes loaded.** The tier-1 scan on this machine is bound by its table lookups (about 1.3 ns per code), not by memory: lists are read sequentially and the prefetcher keeps up. The premise of T4, that a round's cost is list traffic, is **wrong on this hardware at one thread**.
+5. **What does pay is sharing arithmetic: 13 to 14% at w = 8 (10% at w = 4, 16 to 18% at w = 16) of the round** with the *interleaved* loop, which loads and splits each 16-byte nibble vector once for four queries and looks it up in four tables while it is in a register. With four threads scanning at once the load-only nests reach 6 to 7% and interleaved 16%.
+
+#### The gate (step 0)
+
+Shared-scan fraction `1 − distinct lists ÷ (w·nprobe)`, mean over rounds, on the centroids of `msmarco_n2200_s1.2_b6` (the B5 default index), decomposed sub-query rounds only, against the same queries shuffled across rounds. nprobe 220 is the 0.95-recall line T2 corrected B5 to; 256 is B5's grid point.
+
+| rounds | w | nprobe 220 real | shuffled | nprobe 256 real | shuffled |
+|---|---|---|---|---|---|
+| trecrag (105 rounds) | 4 | 0.442 | 0.275 | 0.455 | 0.296 |
+| trecrag | **8** | **0.631** | 0.454 | **0.644** | 0.481 |
+| trecrag | 16 | 0.765 | 0.624 | 0.776 | 0.652 |
+| bcp (300 rounds) | 4 | 0.461 | 0.326 | 0.472 | 0.345 |
+| bcp | **8** | **0.652** | 0.508 | **0.662** | 0.530 |
+| bcp | 16 | 0.787 | 0.660 | 0.795 | 0.681 |
+
+- Standard errors are 0.002 to 0.006. For trecrag at w = 8 the 10th-percentile real round (0.58) is above the 90th-percentile shuffled round (0.50); for bcp the two distributions meet (0.57 vs 0.58).
+- **Verdict: pass** (≥ 0.25 at w = 8, and 13 to 18 points above the control at w = 8).
+- Compared with the nprobe 16 to 64 reading in E2b (real 0.49 to 0.57, shuffled 0.12 to 0.33), real rounds share somewhat more and **the control shares much more**: sharing by chance grows with the fraction of lists a query probes, and the topical margin stays at about 15 points. Pairwise Jaccard at nprobe 220: 0.32 / 0.35 real, 0.14 / 0.18 shuffled.
+
+#### What was built
+
+- **`Searcher::search_round(queries, params, &mut RoundScratch)`** (`src/batch.rs`): route and build tables per query; invert the probe sets into list → [queries] with two counting passes; scan each distinct list once, scoring every 32-code block for each interested query (own tables, own `⟨q, anchor⟩`, own collector and threshold); then dedup, tier-2 rerank and top-k per query, by the unbatched code. Results in `round.hits(i)`, records in `round.query_stats(i)` and `round.stats`.
+- **Three loop nests** (`kernel::RoundLoop`), same results, chosen by measurement: *list-outer* (later queries read the list from L2), *block-outer* (from L1), *interleaved* (from registers; NEON `score_block_multi`, four queries per pass). **Default: interleaved.**
+- **The union is scanned rank by rank** (every query's best list first), so each query still meets its strong lists early: about 20% more collector compactions than best-first per query (28 → 34 per round of eight), under 1% of the round.
+- **`w = 1` is `Searcher::search`** on slot 0 of the round scratch; a list with one interested query is the unchanged single-query kernel; encoders without the lookup-table kernel are answered one by one.
+- **`max_union_lists`** caps the distinct lists of one shared scan: a larger round is cut into consecutive groups, a query that fits with nobody is scanned alone. Changes no result.
+- **`Engine::search_round`** with a default that loops over `search` (null, flat, ivf and `CodedEngine` keep working, and `CodedEngine` is the unbatched control), and **`BatchedEngine`**, the same pipeline with the shared scan. The load generator does not call it yet.
+
+#### Exactness
+
+Per list, a query's collector is offered the same scores for the same codes as in the single scan: the integer sums are the same table bytes added in the same lanes, and the float stage is the same two correctly rounded FMAs. The lists arrive in another order, and the collector's final content is the top k′ by a strict total order (score, then id) for any order of pushes. Dedup, rerank and the final selection are functions of that set. So ids and score bits are identical; the order of the unsorted candidate buffer and the number of compactions are not. Full argument: [batch.md](docs/engine/batch.md) §4.
+
+Tests (18 new; `cargo test --release` passes 265 with T1's work in progress in the same tree):
+
+- `batch::tests::rounds_are_bit_identical_to_single_queries`: 400 random cases × 2 rounds each, over plain / replicated-closest / replicated-SOAR indexes, the ten encoder presets (kernel, scalar-kernel and non-kernel paths), w ∈ {1, 2, 3, 8, 16, 32}, neighbouring / unrelated / repeated queries, fixed and ε budgets from one list to all, k′ from 1 to 2N, three rerank modes, forced dedup, three loop nests, five union caps, and a scratch that is undersized or exactly sized. Compares hits (ids, score bits), candidate sets, probe lists and work counters with `search`.
+- Eight more in `batch.rs` (every width on one reused scratch; the counters are the overlap statistic; disjoint probe sets share nothing; the cap's greedy split; `w = 1`; scan order; refusals), three in `kernel.rs` (every push of every member recorded and compared with `scan_list`, for every kernel, nest, 1 to 11 members, four dimensions; real collectors; non-finite terms), one in `engine.rs`.
+- Mutation check: two one-line bugs (the interleaved kernel using member 0's `⟨q, anchor⟩`; dropping the last member of every list) each fail four tests.
+- `tests/zero_alloc.rs`, five new: no allocator call and no capacity change in any `search_round`, the first included, for 27 rounds × 2 passes × 3 nests × 3 caps on nine parameter sets, every encoder, replicated and memory-mapped indexes, and through `BatchedEngine`; an undersized scratch is seen growing once. **This test found a bug on its first run**: the per-query collectors were created at capacity 1 and grown by the first shared scan.
+
+#### Microbenchmark: real rounds, one thread
+
+Machine state: DIRTY, provisional: on battery (plug in: battery timings were ~2x off in E3). git 6a0a51b-dirty, kernel neon.
+
+**One thread, nprobe 220, k′ 2000** (ms per round: mean over rounds of the median repeat; shared = 1 − distinct lists ÷ (w·nprobe), the gate statistic as the engine realised it; loads saved = share of code bytes not loaded again)
+
+| rounds | w | shared | loads saved | unbatched ms | list-outer | block-outer | interleaved | scan saved (interleaved) | round saved (interleaved) |
+|---|---|---|---|---|---|---|---|---|---|
+| trecrag, real | 4 | 0.442 | 0.446 | 4.91 | 4.78 (2.6%) | 4.73 (3.6%) | 4.42 (10.0%) | 10.8% | 10.0% |
+| trecrag, shuffled | 4 | 0.275 | 0.280 | 5.06 | 4.99 (1.3%) | 5.05 (0.2%) | 4.83 (4.6%) | 5.2% | 4.6% |
+| trecrag, real | 8 | 0.631 | 0.634 | 10.20 | 9.92 (2.7%) | 9.81 (3.8%) | 8.82 (13.6%) | 14.7% | 13.6% |
+| trecrag, shuffled | 8 | 0.454 | 0.459 | 10.42 | 10.19 (2.2%) | 10.07 (3.4%) | 9.46 (9.2%) | 10.0% | 9.2% |
+| trecrag, real | 16 | 0.765 | 0.766 | 20.37 | 19.74 (3.1%) | 19.60 (3.8%) | 17.08 (16.2%) | 17.3% | 16.2% |
+| trecrag, shuffled | 16 | 0.624 | 0.628 | 20.93 | 20.40 (2.5%) | 20.13 (3.8%) | 18.26 (12.8%) | 13.7% | 12.8% |
+| bcp, real | 4 | 0.466 | 0.466 | 5.10 | 5.01 (1.7%) | 4.97 (2.4%) | 4.61 (9.5%) | 10.4% | 9.5% |
+| bcp, shuffled | 4 | 0.326 | 0.322 | 5.07 | 5.09 (-0.2%) | 5.05 (0.5%) | 4.82 (5.1%) | 5.7% | 5.1% |
+| bcp, real | 8 | 0.656 | 0.654 | 10.15 | 9.97 (1.8%) | 9.85 (3.0%) | 8.80 (13.3%) | 14.4% | 13.3% |
+| bcp, shuffled | 8 | 0.511 | 0.505 | 10.43 | 10.35 (0.8%) | 10.17 (2.5%) | 9.40 (9.9%) | 10.7% | 9.9% |
+| bcp, real | 16 | 0.787 | 0.785 | 21.12 | 20.13 (4.7%) | 19.66 (6.9%) | 17.25 (18.3%) | 19.5% | 18.3% |
+| bcp, shuffled | 16 | 0.660 | 0.653 | 21.69 | 21.04 (3.0%) | 20.64 (4.8%) | 18.68 (13.9%) | 14.7% | 13.9% |
+
+**One thread, nprobe 256, k′ 2000** (ms per round: mean over rounds of the median repeat; shared = 1 − distinct lists ÷ (w·nprobe), the gate statistic as the engine realised it; loads saved = share of code bytes not loaded again)
+
+| rounds | w | shared | loads saved | unbatched ms | list-outer | block-outer | interleaved | scan saved (interleaved) | round saved (interleaved) |
+|---|---|---|---|---|---|---|---|---|---|
+| trecrag, real | 8 | 0.644 | 0.647 | 10.99 | 10.68 (2.8%) | 10.56 (3.9%) | 9.34 (15.0%) | 15.9% | 15.0% |
+| trecrag, shuffled | 8 | 0.481 | 0.487 | 11.31 | 11.10 (1.8%) | 10.86 (3.9%) | 10.11 (10.6%) | 11.3% | 10.6% |
+| bcp, real | 8 | 0.666 | 0.664 | 11.02 | 10.56 (4.1%) | 10.43 (5.4%) | 9.26 (15.9%) | 16.8% | 15.9% |
+| bcp, shuffled | 8 | 0.532 | 0.526 | 11.34 | 11.08 (2.3%) | 10.89 (4.0%) | 10.08 (11.2%) | 11.8% | 11.2% |
+
+**4 threads at once, nprobe 220** (each thread answers every round, one lap per arm, arms interleaved; ms per round per thread: median lap [fastest, slowest lap], and the time saved vs unbatched)
+
+| rounds | w | unbatched ms | list-outer | block-outer | interleaved | rounds/s unbatched → interleaved |
+|---|---|---|---|---|---|---|
+| trecrag, real | 8 | 14.03 [13.03, 14.67] | 13.18 [11.64, 13.67] (6.1%) | 13.09 [11.80, 13.55] (6.7%) | 11.81 [10.74, 12.17] (15.8%) | 285 → 339 |
+| trecrag, shuffled | 8 | 15.01 [14.05, 17.68] | 14.83 [13.91, 16.92] (1.2%) | 14.62 [13.88, 16.97] (2.6%) | 13.88 [13.12, 16.31] (7.5%) | 267 → 288 |
+
+**w = 1** (`search` vs `search_round` with one query; ms per query, mean over queries of the median repeat; in brackets the lowest and highest per-repeat mean, i.e. each arm's spread against itself)
+
+| queries | nprobe | search | search_round | ratio |
+|---|---|---|---|---|
+| 840 (trecrag) | 220 | 1.2723 [1.2420, 1.5983] | 1.2811 [1.2359, 1.6484] | 1.0070 |
+
+- **Predicted vs measured sharing.** The engine's own counters reproduce the gate statistic to three decimals (trecrag w = 8: predicted 0.631, measured 0.631; bcp 0.652 against 0.656 on its first 105 rounds). In bytes ("loads saved": code bytes not loaded again) the saving is within 0.6 points of that either way: lists are near-equal in length (slack 1.2).
+- **Loop order.** List-outer and block-outer share only the loads; interleaved also shares the nibble split, 3 of the 10 operations per nibble position. That is the difference between the columns.
+- **Shuffled control.** It gains less than the real rounds in every row (9 to 10% against 13 to 14% at w = 8), in proportion to its sharing, not "nothing". The topical overlap of real rounds is worth 3 to 5 points of round time.
+- **Four threads.** Each thread's unbatched round slows from 10.2 to 14.0 ms when four scan at once. Shared loads are then worth 6 to 7%, but the laps spread by ±6%, so only the interleaved column (16%) is clearly separated. An earlier, non-interleaved version of this table, taken while another job was running, showed 27 to 37%; it was noise and is not reported.
+- **Absolute milliseconds drift between tables** (the nprobe 256 table was taken later on a cooler machine). Compare arms within a row.
+- **`w = 1`**: `search_round` with one query is `search` on slot 0; the measured ratio is 1.007, far inside the repeat-to-repeat spread of either arm.
+
+#### Caveats
+
+- **Provisional times**: on battery, a second build-and-test job on the machine, and a system daemon (`BTLEServer`) that was seen holding one core at 100%. One run of the nprobe 220 table; the nprobe 256 and four-thread tables were re-taken after a disturbed first attempt. The sharing fractions and block counts are exact.
+- **No tail-latency claim yet.** The exits of PLAN §5 (round p95 / p99 beyond the A/A spread at equal recall, Robustness and offered QPS) need the load generator to hand a worker several sub-queries of one round; that is designed in [batch.md](docs/engine/batch.md) §7 and not built. A fully batched round also runs on one worker: with idle workers that is slower than spreading it, so the group size per worker is a scheduling decision that has to be swept.
+- **No public trace shows parallel width**, so w is constructed (E2), and every number here is scoped to those constructed rounds.
+- **AVX2**: block-outer only, compiled for x86_64 and never executed (no Rosetta on this machine). P2.
+- **One index, one machine.** A machine with less memory bandwidth per core, or an index too large for the page cache, would move the result towards the memory-bound case where shared loads are worth more.
+
+#### What changed in the code
+
+- `src/batch.rs` (new): `RoundScratch`, `RoundStats`, `Searcher::search_round`, `form_group`, `invert`, `scan_group`.
+- `src/kernel.rs`: `RoundLoop`, `Kernel::scan_list_round`, `scan_list_round_scalar`, NEON `accumulate` / `finish_block` / `score_block_multi` / `round_group` / `scan_list_round`, AVX2 `scan_list_round`. The single-query `score_block` and `scan_list` are untouched.
+- `src/search.rs`: `round_kernel`, `round_prepare`, `round_reference`, `round_finish` (`pub(crate)`); four private helpers made `pub(crate)`. `route_and_scan`, `rerank_stage` and `search` are untouched.
+- `src/engine.rs`: `Engine::search_round` (default), `BatchedEngine`.
+- `src/bin/roundbench.rs` (new), `scripts/t4_roundbench.py` (new), `tests/zero_alloc.rs` (five tests), `docs/engine/batch.md` (new).

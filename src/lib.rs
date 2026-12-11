@@ -23,9 +23,12 @@
 //! - [`index`]   — the persistent index: save to a directory of checksummed arrays, load by
 //!   memory-mapping (5a).
 //! - [`mem`]     — peak RSS and physical footprint, for build and load reports (5a).
+//! - [`batch`]   — the burst-batched scan: one shared tier-1 pass for the queries of a round,
+//!   bit-identical per query to `Searcher::search` (T4).
 //! - [`tier2`]   — the tier-2 scorer of the rerank: sixteen b-bit codes unpacked and scored per
 //!   step, scalar / NEON, bit-identical to the reference in [`quant`] (B4b).
 
+pub mod batch;
 pub mod budget;
 pub mod buf;
 pub mod collect;

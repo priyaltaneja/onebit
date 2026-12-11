@@ -13,7 +13,7 @@ would let an engine share work inside a round.**
 
 Status on 2026-12-11: all four sources are built. The decomposition ran in
 full (§5), overlap is measured on the engine's own centroids (§6), and the
-T4 gate (§6): **not met on pairwise Jaccard, but passes on the shared-scan fraction PLAN §5 adopted on 2026-12-11**; to be re-measured at the B5 operating nprobe (256).
+T4 gate (§6): **not met on pairwise Jaccard, but passes on the shared-scan fraction PLAN §5 adopted on 2026-12-11**, and **passes again re-measured at the operating nprobe** (220 and 256: 0.63 to 0.66 shared at w = 8 against 0.45 to 0.53 for the shuffled control; second update in §6).
 
 ## 1. Files, and how a run pairs tasks with queries
 
@@ -417,6 +417,27 @@ same queries, width and nprobe in brackets:
 ### T4 gate verdict: superseded (see the update below)
 
 > **Update, 2026-12-11.** PLAN §5 now defines the T4 gate as the **shared-scan fraction** (1 − distinct ÷ (w·nprobe)) ≥ 25% at w = 8 on the decomposed rounds, clearly above the shuffled control, measured on the real index at the B5 operating nprobe. On nlist 2200 at nprobe 16 / 32 / 64: trecrag w8 is 0.49 / 0.52 / 0.55 vs shuffled 0.12 / 0.18 / 0.26; bcp w8 is 0.49 / 0.53 / 0.57 vs 0.16 / 0.23 / 0.33. That **passes** the new gate, pending a measurement at nprobe 256. The pairwise-Jaccard analysis below is kept as the original reading. The per-index `overlap.subq.*.json` keys were relabelled: `shuffled-subq-*` = controls, bare `trecrag.wN` / `bcp.wN` = real rounds.
+
+> **Update, 2026-12-11 (T4 step 0): the gate is re-measured at the operating nprobe and passes.** Real index `msmarco_n2200_s1.2_b6`, decomposed rounds only, `results/t4/gate_overlap.msmarco_n2200_s1.2_b6.json` (real) and `gate_overlap_shuffled.…json` (controls). Shared-scan fraction, mean over rounds (SE ≤ 0.006):
+>
+> | rounds | w | nprobe 220 real | shuffled | nprobe 256 real | shuffled |
+> |---|---|---|---|---|---|
+> | trecrag (105) | 4 | 0.442 | 0.275 | 0.455 | 0.296 |
+> | trecrag | 8 | **0.631** | 0.454 | **0.644** | 0.481 |
+> | trecrag | 16 | 0.765 | 0.624 | 0.776 | 0.652 |
+> | bcp (300) | 4 | 0.461 | 0.326 | 0.472 | 0.345 |
+> | bcp | 8 | **0.652** | 0.508 | **0.662** | 0.530 |
+> | bcp | 16 | 0.787 | 0.660 | 0.795 | 0.681 |
+>
+> Pairwise Jaccard at nprobe 220 / 256: 0.32 / 0.34 (trecrag), 0.35 / 0.36 (bcp) real, 0.14 / 0.15 and 0.18 / 0.20 shuffled. Two things changed from the nprobe 16–64 reading: the real rounds share more (0.63 vs 0.55), and **the shuffled control shares far more (0.45 to 0.53 vs 0.26 to 0.33)**, because a query now probes a tenth of all lists and any two queries collide by chance. The margin over the control is 13 to 18 points. The gate (≥ 25% and clearly above the control) holds; "the control shows no gain" does not, and T4's write-up reports the control's gain next to the real one (README T4).
+>
+> ```sh
+> W=data/workloads; C=data/index/msmarco_n2200_s1.2_b6/centroids.fvecs
+> uv run scripts/overlap.py compute --centroids $C --queries $W/subq/queries.256.f16 --nprobe 64,220,256 --min-tasks 1 \
+>     --out results/t4/gate_overlap.msmarco_n2200_s1.2_b6.json --tasks $W/subq/{trecrag,bcp}.w{4,8,16}.tasks.jsonl
+> uv run scripts/overlap.py compute --centroids $C --queries $W/subq/queries.256.f16 --nprobe 64,220,256 --min-tasks 1 \
+>     --out results/t4/gate_overlap_shuffled.msmarco_n2200_s1.2_b6.json --tasks $W/shuffled/subq-{trecrag,bcp}.w{4,8,16}.tasks.jsonl
+> ```
 
 PLAN §7 gates the task-batched scan (T4) on "probed-list overlap ≥ 30% in real
 parallel sub-query sets". Read as this section's overlap statistic, the mean

@@ -7,8 +7,9 @@
 //! - A **task** is a sequence of **rounds**; a round is `w` sub-queries issued
 //!   together. The client needs all `w` answers, so a round is as slow as its
 //!   slowest sub-query.
-//! - The **server** is `c` worker threads behind one FIFO queue. A worker runs
-//!   one query at a time on its own core with its own scratch.
+//! - The **server** is `c` worker threads behind one queue (FIFO by default;
+//!   see "Server policy" below). A worker runs one query at a time on its own
+//!   core with its own scratch.
 //! - The **generator** is one dispatcher thread on its own core. It never
 //!   sleeps: it spin-waits until each scheduled instant and then enqueues.
 //!
@@ -53,23 +54,112 @@
 //! # No allocation in the timed path
 //!
 //! Before the clock starts the generator allocates: one record slot per
-//! sub-query, the FIFO queue with capacity for every sub-query, the release
-//! inbox and heap with one entry per task. During the run threads only write
+//! sub-query, the queue with capacity for every sub-query (FIFO) or every
+//! round (the round heap), the release inbox and heap with one entry per task. During the run threads only write
 //! into those. (Engines may still allocate internally; see `engine.rs`.)
+//!
+//! # Server policy (T1): queue discipline and admission control
+//!
+//! The queue is a [`SchedQueue`]; [`Sched`] picks the order of service.
+//!
+//! - [`Sched::Fifo`]: sub-queries in enqueue order (the E1/E3 baseline; the
+//!   code path is the same `VecDeque` as before).
+//! - [`Sched::RoundSrpt`]: adapted from Rein (Reda et al., EuroSys'17). Rein
+//!   schedules *multiget* requests in a key-value store: a multiget finishes
+//!   when its slowest operation does, and that is set by its **bottleneck**,
+//!   the server on which it has the most work. Its policy, Shortest
+//!   Bottleneck First, serves the operations of the multiget with the
+//!   smallest bottleneck first (SRPT applied to the request, not to the
+//!   operation), and it hands the slack of non-bottleneck operations to
+//!   others. Here a round is the multiget, and everything is simpler: one
+//!   node holds the whole round, so the bottleneck *is* this queue, and a
+//!   sub-query costs nearly the same whatever it is (E3: work varies ~7%), so
+//!   the bottleneck's size is just the **number of the round's sub-queries
+//!   not yet handed to a worker**. A worker therefore takes the next
+//!   sub-query of the round with the fewest unserved sub-queries, ties to the
+//!   round released first. There is no slack to redistribute on one node.
+//!   Because a round's count only falls while it is being served, a round in
+//!   service keeps its place unless a smaller round arrives: rounds are
+//!   served together, never interleaved.
+//! - [`Sched::Edf`]: the round whose deadline (`release + deadline`) is
+//!   earliest. With one relative deadline for every round this is "rounds in
+//!   release order", which a FIFO queue of bursts already is.
+//!
+//! **What FIFO already does.** A burst is enqueued under one lock, so a FIFO
+//!   queue never interleaves the sub-queries of two rounds either. When every
+//!   round has the same width, the three disciplines serve in the *same
+//!   order* (`uniform_width_makes_all_three_disciplines_identical`). They
+//!   differ only when widths are mixed: SRPT then lets a narrow round pass a
+//!   wide one.
+//!
+//! **No starvation.** Pure SRPT can starve a wide round behind an endless
+//! stream of narrow ones. The priority is therefore a time, not a count:
+//!
+//! ```text
+//! key(round) = release_ns + unserved × age_ns        (smallest key first)
+//! ```
+//!
+//! `age_ns` ([`RunCfg::srpt_age_ns`]) is how much later a round is treated as
+//! having arrived per unserved sub-query. Proof that waiting is bounded: let
+//! round X be released at `t` with `r` unserved sub-queries. Its key is at
+//! most `t + r·age` and only falls. Any round Y released at `t' > t +
+//! (r − 1)·age` has key `≥ t' + age > t + r·age ≥ key(X)` for as long as it
+//! has anything queued, so Y never passes X. Only rounds released before
+//! `t + (r − 1)·age` can be served ahead of X; that is a fixed, finite set
+//! of sub-queries, so X is reached once they are done (as soon as FIFO would
+//! have reached it, plus at most the work released in that window).
+//! `age = 0` is release order (FIFO, EDF); a huge `age`
+//! ([`SRPT_PURE_AGE_NS`]) is pure SRPT with ties by release.
+//!
+//! **Data structure.** FIFO is a ring buffer of record indices. The other two
+//! use a binary min-heap with one entry per *queued round* (key, arrival
+//! sequence number, the range of its records not yet served), preallocated
+//! for every round of the plan. A dequeue reads the root and advances its
+//! range. The root's key can only fall (SRPT) or stay (EDF), so it remains
+//! the root: that is O(1). Only the dequeue that empties a round removes
+//! the root, O(log R) for R queued rounds; so does a round's enqueue. Per
+//! sub-query the cost is O(1 + log R / w) amortised, against ~3 ms of
+//! service. A bucket per unserved-count would give O(1) for pure SRPT but
+//! cannot express the aged key or a deadline; an ordered map allocates.
+//!
+//! **Admission control** ([`Admit::ShedRound`]). At a round's release the
+//! dispatcher estimates when the round would finish if admitted:
+//!
+//! ```text
+//! estimate = generator lag + (queued sub-queries + w) × EWMA(service) ÷ c
+//! ```
+//!
+//! and rejects the *whole* round if that exceeds the deadline
+//! ([`shed_decision`]), **unless the queue is empty**. The exception is a
+//! liveness rule, not a courtesy: the average only moves when a query is
+//! served, so if one stall pushed it above `deadline × c ÷ w`, a rule without
+//! the exception would shed every later round and never see the service
+//! time recover (found by replaying E3's traces: `results/t1/whatif.md` §2). A
+//! round that finds the queue empty is always admitted; its `w` services
+//! pull the average back by `(7/8)^w`. The EWMA (weight 1/8) is over completed services, so
+//! it follows the load-dependent service time E3 found. The estimate is a
+//! fluid one: it ignores the residual of the queries already on workers
+//! (under one service time) and the rounding of the last wave of `c` (under
+//! another), so an admitted round can finish up to two service times late
+//! even with exact service times. It also assumes FIFO. A shed round costs the server nothing: its records are
+//! flagged `shed`, completed at the decision instant (the agent's fast
+//! "busy" answer), and the task's next round is released a think time later.
+//! Partial rounds are never produced by admission.
 //!
 //! # Threads and shared state
 //!
 //! ```text
-//!  dispatcher ──push──▶ Mutex<VecDeque<u32>> + Condvar ──pop──▶ worker 0..c
+//!  dispatcher ──push──▶ Mutex<SchedQueue> + Condvar ──pop──▶ worker 0..c
 //!      ▲                                                          │
 //!      └──── inbox: Mutex<Vec<(release_ns, round)>> ◀─────────────┘
 //!                   (burst mode: "round r finished, release r+1 at T")
 //! ```
 //!
 //! The queue is a `std::sync::Mutex` + `Condvar`, not a lock-free queue. The
-//! critical section is a pointer bump (tens of nanoseconds), there are only
-//! `c + 1 = 4` threads, and a mutex-protected deque is trivially FIFO, which
-//! is what the trace-driven simulation in `scripts/analyze_load.py` assumes.
+//! critical section is a pointer bump or a heap step (tens of nanoseconds),
+//! there are only `c + 1 = 4` threads, and under a mutex the order of service
+//! is exactly the discipline's, which is what the trace-driven simulation in
+//! `scripts/analyze_load.py` assumes.
 //! What the mutex cannot avoid is the cost of *waking* a parked worker; the
 //! null engine measures it, and [`Idle::Spin`] removes it for comparison.
 
@@ -78,6 +168,7 @@ use crate::io::Matrix;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::io::Write;
+use std::collections::binary_heap::PeekMut;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Barrier, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -505,6 +596,197 @@ pub fn pin_to_core(_core: usize) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Server policy: queue discipline and admission (T1; see the module docs)
+// ---------------------------------------------------------------------------
+
+/// Order in which workers take sub-queries off the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sched {
+    /// Enqueue order.
+    Fifo,
+    /// The round with the fewest unserved sub-queries first (aged; Rein's
+    /// Shortest Bottleneck First on one node with uniform cost).
+    RoundSrpt,
+    /// The round with the earliest deadline first.
+    Edf,
+}
+
+impl Sched {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Sched::Fifo => "fifo",
+            Sched::RoundSrpt => "round-srpt",
+            Sched::Edf => "edf",
+        }
+    }
+}
+
+/// What happens to a round at its release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// Every round is enqueued.
+    None,
+    /// A round whose estimated completion is past the deadline is rejected
+    /// whole, at once.
+    ShedRound,
+}
+
+impl Admit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Admit::None => "none",
+            Admit::ShedRound => "shed-round",
+        }
+    }
+}
+
+/// `age_ns` large enough that [`Sched::RoundSrpt`] is pure SRPT (fewest
+/// unserved first, ties by release) for any run shorter than 2^40 ns ≈ 18
+/// minutes, and small enough that `unserved × age` cannot overflow.
+pub const SRPT_PURE_AGE_NS: u64 = 1 << 40;
+
+/// Default ageing step of [`Sched::RoundSrpt`]: each unserved sub-query makes
+/// a round count as released 10 ms later (about three service times at the
+/// MS MARCO operating point). A round of width `w` can then be passed only by
+/// rounds released less than `(w − 1) × 10 ms` after it.
+pub const SRPT_DEFAULT_AGE_NS: u64 = 10_000_000;
+
+/// One queued round (in dispersed mode: one sub-query): the heap entry.
+/// Ordered by `key`, then by arrival sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Group {
+    key: u64,
+    seq: u64,
+    /// Next record to hand out; `next..end` are the unserved ones.
+    next: u32,
+    end: u32,
+    release_ns: u64,
+}
+
+/// The server's queue. All of its memory is reserved by
+/// [`SchedQueue::with_capacity`]; `push_round` and `pop` never allocate as
+/// long as no more than the reserved number of records / rounds are queued
+/// (checked by the run through [`SchedQueue::capacity`]).
+#[derive(Debug)]
+pub struct SchedQueue {
+    sched: Sched,
+    /// SRPT: ageing step per unserved sub-query.
+    age_ns: u64,
+    /// EDF: relative deadline.
+    deadline_ns: u64,
+    fifo: VecDeque<u32>,
+    heap: BinaryHeap<Reverse<Group>>,
+    seq: u64,
+    /// Sub-queries queued.
+    len: usize,
+}
+
+impl SchedQueue {
+    /// `n_records` bounds the sub-queries ever queued at once, `n_groups` the
+    /// rounds (dispatch units). Only the structure the discipline uses is
+    /// reserved.
+    pub fn with_capacity(sched: Sched, n_records: usize, n_groups: usize, age_ns: u64, deadline_ns: u64) -> Self {
+        let (fifo, heap) = match sched {
+            Sched::Fifo => (VecDeque::with_capacity(n_records), BinaryHeap::new()),
+            _ => (VecDeque::new(), BinaryHeap::with_capacity(n_groups)),
+        };
+        Self { sched, age_ns, deadline_ns, fifo, heap, seq: 0, len: 0 }
+    }
+
+    fn key(&self, release_ns: u64, unserved: u32) -> u64 {
+        match self.sched {
+            Sched::Fifo => 0,
+            Sched::RoundSrpt => release_ns.saturating_add((unserved as u64).saturating_mul(self.age_ns)),
+            Sched::Edf => release_ns.saturating_add(self.deadline_ns),
+        }
+    }
+
+    /// Enqueue records `first .. first + len`, released together at `release_ns`.
+    pub fn push_round(&mut self, release_ns: u64, first: u32, len: u32) {
+        debug_assert!(len > 0);
+        match self.sched {
+            Sched::Fifo => self.fifo.extend(first..first + len),
+            _ => {
+                let g = Group { key: self.key(release_ns, len), seq: self.seq, next: first, end: first + len, release_ns };
+                self.seq += 1;
+                self.heap.push(Reverse(g));
+            }
+        }
+        self.len += len as usize;
+    }
+
+    /// The next record to serve under the discipline.
+    pub fn pop(&mut self) -> Option<u32> {
+        let rec = match self.sched {
+            Sched::Fifo => self.fifo.pop_front()?,
+            _ => {
+                let key_after = {
+                    let g = &self.heap.peek()?.0;
+                    self.key(g.release_ns, g.end - g.next - 1)
+                };
+                let mut top = self.heap.peek_mut()?;
+                let rec = top.0.next;
+                if rec + 1 == top.0.end {
+                    PeekMut::pop(top);
+                } else {
+                    // The key falls or stays, so the entry is still the
+                    // smallest: the sift-down on drop stops at the root.
+                    top.0.next = rec + 1;
+                    top.0.key = key_after;
+                }
+                rec
+            }
+        };
+        self.len -= 1;
+        Some(rec)
+    }
+
+    /// Sub-queries queued.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Reserved size of the structure in use (records for FIFO, rounds otherwise).
+    pub fn capacity(&self) -> usize {
+        match self.sched {
+            Sched::Fifo => self.fifo.capacity(),
+            _ => self.heap.capacity(),
+        }
+    }
+}
+
+/// Estimated time from now until a round of `w` sub-queries would finish if
+/// it joined `queued` sub-queries on `c` workers whose recent service time is
+/// `ewma_service_ns`: everything ahead of it and the round itself, shared
+/// among the workers.
+pub fn completion_estimate_ns(queued: usize, w: u32, ewma_service_ns: u64, c: usize) -> u64 {
+    ((queued as u128 + w as u128) * ewma_service_ns as u128 / c.max(1) as u128).min(u64::MAX as u128) as u64
+}
+
+/// The shedding rule: reject when something is queued and the time already
+/// lost (`lag_ns`: release to decision) plus the estimate exceeds the
+/// deadline. A round that finds the queue empty is always admitted (the
+/// liveness rule of the module docs). A pure function of its arguments, so a
+/// decision can be replayed from the recorded state.
+pub fn shed_decision(queued: usize, w: u32, ewma_service_ns: u64, c: usize, lag_ns: u64, deadline_ns: u64) -> bool {
+    queued > 0 && lag_ns.saturating_add(completion_estimate_ns(queued, w, ewma_service_ns, c)) > deadline_ns
+}
+
+/// One step of the service-time average: `e + (s − e) / 8`, in integers.
+/// A zero average means "no sample yet" and is replaced by the sample.
+pub fn ewma_step(ewma_ns: u64, sample_ns: u64) -> u64 {
+    if ewma_ns == 0 {
+        sample_ns
+    } else {
+        (ewma_ns as i64 + (sample_ns as i64 - ewma_ns as i64) / 8) as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------
 
@@ -526,9 +808,23 @@ pub struct RunCfg {
     pub k: usize,
     /// Records whose intended time is below this are flagged `warmup`.
     pub warmup_ns: u64,
-    /// If set, a query dequeued later than `t_intended + deadline` is dropped
-    /// without being searched (flagged `dropped`; it still completes its round).
+    /// The round deadline, relative to the round's release. If set, a query
+    /// dequeued later than `t_intended + deadline` is dropped without being
+    /// searched (flagged `dropped`; it still completes its round), unless
+    /// [`RunCfg::serve_late`]. Also the key of [`Sched::Edf`] and the bound of
+    /// [`Admit::ShedRound`].
     pub deadline_ns: Option<u64>,
+    /// Keep serving queries that are past the deadline (no drops): the
+    /// deadline then only orders (EDF) and admits (shed-round), and quality
+    /// does not depend on load.
+    pub serve_late: bool,
+    pub sched: Sched,
+    /// [`Sched::RoundSrpt`]: ageing step per unserved sub-query (module docs).
+    pub srpt_age_ns: u64,
+    pub admit: Admit,
+    /// [`Admit::ShedRound`]: service-time estimate before the first
+    /// completion (0 = none: admit until a service time has been observed).
+    pub service_init_ns: u64,
     pub idle: Idle,
     /// macOS: raise worker and dispatcher threads to QOS_CLASS_USER_INTERACTIVE.
     pub qos: bool,
@@ -539,7 +835,20 @@ pub struct RunCfg {
 
 impl RunCfg {
     pub fn new(workers: usize) -> Self {
-        Self { workers, k: 10, warmup_ns: 0, deadline_ns: None, idle: Idle::Park, qos: true, pin_base: None }
+        Self {
+            workers,
+            k: 10,
+            warmup_ns: 0,
+            deadline_ns: None,
+            serve_late: false,
+            sched: Sched::Fifo,
+            srpt_age_ns: SRPT_DEFAULT_AGE_NS,
+            admit: Admit::None,
+            service_init_ns: 0,
+            idle: Idle::Park,
+            qos: true,
+            pin_base: None,
+        }
     }
 }
 
@@ -557,6 +866,9 @@ pub struct Record {
     pub worker: u32,
     pub n_results: u32,
     pub dropped: bool,
+    /// The round was rejected at release (admission control): never queued,
+    /// `t_dequeue = t_done = t_enqueue` = the instant of the "busy" answer.
+    pub shed: bool,
     pub warmup: bool,
     pub work: WorkRecord,
 }
@@ -568,8 +880,13 @@ pub struct RunOutput {
     pub elapsed_ns: u64,
     /// Whether the QoS / pin request succeeded on every thread.
     pub placement_ok: bool,
-    /// (before, after) capacity of the FIFO queue: equal means it never grew.
+    /// (before, after) capacity of the queue (FIFO ring: records; round heap:
+    /// rounds): equal means it never grew.
     pub queue_capacity: (usize, usize),
+    /// Rounds rejected by admission control.
+    pub shed_rounds: usize,
+    /// The service-time average at the end of the run (0 unless shedding).
+    pub ewma_service_ns: u64,
     /// (before, after) capacity of the release inbox.
     pub inbox_capacity: (usize, usize),
 }
@@ -601,10 +918,11 @@ struct Slot {
     candidates: AtomicU32,
     tier2_reads: AtomicU32,
     dropped: AtomicBool,
+    shed: AtomicBool,
 }
 
 struct Shared {
-    queue: Mutex<VecDeque<u32>>,
+    queue: Mutex<SchedQueue>,
     cv: Condvar,
     /// Queue length hint for spinning workers (the mutex is the truth).
     queued: AtomicUsize,
@@ -621,6 +939,9 @@ struct Shared {
     inbox: Mutex<Vec<(u64, u32)>>,
     inbox_len: AtomicUsize,
     placement_ok: AtomicBool,
+    /// Admission control: moving average of completed service times (ns).
+    ewma_service: AtomicU64,
+    shed_rounds: AtomicUsize,
 }
 
 #[inline]
@@ -648,7 +969,7 @@ fn pop(sh: &Shared, idle: Idle) -> Option<u32> {
         Idle::Park => {
             let mut q = sh.queue.lock().unwrap();
             loop {
-                if let Some(rec) = q.pop_front() {
+                if let Some(rec) = q.pop() {
                     sh.queued.fetch_sub(1, Ordering::Relaxed);
                     return Some(rec);
                 }
@@ -662,7 +983,7 @@ fn pop(sh: &Shared, idle: Idle) -> Option<u32> {
             let shutting_down = sh.shutdown.load(Ordering::Relaxed);
             if sh.queued.load(Ordering::Relaxed) > 0 || shutting_down {
                 let mut q = sh.queue.lock().unwrap();
-                if let Some(rec) = q.pop_front() {
+                if let Some(rec) = q.pop() {
                     sh.queued.fetch_sub(1, Ordering::Relaxed);
                     return Some(rec);
                 }
@@ -687,7 +1008,8 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
         let slot = &sh.slots[rec as usize];
         let qp = &plan.queries[rec as usize];
 
-        let expired = cfg.deadline_ns.is_some_and(|d| t_dequeue > slot.t_intended.load(Ordering::Relaxed) + d);
+        let expired =
+            !cfg.serve_late && cfg.deadline_ns.is_some_and(|d| t_dequeue > slot.t_intended.load(Ordering::Relaxed) + d);
         let n_results = if expired {
             work = WorkRecord::default();
             0
@@ -695,6 +1017,18 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
             engine.search(queries.row(qp.query_idx as usize), cfg.k, &mut scratch, &mut work)
         };
         let t_done = ns_since(epoch);
+        if cfg.admit != Admit::None && !expired {
+            // Only when admission needs it, so the baseline path is untouched.
+            let mut e = sh.ewma_service.load(Ordering::Relaxed);
+            while let Err(seen) = sh.ewma_service.compare_exchange_weak(
+                e,
+                ewma_step(e, t_done - t_dequeue),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                e = seen;
+            }
+        }
 
         slot.t_dequeue.store(t_dequeue, Ordering::Relaxed);
         slot.t_done.store(t_done, Ordering::Relaxed);
@@ -728,8 +1062,10 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
     }
 }
 
-/// Stamp and enqueue records `first .. first + len` with intended time `t`.
-fn dispatch(sh: &Shared, epoch: Instant, idle: Idle, t_intended: u64, first: u32, len: u32) {
+/// Stamp records `first .. first + len` with intended time `t` and enqueue
+/// them, or reject the round (admission control). Returns `Ok(())` if it was
+/// enqueued and `Err(t)` with the instant of the rejection otherwise.
+fn dispatch(sh: &Shared, epoch: Instant, cfg: &RunCfg, t_intended: u64, first: u32, len: u32) -> Result<(), u64> {
     // One clock read for the whole burst: how late the generator itself was.
     let t_enqueue = ns_since(epoch);
     for rec in first..first + len {
@@ -737,20 +1073,44 @@ fn dispatch(sh: &Shared, epoch: Instant, idle: Idle, t_intended: u64, first: u32
         slot.t_intended.store(t_intended, Ordering::Relaxed);
         slot.t_enqueue.store(t_enqueue, Ordering::Relaxed);
     }
-    {
+    let admitted = {
         let mut q = sh.queue.lock().unwrap();
-        q.extend(first..first + len); // capacity reserved: no allocation
-        sh.queued.fetch_add(len as usize, Ordering::Relaxed);
+        // Decided under the queue lock: the queue length is exact.
+        let shed = cfg.admit == Admit::ShedRound
+            && shed_decision(
+                q.len(),
+                len,
+                sh.ewma_service.load(Ordering::Relaxed),
+                cfg.workers,
+                t_enqueue.saturating_sub(t_intended),
+                cfg.deadline_ns.expect("checked in run"),
+            );
+        if !shed {
+            q.push_round(t_intended, first, len); // capacity reserved: no allocation
+            sh.queued.fetch_add(len as usize, Ordering::Relaxed);
+        }
+        !shed
+    };
+    if !admitted {
+        for rec in first..first + len {
+            let slot = &sh.slots[rec as usize];
+            slot.t_dequeue.store(t_enqueue, Ordering::Relaxed);
+            slot.t_done.store(t_enqueue, Ordering::Relaxed);
+            slot.shed.store(true, Ordering::Relaxed);
+        }
+        sh.shed_rounds.fetch_add(1, Ordering::Relaxed);
+        return Err(t_enqueue);
     }
-    if idle == Idle::Park {
+    if cfg.idle == Idle::Park {
         if len == 1 { sh.cv.notify_one() } else { sh.cv.notify_all() }
     }
+    Ok(())
 }
 
 /// The generator thread. Walks the precomputed schedule, and in burst mode
 /// also releases follow-up rounds reported by the workers. Returns when every
 /// round (burst) or sub-query (dispersed) has been enqueued.
-fn dispatcher_loop(sh: &Shared, epoch: Instant, plan: &Plan, idle: Idle) {
+fn dispatcher_loop(sh: &Shared, epoch: Instant, plan: &Plan, cfg: &RunCfg) {
     // Follow-up rounds waiting for their release time, earliest first. At
     // most one per task can be pending, so this never reallocates.
     let mut pending: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::with_capacity(plan.n_tasks() + 1);
@@ -798,11 +1158,20 @@ fn dispatcher_loop(sh: &Shared, epoch: Instant, plan: &Plan, idle: Idle) {
             std::hint::spin_loop();
             continue;
         }
-        dispatch(sh, epoch, idle, t, first, len);
+        let outcome = dispatch(sh, epoch, cfg, t, first, len);
         if take_release {
             pending.pop();
         } else {
             next_event += 1;
+        }
+        if let Err(t_rejected) = outcome {
+            // The agent got its "busy" answer at once; its next round follows
+            // a think time later, like after any other completed round.
+            // (Admission is burst-only, so `first` starts a round.)
+            let g = plan.queries[first as usize].round_gid as usize;
+            if plan.rounds[g].has_next {
+                pending.push(Reverse((t_rejected + plan.rounds[g + 1].think_before_ns, g as u32 + 1)));
+            }
         }
         released += 1;
     }
@@ -814,9 +1183,17 @@ fn dispatcher_loop(sh: &Shared, epoch: Instant, plan: &Plan, idle: Idle) {
 /// dispatcher; `cfg.workers` scoped threads are the server.
 pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -> RunOutput {
     assert!(cfg.workers > 0, "need at least one worker");
+    assert!(cfg.sched != Sched::Edf || cfg.deadline_ns.is_some(), "EDF needs a deadline");
+    assert!(cfg.admit == Admit::None || cfg.deadline_ns.is_some(), "admission control needs a deadline");
+    assert!(cfg.admit == Admit::None || plan.mode == Mode::Burst, "admission control is per round: burst mode only");
     let n = plan.n_queries();
+    // Dispatch units: rounds in burst mode, single sub-queries when dispersed.
+    let n_groups = match plan.mode {
+        Mode::Burst => plan.rounds.len(),
+        Mode::Dispersed => n,
+    };
     let sh = Shared {
-        queue: Mutex::new(VecDeque::with_capacity(n)),
+        queue: Mutex::new(SchedQueue::with_capacity(cfg.sched, n, n_groups, cfg.srpt_age_ns, cfg.deadline_ns.unwrap_or(0))),
         cv: Condvar::new(),
         queued: AtomicUsize::new(0),
         shutdown: AtomicBool::new(false),
@@ -827,6 +1204,8 @@ pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -
         inbox: Mutex::new(Vec::with_capacity(plan.n_tasks() + 1)),
         inbox_len: AtomicUsize::new(0),
         placement_ok: AtomicBool::new(true),
+        ewma_service: AtomicU64::new(cfg.service_init_ns),
+        shed_rounds: AtomicUsize::new(0),
     };
     let queue_cap_before = sh.queue.lock().unwrap().capacity();
     let inbox_cap_before = sh.inbox.lock().unwrap().capacity();
@@ -842,7 +1221,7 @@ pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -
         let epoch = Instant::now();
         sh.epoch.set(epoch).expect("epoch set once");
 
-        dispatcher_loop(&sh, epoch, plan, cfg.idle);
+        dispatcher_loop(&sh, epoch, plan, cfg);
 
         // Everything is enqueued. Workers drain the queue, then exit. The
         // flag is set under the queue lock so a worker cannot check it, miss
@@ -867,6 +1246,7 @@ pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -
                 worker: s.worker.load(Ordering::Relaxed),
                 n_results: s.n_results.load(Ordering::Relaxed),
                 dropped: s.dropped.load(Ordering::Relaxed),
+                shed: s.shed.load(Ordering::Relaxed),
                 warmup: t_intended_ns < cfg.warmup_ns,
                 work: WorkRecord {
                     lists_probed: s.lists_probed.load(Ordering::Relaxed),
@@ -889,6 +1269,8 @@ pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -
         placement_ok: sh.placement_ok.load(Ordering::Relaxed),
         queue_capacity: (queue_cap_before, sh.queue.lock().unwrap().capacity()),
         inbox_capacity: (inbox_cap_before, sh.inbox.lock().unwrap().capacity()),
+        shed_rounds: sh.shed_rounds.load(Ordering::Relaxed),
+        ewma_service_ns: sh.ewma_service.load(Ordering::Relaxed),
     }
 }
 
@@ -956,11 +1338,12 @@ pub fn saturate<E: Engine>(engine: &E, queries: &Matrix, cfg: &RunCfg, dur: Dura
 
 pub const CSV_HEADER: &str = "task,task_id,round_idx,pos,query_idx,worker,warmup,dropped,\
 t_intended_ns,t_enqueue_ns,t_dequeue_ns,t_done_ns,think_before_ns,n_results,\
-lists_probed,codes_scanned,largest_list,centroid_ns,scan_ns,lut_ns,candidates,tier2_reads,rerank_ns";
+lists_probed,codes_scanned,largest_list,centroid_ns,scan_ns,lut_ns,candidates,tier2_reads,rerank_ns,shed";
 
 /// One CSV row per sub-query. `task` is the run-unique task instance;
 /// `task_id` is the id from tasks.jsonl (instances repeat it when the task
 /// list is cycled). `think_before_ns` is the think time before the row's round.
+/// `shed` = 1 for the sub-queries of a round rejected by admission control.
 pub fn write_csv<W: Write>(w: &mut W, plan: &Plan, tasks: &[Task], records: &[Record]) -> std::io::Result<()> {
     assert_eq!(plan.n_queries(), records.len());
     writeln!(w, "{CSV_HEADER}")?;
@@ -970,7 +1353,7 @@ pub fn write_csv<W: Write>(w: &mut W, plan: &Plan, tasks: &[Task], records: &[Re
         let id: String = id.chars().map(|ch| if matches!(ch, ',' | '"' | '\n' | '\r') { '_' } else { ch }).collect();
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             qp.task,
             id,
             qp.round_idx,
@@ -993,7 +1376,8 @@ pub fn write_csv<W: Write>(w: &mut W, plan: &Plan, tasks: &[Task], records: &[Re
             r.work.lut_ns,
             r.work.candidates,
             r.work.tier2_reads,
-            r.work.rerank_ns
+            r.work.rerank_ns,
+            r.shed as u8
         )?;
     }
     Ok(())
@@ -1426,5 +1810,300 @@ mod tests {
         // task instance 1, source id sanitised, round 1, think 1000 ns.
         assert!(lines[6].starts_with("1,x_y,1,0,1,"));
         assert!(lines[6].contains(",1000,"));
+    }
+
+    // --- T1: queue disciplines ------------------------------------------------
+
+    /// Push `(release, first, len)` rounds, then drain.
+    fn drain(q: &mut SchedQueue) -> Vec<u32> {
+        std::iter::from_fn(|| q.pop()).collect()
+    }
+
+    fn queue(sched: Sched, age_ns: u64, deadline_ns: u64) -> SchedQueue {
+        SchedQueue::with_capacity(sched, 64, 16, age_ns, deadline_ns)
+    }
+
+    #[test]
+    fn fifo_serves_in_enqueue_order() {
+        let mut q = queue(Sched::Fifo, 0, 0);
+        q.push_round(100, 0, 3); // round A: records 0..3
+        q.push_round(50, 3, 2); // round B, enqueued later (its earlier release is irrelevant to FIFO)
+        assert_eq!(q.len(), 5);
+        assert_eq!(q.pop(), Some(0));
+        q.push_round(200, 5, 1);
+        assert_eq!(drain(&mut q), vec![1, 2, 3, 4, 5]);
+        assert!(q.is_empty() && q.pop().is_none());
+    }
+
+    #[test]
+    fn round_srpt_serves_the_round_with_the_fewest_unserved_first() {
+        // Pure SRPT. A: 4 sub-queries (records 0..4), B: 2 (4..6), C: 3 (6..9).
+        let mut q = queue(Sched::RoundSrpt, SRPT_PURE_AGE_NS, 0);
+        q.push_round(0, 0, 4);
+        q.push_round(10, 4, 2);
+        q.push_round(20, 6, 3);
+        // B (2) first, whole; then C (3); then A (4). Rounds are not interleaved.
+        assert_eq!(drain(&mut q), vec![4, 5, 6, 7, 8, 0, 1, 2, 3]);
+
+        // The count is of *unserved* sub-queries: once A has had two of its
+        // four served it has 2 left and beats a newly arrived round of 3 …
+        let mut q = queue(Sched::RoundSrpt, SRPT_PURE_AGE_NS, 0);
+        q.push_round(0, 0, 4);
+        assert_eq!((q.pop(), q.pop()), (Some(0), Some(1)));
+        q.push_round(30, 4, 3);
+        // … but not a round of 1, which jumps in; A then resumes, and the
+        // round of 3 goes last.
+        q.push_round(40, 7, 1);
+        assert_eq!(drain(&mut q), vec![7, 2, 3, 4, 5, 6]);
+
+        // Ties go to the round released first, whatever the push order.
+        let mut q = queue(Sched::RoundSrpt, SRPT_PURE_AGE_NS, 0);
+        q.push_round(500, 0, 2);
+        q.push_round(100, 2, 2);
+        assert_eq!(drain(&mut q), vec![2, 3, 0, 1]);
+        // Same release too: the one pushed first.
+        let mut q = queue(Sched::RoundSrpt, SRPT_PURE_AGE_NS, 0);
+        q.push_round(100, 0, 2);
+        q.push_round(100, 2, 2);
+        assert_eq!(drain(&mut q), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn edf_serves_the_earliest_deadline_first() {
+        // One relative deadline: earliest release = earliest deadline,
+        // whatever the widths and the push order.
+        let mut q = queue(Sched::Edf, 0, 1_000);
+        q.push_round(300, 0, 1); // deadline 1300
+        q.push_round(100, 1, 3); // deadline 1100
+        q.push_round(200, 4, 2); // deadline 1200
+        assert_eq!(drain(&mut q), vec![1, 2, 3, 4, 5, 0]);
+        // Equal deadlines: push order.
+        let mut q = queue(Sched::Edf, 0, 1_000);
+        q.push_round(100, 0, 2);
+        q.push_round(100, 2, 1);
+        assert_eq!(drain(&mut q), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn uniform_width_makes_all_three_disciplines_identical() {
+        // The finding that decides what T1 can gain: with one width (and
+        // rounds pushed in release order, as the dispatcher does), FIFO, SRPT
+        // (pure or aged) and EDF hand out records in exactly the same order,
+        // under any interleaving of arrivals and services.
+        let mut rng = Rng::new(5);
+        for w in [1u32, 4, 8] {
+            let mut qs = [
+                queue(Sched::Fifo, 0, 0),
+                queue(Sched::RoundSrpt, SRPT_PURE_AGE_NS, 0),
+                queue(Sched::RoundSrpt, 7, 0),
+                queue(Sched::Edf, 0, 12_345),
+            ];
+            let (mut t, mut next_rec, mut pushed) = (0u64, 0u32, 0);
+            let mut orders: [Vec<u32>; 4] = Default::default();
+            while pushed < 16 || !qs[0].is_empty() {
+                if pushed < 16 && (qs[0].is_empty() || rng.below(3) == 0) {
+                    t += rng.below(50) as u64; // may repeat a release time
+                    qs.iter_mut().for_each(|q| q.push_round(t, next_rec, w));
+                    next_rec += w;
+                    pushed += 1;
+                } else {
+                    for (q, o) in qs.iter_mut().zip(orders.iter_mut()) {
+                        o.push(q.pop().unwrap());
+                    }
+                }
+            }
+            assert_eq!(orders[0].len(), 16 * w as usize);
+            assert!(orders.iter().all(|o| *o == orders[0]), "w = {w}: the disciplines disagree");
+        }
+    }
+
+    #[test]
+    fn aged_srpt_cannot_starve_a_wide_round() {
+        // A wide round X (8 sub-queries, released at 0) faces an endless
+        // stream of narrow rounds (2 sub-queries), one released every 1,000
+        // ns, and two records are served per arrival: the narrow rounds alone
+        // saturate the server.
+        let feed = |q: &mut SchedQueue, steps: usize| -> Vec<(u64, u32)> {
+            q.push_round(0, 0, 8);
+            let mut served = Vec::new(); // (time, record)
+            for i in 0..steps {
+                let t = 1_000 * (i as u64 + 1);
+                q.push_round(t, 8 + 2 * i as u32, 2);
+                for _ in 0..2 {
+                    served.push((t, q.pop().unwrap()));
+                }
+            }
+            served
+        };
+        // Pure SRPT starves X for as long as the stream lasts.
+        let mut pure = SchedQueue::with_capacity(Sched::RoundSrpt, 0, 2_048, SRPT_PURE_AGE_NS, 0);
+        assert!(feed(&mut pure, 1_000).iter().all(|&(_, rec)| rec >= 8), "pure SRPT should not have reached X");
+
+        // Aged, 500 ns per unserved sub-query: X's key is 0 + 8 × 500 = 4,000.
+        // A narrow round released at t has key t + 1,000 (then t + 500), so
+        // the rounds released at 1,000 and 2,000 pass X; the one released at
+        // 3,000 ties with X and loses (X arrived first). That is within the
+        // bound t < release(X) + (8 − 1) × 500 = 3,500. X is then served whole.
+        let age = 500;
+        let mut aged = SchedQueue::with_capacity(Sched::RoundSrpt, 0, 2_048, age, 0);
+        let served = feed(&mut aged, 1_000);
+        let x_last = served.iter().rposition(|&(_, rec)| rec < 8).expect("X was served");
+        let x_first = served.iter().position(|&(_, rec)| rec < 8).unwrap();
+        assert_eq!(served[x_first..=x_last].iter().map(|&(_, rec)| rec).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        // Nothing released after the bound was served before X finished.
+        let bound = (8 - 1) * age;
+        for &(_, rec) in &served[..x_first] {
+            let release = 1_000 * ((rec as u64 - 8) / 2 + 1);
+            assert!(release < bound, "a round released at {release} passed X (bound {bound})");
+        }
+        assert_eq!(x_first, 4, "two narrow rounds (released at 1,000 and 2,000) pass, then X");
+        assert_eq!(aged.capacity(), 2_048, "the round heap never grew");
+    }
+
+    // --- T1: admission control ------------------------------------------------
+
+    #[test]
+    fn shedding_is_a_pure_function_of_the_state() {
+        // (queued + w) × ewma ÷ c: 10 queued + 8 of its own, 3 ms each, 3 workers = 18 ms.
+        assert_eq!(completion_estimate_ns(10, 8, 3_000_000, 3), 18_000_000);
+        assert_eq!(completion_estimate_ns(0, 8, 3_000_000, 3), 8_000_000);
+        assert_eq!(completion_estimate_ns(5, 4, 0, 3), 0); // no service sample yet: admit
+        // Strictly past the deadline sheds; on it, admits.
+        assert!(!shed_decision(10, 8, 3_000_000, 3, 0, 18_000_000));
+        assert!(shed_decision(10, 8, 3_000_000, 3, 0, 17_999_999));
+        // Time already lost between release and decision counts.
+        assert!(shed_decision(10, 8, 3_000_000, 3, 1, 18_000_000));
+        // An empty queue admits whatever the estimate says: otherwise an
+        // inflated average could never come down (nothing would be served).
+        assert!(!shed_decision(0, 8, 1_000_000_000, 3, 0, 1));
+        assert!(shed_decision(1, 8, 1_000_000_000, 3, 0, 1));
+        // Monotone in every input, and the same answer every time.
+        for queued in 1..40 {
+            for w in [1u32, 4, 8] {
+                let a = shed_decision(queued, w, 2_500_000, 3, 100, 20_000_000);
+                assert_eq!(a, shed_decision(queued, w, 2_500_000, 3, 100, 20_000_000));
+                assert_eq!(a, 100 + (queued as u64 + w as u64) * 2_500_000 / 3 > 20_000_000);
+                if a {
+                    assert!(shed_decision(queued + 1, w, 2_500_000, 3, 100, 20_000_000));
+                    assert!(shed_decision(queued, w + 1, 2_500_000, 3, 100, 20_000_000));
+                    assert!(shed_decision(queued, w, 2_600_000, 3, 100, 20_000_000));
+                    assert!(!shed_decision(queued, w, 2_500_000, 3, 100, u64::MAX));
+                }
+            }
+        }
+        // The moving average: first sample replaces "none", then 1/8 steps, both directions.
+        assert_eq!(ewma_step(0, 800), 800);
+        assert_eq!(ewma_step(800, 1_600), 900);
+        assert_eq!(ewma_step(800, 0), 700);
+        assert_eq!(ewma_step(800, 800), 800);
+    }
+
+    #[test]
+    fn shed_rounds_are_recorded_whole_and_the_task_goes_on() {
+        // 200 µs service known in advance, 2 workers, rounds of 4: an empty
+        // queue predicts (0 + 4) × 200 ÷ 2 = 400 µs.
+        let tasks = synthetic_tasks(40, 3, 4, 10, 2);
+        let think = 50_000u64;
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 8_000.0, 40, Think::Fixed(think)));
+        let engine = NullEngine::new(Duration::from_micros(200));
+        let shed_cfg = |deadline_ns| RunCfg {
+            admit: Admit::ShedRound,
+            deadline_ns: Some(deadline_ns),
+            serve_late: true,
+            service_init_ns: 200_000,
+            ..RunCfg::new(2)
+        };
+
+        // A deadline no round can meet (even an empty queue predicts 400 µs):
+        // a round is admitted only when it finds the queue empty (the
+        // liveness rule), everything else is shed, and the answer is immediate.
+        let out = run(&engine, &dummy_queries(10), &p, &shed_cfg(1));
+        assert!(!out.records[p.events[0].first_rec as usize].shed, "the first round finds an empty queue");
+        assert!(out.shed_rounds > 0 && out.shed_rounds < p.rounds.len(), "shed {} of {}", out.shed_rounds, p.rounds.len());
+        for r in out.records.iter().filter(|r| r.shed) {
+            assert!(!r.dropped && r.n_results == 0);
+            assert!(r.t_dequeue_ns == r.t_enqueue_ns && r.t_done_ns == r.t_enqueue_ns);
+        }
+        // The task still walks its rounds: after a rejection the next one is
+        // released one think time later, as after any completed round.
+        let mut followed = 0;
+        for (g, r) in p.rounds.iter().enumerate().filter(|(_, r)| r.round_idx > 0) {
+            let prev = &out.records[p.rounds[g - 1].first_rec as usize];
+            if prev.shed {
+                assert_eq!(out.records[r.first_rec as usize].t_intended_ns, prev.t_done_ns + think);
+                followed += 1;
+            }
+        }
+        assert!(followed > 0, "no shed round had a successor to check");
+
+        // A generous deadline: nothing is shed and the run is an ordinary one.
+        let out = run(&engine, &dummy_queries(10), &p, &shed_cfg(10_000_000_000));
+        assert_eq!(out.shed_rounds, 0);
+        assert!(out.records.iter().all(|r| !r.shed && r.t_done_ns > r.t_dequeue_ns));
+        assert!(out.ewma_service_ns >= 200_000);
+
+        // In between (overload: 8,000 QPS offered to a 10,000 QPS server in
+        // bursts of 4): some rounds are shed, and always whole rounds.
+        let out = run(&engine, &dummy_queries(10), &p, &shed_cfg(500_000));
+        assert!(out.shed_rounds > 0 && out.shed_rounds < p.rounds.len(), "shed {} of {}", out.shed_rounds, p.rounds.len());
+        let mut shed_rounds = 0;
+        for r in &p.rounds {
+            let recs = &out.records[r.first_rec as usize..(r.first_rec + r.len) as usize];
+            assert!(recs.iter().all(|x| x.shed == recs[0].shed), "a round was shed in part");
+            shed_rounds += recs[0].shed as usize;
+            // serve_late: an admitted query is served even when it turns out late.
+            assert!(recs.iter().all(|x| !x.dropped));
+        }
+        assert_eq!(shed_rounds, out.shed_rounds);
+        assert_eq!(out.queue_capacity.0, out.queue_capacity.1);
+        assert_eq!(out.inbox_capacity.0, out.inbox_capacity.1);
+    }
+
+    // --- T1: the disciplines inside a run -------------------------------------
+
+    #[test]
+    fn every_discipline_completes_a_run_without_growing_its_queue() {
+        // Mixed widths (1, 3, 8) so the orders really differ; three rounds per
+        // task so releases keep arriving while the queue is busy.
+        let tasks: Vec<Task> = (0..30)
+            .map(|i| Task::new(i.to_string(), "", vec![vec![0; 1 + (i % 3) * 3 + (i % 3 / 2)], vec![1; 8], vec![2; 3]]))
+            .collect();
+        for mode in [Mode::Burst, Mode::Dispersed] {
+            let p = Plan::build(&tasks, &plan_cfg(mode, 30_000.0, 30, Think::Fixed(10_000)));
+            for (sched, age) in [(Sched::Fifo, 0), (Sched::RoundSrpt, SRPT_PURE_AGE_NS), (Sched::RoundSrpt, 100_000), (Sched::Edf, 0)] {
+                let cfg = RunCfg { sched, srpt_age_ns: age, deadline_ns: Some(1_000_000), serve_late: true, ..RunCfg::new(3) };
+                let engine = NullEngine::new(Duration::from_micros(20));
+                let out = run(&engine, &dummy_queries(10), &p, &cfg);
+                assert_eq!(out.records.len(), p.n_queries());
+                assert!(out.records.iter().all(|r| r.t_done_ns > r.t_dequeue_ns && !r.dropped && !r.shed));
+                // Reserved up front (records for FIFO, rounds for the heap), never grown.
+                let need = if sched == Sched::Fifo || mode == Mode::Dispersed { p.n_queries() } else { p.rounds.len() };
+                assert!(out.queue_capacity.0 >= need, "{sched:?} {mode:?}");
+                assert_eq!(out.queue_capacity.0, out.queue_capacity.1, "{sched:?} {mode:?}: the queue reallocated");
+                assert_eq!(out.inbox_capacity.0, out.inbox_capacity.1);
+            }
+        }
+    }
+
+    #[test]
+    fn round_srpt_lets_a_narrow_round_pass_a_wide_one_in_a_run() {
+        // One worker, 300 µs service. Task 0 (16 wide) arrives first, task 1
+        // (2 wide) just after: under FIFO the narrow round waits for all 16,
+        // under SRPT it is served as soon as the query in service finishes.
+        let tasks = vec![Task::new("wide", "", vec![vec![0; 16]]), Task::new("narrow", "", vec![vec![0; 2]])];
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 100_000.0, 2, Think::Fixed(0)));
+        let gap = p.task_arrival_ns[1] - p.task_arrival_ns[0];
+        assert!(gap < 2_000_000, "the narrow round must arrive while the wide one is in service (gap {gap} ns)");
+        let engine = NullEngine::new(Duration::from_micros(300));
+        let narrow_done = |sched| {
+            let out = run(&engine, &dummy_queries(1), &p, &RunCfg { sched, srpt_age_ns: SRPT_PURE_AGE_NS, ..RunCfg::new(1) });
+            let narrow = out.records[16..].iter().map(|r| r.t_done_ns).max().unwrap();
+            let wide = out.records[..16].iter().map(|r| r.t_done_ns).max().unwrap();
+            (narrow, wide)
+        };
+        let (narrow, wide) = narrow_done(Sched::Fifo);
+        assert!(narrow > wide, "FIFO: the narrow round is served after the wide one");
+        let (narrow, wide) = narrow_done(Sched::RoundSrpt);
+        assert!(narrow < wide, "SRPT: the narrow round passes");
     }
 }
