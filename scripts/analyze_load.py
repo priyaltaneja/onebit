@@ -64,6 +64,27 @@ fifo, round-srpt, edf) and the admission rule (`admit`: none, shed-round):
 - With a deadline: **goodput** = rounds completed within the deadline per
   second (shed rounds and late rounds do not count), and the share of
   offered / of admitted rounds that met it.
+
+Grouped dequeue (T4, `load --group g`). A worker may answer several
+sub-queries of one round in one call. The CSV then has `group` (how many were
+answered together) and `group_list_loads` (lists that group loaded); the
+members of a group share `worker`, `t_dequeue_ns` and `t_done_ns`.
+
+- **Round latency is unchanged in definition**: last `t_done` of the round's
+  sub-queries minus the release. So is query response. A grouped sub-query's
+  `t_done` is its group's (results are not streamed), which can only
+  overstate a member's response, never the round's.
+- `service = t_done − t_dequeue` of a grouped row is the **group's** service
+  time. Worker utilisation counts it once per group, and the report adds the
+  per-sub-query service (`service ÷ group`).
+- **The simulation serves groups**: one job per recorded group, occupying one
+  server for the group's recorded service time, all members done together
+  (`group_jobs`, `simulate_policy(..., size=)`). With burst arrival the groups
+  of a round do not depend on timing (its records in runs of `g`), so the
+  recorded groups are the ones an ideal queue would form.
+- Per run: **mean group size** and the **shared-scan fraction realised**,
+  `1 − Σ group_list_loads ÷ Σ lists_probed` (0 for an engine that shares
+  nothing, and for `g = 1`).
 """
 
 from __future__ import annotations
@@ -132,7 +153,7 @@ SRPT_DEFAULT_AGE_NS = 10e6  # loadgen::SRPT_DEFAULT_AGE_NS
 
 def simulate_policy(arrival, service, group, c: int, sched: str = "fifo", age_ns: float = math.inf,
                     deadline_ns: float | None = None, admit: str = "none", ewma0: float = 0.0,
-                    admit_into_empty: bool = True):
+                    admit_into_empty: bool = True, size=None):
     """Ideal c-server queue under the server policies of `loadgen.rs` (T1).
 
     One row per sub-query: its arrival (release) time, its service time and
@@ -165,6 +186,14 @@ def simulate_policy(arrival, service, group, c: int, sched: str = "fifo", age_ns
     Arrivals are replayed as given: a round that the workload chained on an
     earlier round's completion keeps its recorded release time.
 
+    Grouped dequeue (T4): pass one row per *group* (`group_jobs`), with
+    `size` = the number of sub-queries in it and `service` = the group's
+    service time. A row is then a job that holds one server for that time.
+    Everything the policies count in sub-queries still is: `unserved` and
+    the queue length of the admission rule are sums of sizes, and a finished
+    job of n sub-queries feeds the moving average n samples of service ÷ n
+    (as `loadgen::worker_loop_grouped` does). `size=None` is all ones.
+
     Event loop: `free` holds the instants at which the c servers become free.
     The next event is the next release, if it is no later than the next
     possible dequeue (a tie goes to the release), otherwise a dequeue at
@@ -184,11 +213,12 @@ def simulate_policy(arrival, service, group, c: int, sched: str = "fifo", age_ns
     n = len(arrival)
     order = np.argsort(arrival, kind="stable")
     a, g, s = arrival[order].tolist(), group[order].tolist(), service[order].tolist()
+    z = [1] * n if size is None else np.asarray(size, dtype=np.int64)[order].tolist()
     # Release units: maximal runs of equal (arrival, round) in arrival order.
     bounds = [0] + [i for i in range(1, n) if a[i] != a[i - 1] or g[i] != g[i - 1]] + [n]
     start, done, shed = [0.0] * n, [0.0] * n, [False] * n
     free = [-math.inf] * c
-    heap: list[list] = []  # [key, seq, next, end, release]
+    heap: list[list] = []  # [key, seq, next, end, release, unserved sub-queries]
     completions: list[tuple[float, float]] = []  # (done, service), for the moving average
     ewma, queued, now, u, n_units = float(ewma0), 0, -math.inf, 0, len(bounds) - 1
     pure = math.isinf(age_ns)
@@ -204,18 +234,20 @@ def simulate_policy(arrival, service, group, c: int, sched: str = "fifo", age_ns
         if u < n_units and (not heap or a[bounds[u]] <= max(free[0], now)):
             lo, hi = bounds[u], bounds[u + 1]
             now = a[lo]
+            w = sum(z[lo:hi])
             if admit == "shed-round":
                 while completions and completions[0][0] <= now:
-                    x = heapq.heappop(completions)[1]
-                    ewma = x if ewma == 0 else ewma + (x - ewma) / 8
-                if (queued > 0 or not admit_into_empty) and (queued + hi - lo) * ewma / c > deadline_ns:
+                    _, x, reps = heapq.heappop(completions)
+                    for _ in range(reps):
+                        ewma = x if ewma == 0 else ewma + (x - ewma) / 8
+                if (queued > 0 or not admit_into_empty) and (queued + w) * ewma / c > deadline_ns:
                     for i in range(lo, hi):
                         start[i] = done[i] = now
                         shed[i] = True
                     u += 1
                     continue
-            heapq.heappush(heap, [key(now, hi - lo, u), u, lo, hi, now])
-            queued += hi - lo
+            heapq.heappush(heap, [key(now, w, u), u, lo, hi, now, w])
+            queued += w
             u += 1
             continue
         t = max(free[0], now)
@@ -224,16 +256,41 @@ def simulate_policy(arrival, service, group, c: int, sched: str = "fifo", age_ns
         start[i], done[i] = t, t + s[i]
         heapq.heapreplace(free, done[i])
         if admit == "shed-round":
-            heapq.heappush(completions, (done[i], s[i]))
-        queued -= 1
+            heapq.heappush(completions, (done[i], s[i] / z[i], z[i]))
+        queued -= z[i]
+        top[5] -= z[i]
         if i + 1 == top[3]:
             heapq.heappop(heap)
         else:
             top[2] = i + 1
-            top[0] = key(top[4], top[3] - top[2], top[1])  # falls or stays: still the top
+            top[0] = key(top[4], top[5], top[1])  # falls or stays: still the top
     out = [np.empty(n, dtype=np.float64), np.empty(n, dtype=np.float64), np.empty(n, dtype=bool)]
     out[0][order], out[1][order], out[2][order] = start, done, shed
     return tuple(out)
+
+
+def group_jobs(df: pd.DataFrame) -> np.ndarray:
+    """The job each row was served in: rows of one group (grouped dequeue,
+    `group` > 1) get the same id, every other row its own. Ids are dense and
+    numbered by first appearance, so `np.unique(job, return_index=True)`
+    gives each job's first row in record order.
+
+    A group is identified by what its members share and nothing else can:
+    the run, the worker and the nanosecond of the dequeue."""
+    n = len(df)
+    size = df["group"].to_numpy() if "group" in df else np.ones(n, dtype=np.int64)
+    grouped = size > 1
+    key = np.arange(n, dtype=np.int64)
+    if grouped.any():
+        run = df["run"].to_numpy()[grouped] if "run" in df else np.zeros(int(grouped.sum()), dtype=np.int64)
+        codes, _ = pd.MultiIndex.from_arrays(
+            [run, df["worker"].to_numpy()[grouped], df["t_dequeue_ns"].to_numpy()[grouped]]).factorize()
+        # The first row of each group stands for it.
+        rows = np.flatnonzero(grouped)
+        first = np.full(codes.max() + 1, n, dtype=np.int64)
+        np.minimum.at(first, codes, rows)
+        key[grouped] = first[codes]
+    return pd.factorize(key)[0]
 
 
 def policy_of(cfg: dict) -> dict:
@@ -403,6 +460,11 @@ def attribute_tail(q: pd.DataFrame, c: int, frac: float = 0.001) -> dict:
     and the query is classed by its largest part. "unexplained" is the
     residual class. Page faults are not recorded on macOS; a fault during the
     scan lands in the residual.
+
+    With grouped dequeue the service time of a row is its group's, so the
+    caller passes the group's totals in `codes_scanned` and `rerank_ns`
+    (`analyze` does) and a `job` column; the fit is then "group service on
+    group work", and the concurrency table counts a group as one occupant.
     """
     resp = q["response"].to_numpy(np.float64)
     wait = q["wait"].to_numpy(np.float64)
@@ -435,7 +497,14 @@ def attribute_tail(q: pd.DataFrame, c: int, frac: float = 0.001) -> dict:
     names = ["queue wait", "large work", "rerank", "unexplained (service residual)"]
     cls = parts.argmax(axis=1)
     excess = resp[idx] - med["resp"]
-    conc = concurrency_at_dequeue(q["t_dequeue_ns"].to_numpy(), q["t_done_ns"].to_numpy())
+    if "job" in q and q["job"].duplicated().any():
+        # Grouped dequeue: a group is one occupant of a worker, not several.
+        first = ~q["job"].duplicated().to_numpy()
+        per_job = pd.Series(concurrency_at_dequeue(q["t_dequeue_ns"].to_numpy()[first], q["t_done_ns"].to_numpy()[first]),
+                            index=q["job"].to_numpy()[first])
+        conc = per_job.reindex(q["job"].to_numpy()).to_numpy()
+    else:
+        conc = concurrency_at_dequeue(q["t_dequeue_ns"].to_numpy(), q["t_done_ns"].to_numpy())
     by_conc = []
     for level in range(c):
         m = conc == level
@@ -537,19 +606,30 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
         df["shed"] = 0  # records written before T1
     if "run" not in df:
         df["run"] = 0
+    if "group" not in df:
+        df["group"] = 1  # records written before T4: one sub-query per dequeue
+    if "group_list_loads" not in df:
+        df["group_list_loads"] = df["lists_probed"] if "lists_probed" in df else 0
+    # Grouped dequeue: `service` of a row is its group's. `job` names the group.
+    df["job"] = group_jobs(df)
+    df["gsize"] = np.maximum(df["group"].to_numpy(), 1)
 
     # Simulate on the full trace (warm-up included: its backlog is real).
     # Pooled runs are separated by an idle gap, so one pass simulates each alone.
     # Shed rounds are left out: they were never queued and have no service time.
+    # One job per recorded group (per sub-query when ungrouped): it holds one
+    # server for the group's service time and its members finish together.
     adm = (df["shed"] == 0).to_numpy()
-    t_int, svc = df["t_intended_ns"].to_numpy()[adm], df["service"].to_numpy()[adm]
+    t_int = df["t_intended_ns"].to_numpy()[adm]
+    _, j_first, j_of, j_size = np.unique(df["job"].to_numpy()[adm], return_index=True, return_inverse=True, return_counts=True)
+    j_arr, j_svc = t_int[j_first], df["service"].to_numpy()[adm][j_first]
     if pol["sched"] == "fifo":
-        _, sim_done = simulate_fifo(t_int, svc, c)
+        _, j_done = simulate_fifo(j_arr, j_svc, c)
     else:
         rid = df["task"].to_numpy()[adm] * (int(df["round_idx"].max()) + 1) + df["round_idx"].to_numpy()[adm]
-        _, sim_done, _ = simulate_policy(t_int, svc, rid, c, pol["sched"], pol["age_ns"], deadline_ns)
+        _, j_done, _ = simulate_policy(j_arr, j_svc, rid[j_first], c, pol["sched"], pol["age_ns"], deadline_ns, size=j_size)
     df["sim_response"] = 0.0
-    df.loc[adm, "sim_response"] = sim_done - t_int
+    df.loc[adm, "sim_response"] = j_done[j_of] - t_int
 
     # A round is dropped if any member is warm-up; a task if any round is.
     rounds_all = aggregate_rounds(df)
@@ -643,6 +723,24 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
         metrics[k] = {"value": float(v), "ci_lo": float(lo), "ci_hi": float(hi)}
 
     service = q["service"].to_numpy(dtype=np.float64)
+    gsize = q["gsize"].to_numpy(dtype=np.float64)
+    busy = service / gsize  # a group's service time, counted once over its members
+    served = (q["dropped"].to_numpy() == 0)
+    n_groups = float((1.0 / gsize[served]).sum())
+    list_scans = float(q["lists_probed"].to_numpy()[served].sum()) if "lists_probed" in q else 0.0
+    list_loads = float((q["group_list_loads"].to_numpy()[served] / gsize[served]).sum())
+    is_grouped = bool((gsize > 1).any())
+    g_cfg = int(cfg.get("group", 1))
+    q_attr = q
+    if is_grouped:
+        # Tail attribution regresses service on work: give it the group's work.
+        q_attr = q.copy()
+        by_job = q.groupby("job")
+        for col in ("codes_scanned", "rerank_ns"):
+            if col in q:
+                q_attr[col] = by_job[col].transform("sum")
+        if "largest_list" in q:
+            q_attr["largest_list"] = by_job["largest_list"].transform("max")
     wait = q["wait"].to_numpy(dtype=np.float64)
     lag = (q["t_enqueue_ns"] - q["t_intended_ns"]).to_numpy(dtype=np.float64)
     widths = np.unique(lens)
@@ -698,7 +796,16 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
              **{f"sim_round_p{p_:g}": float(v) for p_, v in zip(ROUND_PCTS, pct(r_sim[lens == w], ROUND_PCTS))}}
             for w in widths
         ],
-        "tail_attribution": attribute_tail(q, c, tail_frac),
+        "tail_attribution": attribute_tail(q_attr, c, tail_frac),
+        # Grouped dequeue (T4). `group` is the configured g; the rest is what
+        # the run realised over its served sub-queries.
+        "grouping": {
+            "group": g_cfg, "grouped": is_grouped, "n_groups": int(round(n_groups)),
+            "mean_group_size": float(served.sum() / n_groups) if n_groups > 0 else None,
+            "list_scans": list_scans, "list_loads": list_loads,
+            "shared_scan_fraction": float(1.0 - list_loads / list_scans) if list_scans > 0 else None,
+            "service_per_query_mean_ns": float(busy.mean()), "service_per_query_p50_ns": float(pct(busy, 50)),
+        },
         "policy": {**pol, "age_ns": None if math.isinf(pol["age_ns"]) else pol["age_ns"], "label": policy_label(pol)},
         "n_queries": int(len(q)),
         "n_rounds": int(n_rounds),
@@ -711,7 +818,7 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
         # Share of worker time spent serving: what "rho" turned out to be. It
         # differs from the nominal rho when service time under this load is not
         # the service time of the closed-loop saturation run.
-        "utilisation": float(service.sum() / (c * span_s * 1e9)) if span_s > 0 else None,
+        "utilisation": float(busy.sum() / (c * span_s * 1e9)) if span_s > 0 else None,
         "dropped_frac": float(q["dropped"].mean()),
         "n_boot": n_boot,
         "metrics_ns": metrics,
@@ -738,13 +845,16 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
         res["task_identity_max_err_ns"] = float(
             (tasks_all["last_done"] - tasks_all["first_release"] - tasks_all["latency"]).abs().max()
         )
-        # No round of width w can beat ceil(w/c) back-to-back service times.
+        # No round of width w can beat ceil(w/c) back-to-back service times;
+        # served in groups of g, ceil(ceil(w/g)/c) group service times (the
+        # median is then over groups' times, the short last group included).
         med = float(pct(service, 50))
         res["burst_floor"] = [
             {
                 "width": int(w),
-                "ceil_w_over_c": math.ceil(w / c),
-                "floor_ns": math.ceil(w / c) * med,
+                "group": g_cfg,
+                "ceil_w_over_c": math.ceil(math.ceil(w / g_cfg) / c),
+                "floor_ns": math.ceil(math.ceil(w / g_cfg) / c) * med,
                 "round_p50_ns": float(pct(r_meas[lens == w], 50)),
             }
             for w in widths
@@ -886,6 +996,16 @@ def render_markdown(res: dict) -> str:
         f"p99.9 {_ms(comp['service_p99_9'])} ms; wait: p50 {_ms(comp['wait_p50'])}, p99 {_ms(comp['wait_p99'])} ms; "
         f"generator lag: p50 {_ms(comp['generator_lag_p50'])}, p99 {_ms(comp['generator_lag_p99'])}, "
         f"max {_ms(comp['generator_lag_max'])} ms",
+    ]
+    gr = res.get("grouping") or {}
+    if gr.get("grouped") or gr.get("group", 1) > 1:
+        lines.append(
+            f"- **grouped dequeue, g = {gr['group']}**: {gr['n_groups']} groups, mean group size {gr['mean_group_size']:.2f}; "
+            f"shared-scan fraction realised {gr['shared_scan_fraction']:.3f} "
+            f"({gr['list_loads']:.0f} list loads for {gr['list_scans']:.0f} list scans); the service times above are per "
+            f"group, per sub-query: mean {_ms(gr['service_per_query_mean_ns'])}, p50 {_ms(gr['service_per_query_p50_ns'])} ms. "
+            "Members of a group complete together (no streaming); the simulation serves the recorded groups.")
+    lines += [
         "",
         f"| metric | value (ms) | 95% CI ({_boot_label(res)}, B = {res['n_boot']}) |",
         "|---|---:|---|",
@@ -927,8 +1047,9 @@ def render_markdown(res: dict) -> str:
     lines.append("")
     if res["mode"] == "burst":
         for f in res["burst_floor"]:
+            what = "⌈w/c⌉" if f.get("group", 1) == 1 else f"⌈⌈w/g⌉/c⌉ (g = {f['group']}, group service)"
             lines.append(
-                f"- burst floor, w = {f['width']}: ⌈w/c⌉ = {f['ceil_w_over_c']} service times "
+                f"- burst floor, w = {f['width']}: {what} = {f['ceil_w_over_c']} service times "
                 f"= {_ms(f['floor_ns'])} ms (median service); measured round p50 = {_ms(f['round_p50_ns'])} ms. "
                 "The closed-form q^(1/w) rule does not apply in burst mode."
             )

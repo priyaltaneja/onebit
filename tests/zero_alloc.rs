@@ -28,10 +28,17 @@
 //! every buffer of the round scratch at its capacity, for every width, loop
 //! nest and union cap, on built, replicated and memory-mapped indexes, and
 //! through the `BatchedEngine` adapter.
+//!
+//! `the_grouped_dequeue_path_allocates_nothing` is the load generator's
+//! grouped worker (T4, `--group`) with the threads taken away: pop a group
+//! off a `SchedQueue`, refill the reused query-reference buffer, call
+//! `Engine::search_round_counted`. No allocator call for either engine,
+//! any group size or discipline.
 
 use onebit::batch::{RoundLoop, RoundScratch};
 use onebit::budget::Budget;
 use onebit::engine::{BatchedEngine, CodedEngine, Engine, WorkRecord};
+use onebit::loadgen::{Sched, SchedQueue};
 use onebit::index::{self, LoadOptions, Provenance, Verify};
 use onebit::io::Matrix;
 use onebit::ivf::{Ivf, IvfParams, QueryStats, Replication, SecondList, SplitMix64};
@@ -834,6 +841,81 @@ fn a_round_on_a_loaded_index_and_the_batched_engine_allocate_nothing() {
             // And single queries through the batched engine, in between.
             let (n, allocations, frees) = counted(|| engine.search(qs[0], K, &mut scratch, &mut rec));
             assert_eq!((n, allocations, frees), (K, 0, 0), "batched engine, single query, step {step}");
+        }
+    }
+}
+
+/// One dequeue-and-answer step of the grouped worker; returns the group size.
+#[allow(clippy::too_many_arguments)]
+fn grouped_step<'q, E: Engine>(
+    engine: &E,
+    queue: &mut SchedQueue,
+    g: usize,
+    round_of: &[u32],
+    queries: &'q Matrix,
+    scratch: &mut E::Scratch,
+    recs: &mut Vec<u32>,
+    qrefs: &mut Vec<&'q [f32]>,
+    works: &mut [WorkRecord],
+    counts: &mut [u32],
+) -> usize {
+    let n = queue.pop_group(g, |a, b| round_of[a as usize] == round_of[b as usize], recs);
+    if n > 0 {
+        qrefs.clear();
+        qrefs.extend(recs.iter().map(|&r| queries.row(r as usize % queries.len())));
+        let work = engine.search_round_counted(qrefs, K, scratch, &mut works[..n], &mut counts[..n]);
+        assert!(work.list_loads <= work.list_scans && counts[..n].iter().all(|&c| c == K as u32));
+    }
+    n
+}
+
+/// The timed path of the load generator's grouped worker (`loadgen.rs`,
+/// `worker_loop_grouped`), single-threaded so the per-thread counter sees
+/// all of it: dequeue a group, gather its query references into the reused
+/// buffer, answer it. Everything is sized before the first dequeue.
+#[test]
+fn the_grouped_dequeue_path_allocates_nothing() {
+    let queries = clustered(NQ, 2);
+    let (_tmp, _base, _built, loaded) = saved_and_loaded("grouped", CodeParams { tier2_bits: 6, ..CodeParams::default() }, Verify::Shape);
+    let params = SearchParams::new(Budget::Fixed(5), KPRIME, K);
+    // Rounds of 1, 3, 8, 5, 8, 2 sub-queries: records 0..27.
+    let widths = [1u32, 3, 8, 5, 8, 2];
+    let round_of: Vec<u32> = widths.iter().enumerate().flat_map(|(r, &w)| std::iter::repeat_n(r as u32, w as usize)).collect();
+    for g in [1usize, 2, 4, 8] {
+        for sched in [Sched::Fifo, Sched::RoundSrpt, Sched::Edf] {
+            let batched = BatchedEngine { searcher: Searcher::of(&loaded), params, max_w: g, max_union_lists: usize::MAX };
+            let coded = CodedEngine { searcher: batched.searcher, params };
+            let (mut s_batched, mut s_coded) = (batched.new_scratch(), coded.new_scratch());
+            let mut recs: Vec<u32> = Vec::with_capacity(g);
+            let mut qrefs: Vec<&[f32]> = Vec::with_capacity(g);
+            let mut works = vec![WorkRecord::default(); g];
+            let mut counts = vec![0u32; g];
+            for batched_arm in [true, false] {
+                let mut queue = SchedQueue::with_capacity(sched, round_of.len(), widths.len(), 1_000, 5_000);
+                let capacity = queue.capacity();
+                let mut first = 0;
+                for (r, &w) in widths.iter().enumerate() {
+                    queue.push_round(10 * r as u64, first, w);
+                    first += w;
+                }
+                let (served, allocations, frees) = counted(|| {
+                    let mut served = 0;
+                    loop {
+                        let n = if batched_arm {
+                            grouped_step(&batched, &mut queue, g, &round_of, &queries, &mut s_batched, &mut recs, &mut qrefs, &mut works, &mut counts)
+                        } else {
+                            grouped_step(&coded, &mut queue, g, &round_of, &queries, &mut s_coded, &mut recs, &mut qrefs, &mut works, &mut counts)
+                        };
+                        if n == 0 {
+                            break served;
+                        }
+                        served += n;
+                    }
+                });
+                let what = format!("g = {g}, {sched:?}, {}", if batched_arm { "batched" } else { "coded" });
+                assert_eq!((served, allocations, frees), (round_of.len(), 0, 0), "{what}");
+                assert_eq!((recs.capacity(), qrefs.capacity(), queue.capacity()), (g, g, capacity), "{what}");
+            }
         }
     }
 }

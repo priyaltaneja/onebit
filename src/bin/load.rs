@@ -31,7 +31,10 @@
 //! Options (defaults in brackets):
 //!
 //! ```text
-//! engine    --engine null|flat|ivf|coded [null]   --null-us U [100]   --k K [50]
+//! engine    --engine null|flat|ivf|coded|batched [null]   --null-us U [100]   --k K [50]
+//!           (batched: the coded pipeline with the burst-batched scan of T4; same flags as coded,
+//!            same results. It shares a scan only among sub-queries handed to it together: --group)
+//!           --max-union-lists N [none]                (batched: cap on the distinct lists of one shared scan)
 //!           --data DIR  --dims D|full [full]         (flat, ivf, coded: DIR/base.fvecs, DIR/queries.fvecs)
 //!           --index DIR  [--no-verify]                (coded: load a saved index instead of building
 //!                                                      one from --data; needs --queries. --no-verify
@@ -68,6 +71,10 @@
 //!           --serve-late                              (with --deadline-ms: do not drop sub-queries that are
 //!                                                      dequeued past the deadline; it then only orders
 //!                                                      and admits)
+//!           --group G [1]                             (T4, grouped dequeue: a free worker takes the next
+//!                                                      sub-query and up to G-1 more queued sub-queries of
+//!                                                      the same round, and answers them in one call. Never
+//!                                                      waits for one to arrive. Burst mode only. 1 = off)
 //! modes     --saturate [--sat-secs S [2]]             (closed loop: report max throughput and exit)
 //! output    --out PREFIX   writes PREFIX.json, and the records to --csv PATH
 //!           [results/raw/<basename of PREFIX>.csv]
@@ -75,9 +82,15 @@
 //!
 //! `--rate` and `--rho` are in **sub-queries per second**. Tasks arrive at
 //! that rate divided by the mean number of sub-queries per task.
+//!
+//! Saturation (`--saturate`, and the run `--rho` measures first) is always
+//! closed-loop over **single** queries, whatever `--group` and the engine:
+//! rho is a fraction of the unbatched capacity, so a batched arm and its
+//! unbatched control given the same `--rho --sat-qps` are offered the same
+//! rate.
 
 use onebit::budget::Budget;
-use onebit::engine::{CodedEngine, Engine, FlatEngine, IvfEngine, NullEngine};
+use onebit::engine::{BatchedEngine, CodedEngine, Engine, FlatEngine, IvfEngine, NullEngine};
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{self, F16Matrix, Matrix};
 use onebit::ivf::{Ivf, IvfParams};
@@ -268,6 +281,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     if args.has("serve-late") && !args.has("deadline-ms") {
         die("--serve-late is for --deadline-ms");
     }
+    let group = group_size(args);
     let mut cfg = RunCfg {
         workers,
         k: args.or("k", 50),
@@ -278,6 +292,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
         srpt_age_ns,
         admit,
         service_init_ns: (args.or("service-est-ms", 0.0f64) * 1e6) as u64,
+        group,
         idle: match args.str("idle").unwrap_or("park") {
             "park" => Idle::Park,
             "spin" => Idle::Spin,
@@ -408,6 +423,9 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     if admit != Admit::None && mode != Mode::Burst {
         die("--admit shed-round rejects whole rounds and needs --mode burst");
     }
+    if group > 1 && mode != Mode::Burst {
+        die("--group takes sub-queries of one round together and needs --mode burst");
+    }
     let cfg = cfg;
 
     // Everything that defines the experiment (and nothing that is measured).
@@ -443,8 +461,13 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     if cfg.serve_late {
         config["serve_late"] = json!(true);
     }
+    // Like the policy keys: only when it is not the baseline, so a run
+    // without --group hashes as it did before T4.
+    if group > 1 {
+        config["group"] = json!(group);
+    }
     println!(
-        "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed} sched={} admit={}",
+        "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed} sched={} admit={} group={group}",
         mode.as_str(),
         plan.n_queries(),
         rho.map_or(String::new(), |r| format!(" (rho={r})")),
@@ -464,7 +487,15 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     let wait = dist_us(field(|r| r.t_dequeue_ns - r.t_intended_ns));
     let service = dist_us(field(|r| r.t_done_ns - r.t_dequeue_ns));
     let lag = dist_us(field(|r| r.t_enqueue_ns - r.t_intended_ns));
-    let busy_ns: u64 = out.records.iter().map(|r| r.t_done_ns - r.t_dequeue_ns).sum();
+    // A group's service time is on each of its members: count it once.
+    let busy_ns: u64 = out.records.iter().map(|r| (r.t_done_ns - r.t_dequeue_ns) / r.group.max(1) as u64).sum();
+    // Groups served (each member carries 1/size of one), and what they shared.
+    let served: Vec<&Record> = out.records.iter().filter(|r| !r.shed && !r.dropped).collect();
+    let n_groups = served.iter().map(|r| 1.0 / r.group.max(1) as f64).sum::<f64>();
+    let list_scans: u64 = served.iter().map(|r| r.work.lists_probed as u64).sum();
+    let list_loads = served.iter().map(|r| r.group_list_loads as f64 / r.group.max(1) as f64).sum::<f64>();
+    let mean_group = if n_groups > 0.0 { served.len() as f64 / n_groups } else { 0.0 };
+    let shared = if list_scans > 0 { 1.0 - list_loads / list_scans as f64 } else { 0.0 };
     let elapsed_s = out.elapsed_ns as f64 / 1e9;
     let utilisation = busy_ns as f64 / (out.elapsed_ns as f64 * workers as f64);
     let dropped = out.records.iter().filter(|r| r.dropped).count();
@@ -483,6 +514,14 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
             plan.rounds.len(),
             100.0 * out.shed_rounds as f64 / plan.rounds.len() as f64,
             out.ewma_service_ns as f64 / 1e3
+        );
+    }
+    if group > 1 {
+        println!(
+            "  groups: {:.0} of mean size {mean_group:.2} (--group {group}); shared-scan fraction realised {shared:.3}; \
+             'service' below is the group's, on each member{}",
+            n_groups,
+            if out.group_buffers_grew { "; WARNING: a group buffer grew (allocation in the timed path)" } else { "" }
         );
     }
     println!("  response us: {response}\n  wait     us: {wait}\n  service  us: {service}\n  gen lag  us: {lag}");
@@ -522,12 +561,34 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
             "rounds": plan.rounds.len(), "shed_rounds": out.shed_rounds, "shed_records": shed_queries,
             "service_init_us": cfg.service_init_ns as f64 / 1e3, "service_ewma_end_us": out.ewma_service_ns as f64 / 1e3,
             "queue_capacity_before_after": [out.queue_capacity.0, out.queue_capacity.1],
+            "group": group, "groups": n_groups.round() as u64, "mean_group_size": mean_group,
+            "shared_scan_fraction": shared, "group_buffers_grew": out.group_buffers_grew,
         },
         "quick_us": { "response": response, "wait": wait, "service": service, "generator_lag": lag },
     });
     write_json(&json_path, &summary)?;
     println!("wrote {} and {}", json_path.display(), csv_path.display());
     Ok(())
+}
+
+/// `--group G`: sub-queries of one round a worker takes at once (T4).
+fn group_size(args: &Args) -> usize {
+    match args.or("group", 1usize) {
+        0 => die("--group must be at least 1"),
+        g => g,
+    }
+}
+
+/// `--engine batched`: the coded engine's searcher and parameters with the
+/// burst-batched scan. Its round scratch is sized for the widest group a
+/// worker can be handed, which is `--group`.
+fn batched<'a>(searcher: Searcher<'a>, params: SearchParams<'a>, args: &Args) -> BatchedEngine<'a> {
+    let max_union_lists = match args.get::<usize>("max-union-lists") {
+        Some(0) => die("--max-union-lists must be at least 1"),
+        Some(n) => n,
+        None => usize::MAX,
+    };
+    BatchedEngine { searcher, params, max_w: group_size(args), max_union_lists }
 }
 
 /// The f16 query file named by `--queries`, converted to f32 in memory
@@ -562,8 +623,11 @@ fn main() -> std::io::Result<()> {
     if let Some((_, desc)) = &f16 {
         setup["queries"] = desc.clone();
     }
-    if args.has("index") && engine != "coded" {
-        die("--index is for --engine coded");
+    if args.has("index") && !matches!(engine, "coded" | "batched") {
+        die("--index is for --engine coded or batched");
+    }
+    if args.has("max-union-lists") && engine != "batched" {
+        die("--max-union-lists is for --engine batched");
     }
     if engine == "null" {
         let service = Duration::from_micros(args.or("null-us", 100));
@@ -622,7 +686,11 @@ fn main() -> std::io::Result<()> {
             "encoder": loaded.manifest["encoder"], "tier2": loaded.manifest["tier2"],
         });
         let params = coded_params(ivf.nlist);
-        return drive(&CodedEngine { searcher: Searcher::of(ivf), params }, &queries, &args, &setup);
+        return if engine == "batched" {
+            drive(&batched(Searcher::of(ivf), params, &args), &queries, &args, &setup)
+        } else {
+            drive(&CodedEngine { searcher: Searcher::of(ivf), params }, &queries, &args, &setup)
+        };
     }
 
     let dir = PathBuf::from(args.str("data").unwrap_or_else(|| die("--data DIR is required for flat, ivf and coded")));
@@ -651,15 +719,19 @@ fn main() -> std::io::Result<()> {
             let ivf = Ivf::build(&base, &params).unwrap_or_else(|e| die(&format!("ivf build failed: {e}")));
             drive(&IvfEngine { ivf: &ivf, nprobe: args.or("nprobe", 16) }, &queries, &args, &setup)
         }
-        "coded" => {
+        "coded" | "batched" => {
             let nlist: usize = args.or("nlist", 100);
             let code_params = CodeParams { tier2_bits: args.or("tier2-bits", 4u8), ..CodeParams::default() };
             // The coded path never reads the f32 rows: do not keep a copy.
             let params =
                 IvfParams { store_rows: false, codes: Some(code_params), ..IvfParams::new(nlist, args.or("slack", 1.2f64)) };
             let ivf = Ivf::build(&base, &params).unwrap_or_else(|e| die(&format!("ivf build failed: {e}")));
-            drive(&CodedEngine { searcher: Searcher::of(&ivf), params: coded_params(nlist) }, &queries, &args, &setup)
+            if engine == "batched" {
+                drive(&batched(Searcher::of(&ivf), coded_params(nlist), &args), &queries, &args, &setup)
+            } else {
+                drive(&CodedEngine { searcher: Searcher::of(&ivf), params: coded_params(nlist) }, &queries, &args, &setup)
+            }
         }
-        other => die(&format!("unknown engine '{other}' (null, flat, ivf, coded)")),
+        other => die(&format!("unknown engine '{other}' (null, flat, ivf, coded, batched)")),
     }
 }

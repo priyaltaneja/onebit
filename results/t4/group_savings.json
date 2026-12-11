@@ -1,0 +1,240 @@
+{
+ "machine": {
+  "platform": "darwin",
+  "checked": true,
+  "on_ac": false,
+  "low_power_mode": false,
+  "caffeinated": false,
+  "dirty": [
+   "on battery (plug in: battery timings were ~2x off in E3)"
+  ]
+ },
+ "nprobe": 220,
+ "kprime": 2000,
+ "reps": 5,
+ "threads": 1,
+ "provisional": true,
+ "rows": [
+  {
+   "src": "trecrag",
+   "kind": "real",
+   "w": 4,
+   "g": 2,
+   "groups": 210,
+   "unbatched_ms": 2.5355467714285718,
+   "batched_ms": 2.377400171428573,
+   "saving": 0.06237179364311085,
+   "shared": 0.23530303030303035
+  },
+  {
+   "src": "trecrag",
+   "kind": "real",
+   "w": 4,
+   "g": 4,
+   "groups": 105,
+   "unbatched_ms": 5.030342066666667,
+   "batched_ms": 4.480437304761904,
+   "saving": 0.10931756819256522,
+   "shared": 0.4423160173160172
+  },
+  {
+   "src": "trecrag",
+   "kind": "real",
+   "w": 8,
+   "g": 2,
+   "groups": 420,
+   "unbatched_ms": 2.577488647619048,
+   "batched_ms": 2.450903461904761,
+   "saving": 0.049111830553054014,
+   "shared": 0.24158008658008684
+  },
+  {
+   "src": "trecrag",
+   "kind": "real",
+   "w": 8,
+   "g": 4,
+   "groups": 210,
+   "unbatched_ms": 5.275421780952381,
+   "batched_ms": 4.721005976190477,
+   "saving": 0.10509411906431765,
+   "shared": 0.4551731601731606
+  },
+  {
+   "src": "trecrag",
+   "kind": "real",
+   "w": 8,
+   "g": 8,
+   "groups": 105,
+   "unbatched_ms": 10.585985695238097,
+   "batched_ms": 9.048628923809524,
+   "saving": 0.14522566114179847,
+   "shared": 0.6311958874458875
+  },
+  {
+   "src": "trecrag",
+   "kind": "shuffled",
+   "w": 4,
+   "g": 2,
+   "groups": 210,
+   "unbatched_ms": 2.702243504761906,
+   "batched_ms": 2.6320720095238093,
+   "saving": 0.025967865262490175,
+   "shared": 0.11244588744588743
+  },
+  {
+   "src": "trecrag",
+   "kind": "shuffled",
+   "w": 4,
+   "g": 4,
+   "groups": 105,
+   "unbatched_ms": 5.38380316190476,
+   "batched_ms": 5.068757552380954,
+   "saving": 0.058517297168855786,
+   "shared": 0.27472943722943716
+  },
+  {
+   "src": "trecrag",
+   "kind": "shuffled",
+   "w": 8,
+   "g": 2,
+   "groups": 420,
+   "unbatched_ms": 2.7019698285714284,
+   "batched_ms": 2.629121040476189,
+   "saving": 0.02696136253074133,
+   "shared": 0.12136904761904764
+  },
+  {
+   "src": "trecrag",
+   "kind": "shuffled",
+   "w": 8,
+   "g": 4,
+   "groups": 210,
+   "unbatched_ms": 5.333441290476184,
+   "batched_ms": 5.029240061904764,
+   "saving": 0.05703657582481059,
+   "shared": 0.27425865800865795
+  },
+  {
+   "src": "trecrag",
+   "kind": "shuffled",
+   "w": 8,
+   "g": 8,
+   "groups": 105,
+   "unbatched_ms": 10.472215828571427,
+   "batched_ms": 9.483871057142855,
+   "saving": 0.09437780767772797,
+   "shared": 0.4535119047619046
+  },
+  {
+   "src": "bcp",
+   "kind": "real",
+   "w": 4,
+   "g": 2,
+   "groups": 210,
+   "unbatched_ms": 2.525683128571428,
+   "batched_ms": 2.3833446714285715,
+   "saving": 0.05635641919315737,
+   "shared": 0.2472186147186148
+  },
+  {
+   "src": "bcp",
+   "kind": "real",
+   "w": 4,
+   "g": 4,
+   "groups": 105,
+   "unbatched_ms": 5.071262695238096,
+   "batched_ms": 4.532317447619048,
+   "saving": 0.10627436991680916,
+   "shared": 0.46612554112554117
+  },
+  {
+   "src": "bcp",
+   "kind": "real",
+   "w": 8,
+   "g": 2,
+   "groups": 420,
+   "unbatched_ms": 2.5109258023809535,
+   "batched_ms": 2.3859668571428587,
+   "saving": 0.049766084334154415,
+   "shared": 0.24445887445887438
+  },
+  {
+   "src": "bcp",
+   "kind": "real",
+   "w": 8,
+   "g": 4,
+   "groups": 210,
+   "unbatched_ms": 5.121634338095237,
+   "batched_ms": 4.651046609523807,
+   "saving": 0.09188233628300058,
+   "shared": 0.4643127705627704
+  },
+  {
+   "src": "bcp",
+   "kind": "real",
+   "w": 8,
+   "g": 8,
+   "groups": 105,
+   "unbatched_ms": 10.509994399999998,
+   "batched_ms": 8.950735352380955,
+   "saving": 0.14835964590228934,
+   "shared": 0.6557088744588747
+  },
+  {
+   "src": "bcp",
+   "kind": "shuffled",
+   "w": 4,
+   "g": 2,
+   "groups": 210,
+   "unbatched_ms": 2.707110985714286,
+   "batched_ms": 2.624798809523809,
+   "saving": 0.030405911181642375,
+   "shared": 0.14305194805194812
+  },
+  {
+   "src": "bcp",
+   "kind": "shuffled",
+   "w": 4,
+   "g": 4,
+   "groups": 105,
+   "unbatched_ms": 5.428462304761905,
+   "batched_ms": 5.076708342857142,
+   "saving": 0.06479808501133022,
+   "shared": 0.3264069264069264
+  },
+  {
+   "src": "bcp",
+   "kind": "shuffled",
+   "w": 8,
+   "g": 2,
+   "groups": 420,
+   "unbatched_ms": 2.7512220952380955,
+   "batched_ms": 2.666187771428572,
+   "saving": 0.030907836905171626,
+   "shared": 0.1475324675324675
+  },
+  {
+   "src": "bcp",
+   "kind": "shuffled",
+   "w": 8,
+   "g": 4,
+   "groups": 210,
+   "unbatched_ms": 5.5459591047619075,
+   "batched_ms": 5.205434328571428,
+   "saving": 0.061400520587700624,
+   "shared": 0.3297402597402598
+  },
+  {
+   "src": "bcp",
+   "kind": "shuffled",
+   "w": 8,
+   "g": 8,
+   "groups": 105,
+   "unbatched_ms": 11.005544828571425,
+   "batched_ms": 9.863196876190479,
+   "saving": 0.10379749209828337,
+   "shared": 0.5108928571428573
+  }
+ ],
+ "note": "saving = 1 - (interleaved round ms / unbatched round ms), mean over groups of the median repeat"
+}

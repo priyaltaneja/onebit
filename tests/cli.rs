@@ -258,6 +258,61 @@ fn build_then_bench_then_load_from_the_saved_index() {
     // 20 instances of each task: 4 + 3 sub-queries.
     assert_eq!(seen, 20 * 4 + 20 * 3);
 
+    // ---- load --engine batched --group: the same answers, served in groups ---
+    let grouped = |out: &str, extra: &[&str]| {
+        let mut argv = vec![
+            "--index", "idx", "--queries", "queries.64.f16", "--queries-meta", "queries.meta.json",
+            "--tasks-file", "tasks.jsonl", "--ignore-think-ms", "--nprobe", "4", "--kprime", "200", "--workers", "2",
+            "--rate", "2000", "--tasks", "40", "--warmup-secs", "0",
+        ];
+        argv.extend_from_slice(extra);
+        let (prefix, csv) = (format!("out/{out}"), format!("out/{out}.csv"));
+        argv.extend_from_slice(&["--out", &prefix, "--csv", &csv]);
+        run(dir, load, &argv);
+        (json(&tmp.path(&format!("out/{out}.json"))), std::fs::read_to_string(tmp.path(&csv)).unwrap())
+    };
+    let (plain, plain_csv) = grouped("g1", &["--engine", "coded"]);
+    let (batched, batched_csv) = grouped("g3", &["--engine", "batched", "--group", "3", "--max-union-lists", "12"]);
+    // The baseline's config has no `group` key (its hash is the pre-T4 one);
+    // the grouped run names its group size and its engine.
+    assert!(plain["config"].get("group").is_none() && plain["run"]["group"] == 1);
+    assert_eq!(batched["config"]["group"], 3);
+    let engine = batched["config"]["engine"].as_str().unwrap();
+    assert!(engine.starts_with("batched-coded(") && engine.ends_with("[max_w=3,max_union_lists=12]"), "{engine}");
+    assert_eq!(plain["run"]["mean_group_size"].as_f64(), Some(1.0));
+    assert_eq!(plain["run"]["shared_scan_fraction"].as_f64(), Some(0.0));
+    // Rounds of 2, 1, 1 and of 2, 1 sub-queries: 7 sub-queries in 5 groups.
+    assert_eq!(batched["run"]["groups"].as_u64(), Some(20 * 5));
+    assert!((batched["run"]["mean_group_size"].as_f64().unwrap() - 1.4).abs() < 1e-9);
+    assert!(batched["run"]["shared_scan_fraction"].as_f64().unwrap() >= 0.0);
+    assert_eq!(batched["run"]["group_buffers_grew"], false);
+    // Row for row: the same sub-query, the same number of results and the
+    // same work; members of a group share worker, dequeue and completion.
+    let rows = |csv: &str| csv.lines().skip(1).map(|l| l.split(',').map(str::to_string).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let (a, b) = (rows(&plain_csv), rows(&batched_csv));
+    let (qidx, tdeq, tdone, worker, pos, lists, group, loads) = (
+        col("query_idx"), col("t_dequeue_ns"), col("t_done_ns"), col("worker"), col("pos"), col("lists_probed"), col("group"), col("group_list_loads"),
+    );
+    assert_eq!(a.len(), b.len());
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        for c in [task_id, round, pos, qidx, results, codes, lists] {
+            assert_eq!(x[c], y[c], "row {i}, column {c}");
+        }
+        assert_eq!((x[group].as_str(), x[loads].as_str()), ("1", "4"));
+        let size: usize = y[group].parse().unwrap();
+        assert!(size == 1 || size == 2, "row {i}: group of {size}");
+        if size == 2 && y[pos] == "0" {
+            let mate = &b[i + 1];
+            assert_eq!((&y[tdeq], &y[tdone], &y[worker], &y[group], &y[loads]), (&mate[tdeq], &mate[tdone], &mate[worker], &mate[group], &mate[loads]));
+            assert_eq!((&y[task_id], &y[round]), (&mate[task_id], &mate[round]));
+            assert!(y[loads].parse::<u32>().unwrap() <= 8);
+        }
+    }
+    let err = run_refused(dir, load, &["--engine", "null", "--group", "2", "--mode", "dispersed", "--rate", "100", "--tasks", "5"]);
+    assert!(err.contains("--group") && err.contains("burst"), "{err}");
+    let err = run_refused(dir, load, &["--engine", "null", "--max-union-lists", "9", "--rate", "100", "--tasks", "5"]);
+    assert!(err.contains("--max-union-lists is for --engine batched"), "{err}");
+
     // --ignore-think-ms falls back to --think-ms for every task.
     run(
         dir,

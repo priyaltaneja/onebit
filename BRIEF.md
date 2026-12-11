@@ -45,11 +45,14 @@ So the technique is not novel. **What is new is the measurement**, focused on on
 
 Exa's published numbers (2024 design and 2025–26 posts) and the literature shortlist are in [docs/research.md](docs/research.md).
 
-## State as of Dec 10 2026 (Day 1 done)
-- **Built:** exact-search oracle, top-k heap, fvecs I/O, recall and latency metrics, `gt` and `bench` binaries, and the dbpedia-100k dataset (3072-d OpenAI embeddings). All 7 tests pass. Ground truth was cross-checked against numpy: 100% set overlap.
-- **Finding:** truncating to 256-d alone keeps 57% of the true top-10, so truncation needs rescoring. Throughput roughly tracks bytes scanned, but the effective rate rises from 46 GB/s (3072-d) to ~70 GB/s (≤256-d), so "memory-bound at 46 GB/s" was wrong and is corrected in README.md.
-- **Harness fixes (Dec 10):** `TopK` now breaks ties by id regardless of insertion order (needed for IVF ≡ flat); `recall_at_k` counts duplicate ids once (needed for SOAR). 9 tests pass.
-- **Stubs left for Priyal to write:** `src/ivf.rs` (Day 2), `src/quant.rs` (Day 3), `src/kernel.rs` (Days 4–5). She has to be able to explain every line of these in an interview, so **guide, review and test, but don't write the core engine for her unless she asks.**
+## State as of Dec 11 2026 (v1 built; timed tail runs and Linux pending)
+- **Deliverable:** [README.md](README.md) is now the short write-up (headline table, how it works, findings, corrections, 1B extrapolation, status). The stage-by-stage notebook it replaced is in [docs/results/](docs/results/README.md), one file per stage, text unchanged.
+- **Built and measured on work and quality** (last commit 6d03192; 265 tests): balanced IVF, 32-byte residual sign codes, NEON lookup-table kernel, append-buffer collector, 6-bit NEON rerank, allocation-free pipeline, mmap index (B1–B5); open-loop fan-out harness (E1); agent workloads (E2); baseline under fan-out plus the FAISS comparison (E3); boundary replication (T2); learned budget, offline only (T3); scheduling and admission policies (T1); batched-scan kernel (T4).
+- **Headline (MS MARCO 8.8M, default nprobe 256, k′ 2,000):** 38.1 B/vector hot; nDCG@10 0.4063 on dev-small, −0.0138 [−0.0170, −0.0106] vs exact 768-d; recall@50 0.9547 vs exact 256-d; about 400 QPS/core (provisional), so the 1,500 QPS/core target is **missed** at this quality; 1.1 to 2.2× FAISS IVF-PQ fast-scan at equal bytes (provisional, same-pass ratios). The 0.95 line is really nprobe 220 (891,714 codes, 10.1% of the corpus).
+- **Findings:** routing, not compression, is the bottleneck; 4-bit rerank cannot pass, so 6-bit; replication does not cut work at the target; the learned budget is a throughput lever, not a tail fix; FIFO already serves rounds together; batching shares arithmetic, not memory; no public trace shows parallel width. The fan-out tail is queue wait (96 to 100% of the slowest 0.1% on w = 8 bursts), and bursting costs 3.7 to 6.4× round p95 over dispersed.
+- **Not yet true, do not claim:** any measured 1B number; any p99.9; any Linux or AVX2 result (AVX2 compiles, has never run); any *timed* gain from T1, T2, T3 or T4 (T1 and T3 are replays and simulations, T4 a single-thread microbenchmark on a machine labelled dirty). All Mac latencies are provisional.
+- **Pending:** timed T1 and T4 grids on AC power (`scripts/run_pending_timed.sh`; docs/eval.md §7b, §7c); T2 and T3 timed runs if time allows; P2 Linux bare-metal confirmation, awaiting approval to spend.
+- **Who wrote the code:** subagents, stage by stage, with a line-by-line explainer per core module in `docs/engine/` for interview prep (see Decisions).
 
 ## Decisions (Dec 10 2026)
 - Search runs on **CPU in Rust** (Exa's vector DB is Rust; their published design is CPU SIMD). Rented GPUs (vast.ai) only for offline embedding and k-means.
@@ -60,7 +63,7 @@ Exa's published numbers (2024 design and 2025–26 posts) and the literature sho
 - **Subagents now write all code, including the core engine** (Priyal's decision, Dec 10). Each core module gets a line-by-line explainer in `docs/engine/` for interview prep. One git commit per tested stage.
 
 ## Next steps
-1. **B0 (Claude):** embed MS MARCO 8.8M locally with arctic-embed-m-v1.5 (50k-shard throughput test first).
-2. **B1 (Priyal):** balanced spherical k-means + capacity assignment + CSR IVF in `src/ivf.rs`. Invariant: nprobe = nlist is bit-identical to flat.
-3. Keep README.md results current after every experiment. The README is the deliverable an interviewer reads.
-4. When v1 lands, fill in the `[X]` numbers in the resume's onebit bullets (`~/Documents/exa-application/resume/Priyal_Taneja_Resume_Exa.tex`), then apply through the referral link.
+1. Run the pending timed grids on AC power, lid open, nothing else running; add their tables to `docs/results/t1.md` and `t4.md` and one line each to the README's findings and status.
+2. P2 (Linux bare metal, about $10–20) once approved: AVX2 kernel's first run, pinned p99.9, rounds at w ≤ 32, FAISS under the same load generator.
+3. Read the `docs/engine/` explainers until every line of the core modules can be defended in an interview.
+4. Fill in the `[X]` numbers in the resume's onebit bullets (`~/Documents/exa-application/resume/Priyal_Taneja_Resume_Exa.tex`) from the README's headline table, then apply through the referral link.

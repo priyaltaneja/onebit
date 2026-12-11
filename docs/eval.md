@@ -222,6 +222,147 @@ target/release/bench index --index data/index/msmarco_n2200_s1.2_b6 \
 
 `uv run scripts/t1_runs.py smoke` runs one seed of two cells at 300 rounds through the same code path, into `results/t1/smoke/`. With `ONEBIT_ALLOW_DIRTY_MACHINE=1` it runs on battery; it records the machine state and its report is headed "NOT A RESULT".
 
+## 7c. Burst-batched scan under load (T4): grouped dequeue
+
+T4's kernel (`docs/engine/batch.md`) answers several queries with one pass over the lists they share. It only helps if a worker *holds* several queries of one round at the same moment. This section is the harness side: how a worker gets them, what is recorded, and what the timed grid will compare. **The timed grid has not been run** (the machine guard refused: battery); what follows is the design, the tests, a prediction, and the commands.
+
+### Design
+
+A free worker takes the next sub-query under the queue discipline **plus up to g − 1 more sub-queries of the same round that are already in the queue**, in one critical section, and answers them with one engine call.
+
+- **No waiting window.** The group is whatever of that round is queued at the instant of the dequeue. A worker never holds a sub-query back for a companion. With burst arrival a round's `w` sub-queries are enqueued under one lock, so its groups are its records cut into consecutive runs of `g` (the last one shorter), at any load. A test asserts exactly that pattern on every round of a run, and another that sub-queries arriving alone are served alone, before the next one is due.
+- **One round per group, and only the round the discipline picked.** `SchedQueue::pop_group`: under FIFO, the run of records at the head that belong to the first one's round; under round-SRPT / EDF, the unserved range of the heap's root. So grouping composes with T1: SRPT still decides *which* round, and its key still counts unserved sub-queries (a group of `n` lowers it by `n`). Admission control is untouched (it decides before anything is queued); its service-time average stays per sub-query, a group of `n` contributing `n` samples of `service ÷ n`.
+- **Timestamps.** Every member of a group gets the same `t_dequeue` (the pop) and the same `t_done` (the instant the group returns). The second is a **known pessimism**: a server that streamed results would answer the first member of a group earlier. It cannot flatter the batched arm. Round latency is unchanged in definition: the latest `t_done` of the round minus its release.
+- **Service time.** `t_done − t_dequeue` of a grouped row is the *group's* service time. A member's `scan_ns` is its attributed share of the shared scan (by codes scored), not a measurement. The record therefore carries the group's size and its list loads, so that nothing downstream counts a group's time `n` times.
+- **`g = 1` is the old code path.** `loadgen::run` enters the grouped worker only when `g > 1`; without `--group` the worker loop, the records and the config hash are those of every run before T4 (`the_grouped_worker_with_groups_of_one_is_the_plain_worker` runs both loops on one schedule and compares everything that is not a clock reading).
+- **Burst mode only.** Dispersed sub-queries arrive one at a time; `--group` with `--mode dispersed` is refused.
+- **No allocation in the timed path.** Each worker owns its group buffers (record indices, query references, work records, result counts), sized for `g` before the clock starts, and the batched engine's `RoundScratch` is sized for rounds of `g`. The run reports `group_buffers_grew`; the driver aborts on it. `tests/zero_alloc.rs` runs the grouped path (pop a group, refill the query references, answer) under a counting allocator: zero calls for both engines, g ∈ {1, 2, 4, 8}, all three disciplines.
+- **The engine call.** `Engine::search_round_counted` is `search_round` plus two things the harness needs and `search_round` does not return: the number of results *per query*, and the group's `GroupWork { list_scans, list_loads }`. The default is the default `search_round` (a loop over `search`, nothing shared); `BatchedEngine` overrides both.
+- **ρ means the same for every arm.** Saturation (`--saturate`, and what `--rho` measures first) is always closed-loop over single queries. `scripts/t4_runs.py` measures it once for the coded engine and passes the same `--rho --sat-qps` to every arm, so a batched arm sees the same absolute rate and, with the same seed, the same arrival schedule. It then runs at a lower utilisation of its own capacity: that is the effect, not a confound.
+
+### Flags and outputs
+
+| Flag | Meaning |
+|---|---|
+| `--engine batched` | `BatchedEngine`: the coded pipeline with the shared scan. Same flags as `coded` (`--index` or `--data`, `--nprobe` / `--eps`, `--kprime`), same results bit for bit. It shares a scan only among sub-queries handed to it together, i.e. with `--group`. |
+| `--max-union-lists N` | Batched engine: cap on the distinct lists of one shared scan (default none). |
+| `--group G` | Grouped dequeue, default 1 (off). Works with any engine: `--engine coded --group 4` is the control that groups without sharing. |
+
+- **CSV**: two last columns. `group` = sub-queries answered together with this one, itself included (1 without `--group`, 0 for a shed row). `group_list_loads` = lists that group loaded, the same on each member (the row's own `lists_probed` when ungrouped). Rows of one group share `worker`, `t_dequeue_ns`, `t_done_ns`.
+- **Summary** (`run`): `group`, `groups`, `mean_group_size`, `shared_scan_fraction`, `group_buffers_grew`. `utilisation` counts a group's time once.
+- **Config**: `group` enters `config`, and so the hash, only when it is above 1. The batched engine's description names `max_w` (= `--group`) and `max_union_lists`.
+
+### What the analysis does with grouped records
+
+`scripts/analyze_load.py`:
+
+- **Round latency, query response, the bootstrap**: unchanged.
+- **Groups** are recovered from the rows (`group_jobs`: same run, worker and dequeue nanosecond, among rows with `group > 1`).
+- **The simulation serves groups**: one job per recorded group, holding one of the `c` ideal servers for the group's recorded service time, all members done together (`simulate_policy(..., size=)`; SRPT's key and the admission rule still count sub-queries). Because the groups of a burst do not depend on timing, the recorded groups are the ones an ideal queue would form, and measured ÷ simulated keeps its meaning. A grouped ideal trace gives ratio 1; the same trace read as ungrouped rows gives 0.8 or less and a "utilisation" above 1.5, which is the mistake the two columns prevent (test).
+- **Per run**: mean group size; **shared-scan fraction realised** = 1 − Σ group list loads ÷ Σ lists probed (0 for `g = 1` and for an engine that shares nothing); service per sub-query (group time ÷ size) next to the group service time.
+- Utilisation counts a group once. The burst floor becomes ⌈⌈w/g⌉/c⌉ group service times. The tail attribution regresses group service on group work, and counts a group as one occupant of a worker.
+
+### Expected effect (a prediction, not a measurement)
+
+Two inputs, both provisional (battery):
+
+1. **Service saved per group**, one thread, nprobe 220 (`uv run scripts/t4_report.py savings`: roundbench on the load test's rounds cut into the groups a worker is handed). Real rounds: 5 to 6% for a group of 2, 9 to 11% for 4, 14.5 to 14.8% for a whole round of 8 (the roundbench table's 13 to 14%, re-measured). Shuffled controls: 3%, 6%, 9 to 10%. The shared-scan fractions (0.24, 0.46, 0.63 for real groups of 2, 4, 8) are the ones the load generator then realised in the smoke run, to the third decimal.
+2. **E3's recorded FIFO traces** (nprobe 256, five seeds, ≈ 10.6k rounds per point), replayed through the ideal 3-server queue once as recorded and once with grouped service: each round in runs of `g`, one job per group lasting the sum of its members' recorded service times × (1 − saving), members done together (`uv run scripts/t4_report.py whatif`, `results/t4/whatif.md`). This is the T1 what-if method with the service scaled by the measured factor *and* the serialisation that the saving costs.
+
+Predicted change of round latency against the unbatched replay, real rounds: the median of the ten per-seed changes (two sources × five seeds), with the range of the p95 changes in brackets.
+
+| w | g | ρ 0.5: Δp50 / Δp95 / Δp99 | ρ 0.7 | ρ 0.8 | ρ 0.9 |
+|---:|---:|---|---|---|---|
+| 4 | 2 | −1% / +17% (+3 to +21) / +1% | +10% / −2% (−26 to +7) / −6% | +12% / −10% (−53 to −4) / −16% | +5% / −14% (−48 to −9) / −18% |
+| 4 | 4 | +78% / +33% (+22 to +42) / +20% | +67% / +11% (−46 to +22) / −3% | +50% / −5% (−63 to +4) / −17% | +22% / −17% (−76 to −8) / −26% |
+| 8 | 2 | +23% / −3% (−5 to −1) / −2% | +16% / −6% (−27 to 0) / −9% | −2% / −8% (−35 to −7) / −12% | −8% / −16% (−33 to −11) / −16% |
+| 8 | 4 | +23% / +14% (+10 to +18) / 0% | +23% / −6% (−39 to +21) / −11% | +13% / −11% (−59 to −5) / −20% | +5% / −25% (−57 to −13) / −27% |
+| 8 | 8 | +121% / +35% (+29 to +52) / +21% | +104% / +8% (−32 to +46) / −6% | +65% / −3% (−58 to +8) / −16% | +34% / −23% (−64 to −11) / −29% |
+
+How to read it:
+
+- **Batching lowers work, not latency, and pays only where the queue is the latency.** With c = 3 an idle server answers a round of 8 in ⌈8/3⌉ = 3 single services. One worker holding all 8 needs 8 × (1 − 0.145) ≈ 6.8 of them; two groups of 4 need 4 × 0.9 = 3.6. So the *median* round gets slower at every load for g ≥ 4 (+5 to +23% for g = 4 at w = 8, +34 to +121% for g = 8), and at ρ = 0.5 so does the tail (p95 +14% and +35%).
+- **At ρ ≥ 0.8 the tail is predicted to fall**: round p95 −11% (ρ 0.8) and −25% (ρ 0.9), p99 −20% and −27%, for g = 4 at w = 8. g = 8 gets about the same p99 at ρ 0.9 (−29%) for a much worse median. g = 2 is the cautious choice at w = 8: p95 −3% at ρ 0.5 and −8 to −16% at ρ ≥ 0.8, for a median that is 23% slower at ρ 0.5 and no slower at ρ ≥ 0.8.
+- **Predicted best fixed g at w = 8: 4**, i.e. about ⌈w/c⌉ rounded up to the kernel's four-query pass. A load-aware rule (take a group only when no worker is idle) would avoid the low-load penalty; it is not built.
+- **The shuffled control gains about half as much** (w = 8, g = 4, ρ 0.9: p95 −13%, p99 −16%), in proportion to its smaller saving, as PLAN §5 was corrected to expect.
+- **The price and the bound.** Grouping without a saving (the `coded-g4` control arm) is predicted to *raise* p95 at w = 8: by 28 to 31% at ρ 0.5, falling to 9 to 10% at ρ 0.9. If the saving of a whole round cost no serialisation at all (not buildable: the saving exists only inside a group), p95 would fall 29 to 44% and p99 30 to 46% at ρ 0.7 to 0.9. Near saturation the queue amplifies a 14.5% saving about three-fold, which is also why the seed-to-seed range of every predicted gain is wide.
+- **What the replay cannot credit**: the saving was measured on one thread and is larger with all cores scanning (15.8% against 13.6% at w = 8, four threads); a shorter queue also shortens single services (E3: service p50 grows ~1.5× from ρ 0.3 to 0.9); E3 ran at nprobe 256, the grid at 220. All three point the same way, so the timed result may be larger than this. The smoke run below was (one seed, battery: not evidence).
+
+### Tests
+
+```sh
+cargo test --release --lib loadgen          # 34 tests; the T4 ones:
+#   a_group_of_one_is_pop_under_every_discipline              pop_group(1) == pop, random interleavings, mixed widths
+#   a_group_is_one_round_and_only_what_is_queued              never mixes rounds, takes from the picked round, never waits
+#   grouped_runs_never_mix_rounds_and_take_all_that_is_queued whole runs, 3 group sizes x 4 disciplines + shedding; capacities unchanged
+#   a_grouped_worker_never_waits_for_a_companion              lone sub-queries are served before the next one is due
+#   grouped_and_batched_runs_return_the_results_of_the_plain_coded_run   ids per query under load, small deterministic index
+#   the_grouped_worker_with_groups_of_one_is_the_plain_worker same records as the plain worker
+#   grouped_dequeue_refuses_dispersed_mode, csv_carries_the_group_columns
+cargo test --release --test zero_alloc      # 24 tests; the_grouped_dequeue_path_allocates_nothing
+cargo test --release --test cli             # load --engine batched --group 3 against --engine coded, row for row
+uv run scripts/test_analyze_load.py         # 32 tests; grouped simulator by hand, group_jobs, grouped trace -> ratio 1,
+                                            #   ungrouped records unchanged by the new columns
+```
+
+### Running T4
+
+```sh
+# Predictions (no load run). `savings` times roundbench, so it goes through the machine guard.
+uv run scripts/t4_report.py savings         # results/t4/group_savings.json
+uv run scripts/t4_report.py whatif          # results/t4/whatif.md
+
+# The measurement. AC power, Low Power Mode off; the driver refuses otherwise and
+# re-executes itself under `caffeinate -dims`. Lid open, nothing else running.
+cargo build --release
+uv run scripts/t4_runs.py sat               # coded engine, 3 x 10 s closed loop at nprobe 220, k' 2000, c = 3 -> results/t4/saturation.json
+uv run scripts/t4_runs.py grid              # 640 runs of 2,100 measured rounds; resumable
+uv run scripts/t4_report.py analyze         # pools the seeds per point: results/t4/points/*.json
+uv run scripts/t4_report.py tables          # results/t4/report.md
+
+uv run scripts/t4_runs.py list              # every run of the grid, without running it
+uv run scripts/t4_runs.py eta               # how long the T4 grid and the pending T1 grid will take
+
+# Everything that is waiting for AC: the T1 grid, then the T4 grid, each with its report.
+scripts/run_pending_timed.sh                # ~5 to 7 h on the M5; `scripts/run_pending_timed.sh eta` prints the estimate
+```
+
+The grid, innermost loop first, so that the arms being compared run back to back inside each seed (their order is rotated from seed to seed):
+
+| Loop | Values |
+|---|---|
+| arm | `coded` (g = 1, baseline); `batched-g2`, `batched-g4`, `batched-g8` (g ≤ w); on the two key cells also `coded` again with the same seed (the A/A pair) and `coded-g4` (grouped dequeue without sharing) |
+| cell | trecrag, bcp × w = 4, 8 × real, shuffled (8 cells; key cells: trecrag and bcp, real, w = 8) |
+| ρ | 0.5, 0.7, 0.8, 0.9 of the frozen saturation QPS **of the coded engine**: every arm of a point is offered the same rate |
+| seed | 1 … 5 |
+
+That is 32 runs per (seed, ρ), 640 in all, ≥ 10,500 rounds per point. One command of the grid (`SAT` from the frozen file):
+
+```sh
+target/release/load --engine batched --group 4 --index data/index/msmarco_n2200_s1.2_b6 --no-verify \
+    --queries data/workloads/subq/queries.256.f16 --queries-meta data/workloads/subq/queries.meta.json \
+    --nprobe 220 --kprime 2000 --workers 3 --mode burst --tasks-file data/workloads/subq/trecrag.w8.tasks.jsonl \
+    --rho 0.8 --sat-qps SAT --tasks N --warmup-secs 1 --seed 1 \
+    --out results/t4/runs/subq-trecrag_real_w8_r0.8_batched-g4__s1.json --csv results/raw/t4/subq-trecrag_real_w8_r0.8_batched-g4__s1.csv
+# coded: --engine coded, no --group.   coded-g4: --engine coded --group 4.   shuffled: data/workloads/shuffled/subq-trecrag.w8.tasks.jsonl
+```
+
+**How a gain is judged**: as in T1. Paired by seed, `arm(seed) ÷ coded(seed) − 1` for round p95 and p99, against the same quantity for the A/A copy; a change counts only if the median of its per-seed deltas exceeds the largest A/A per-seed delta and at least 4 of 5 seeds agree in sign. Every row carries the realised group size, the shared-scan fraction, worker time per sub-query, utilisation, measured ÷ simulated, and recall@50 of the sub-queries it served (the same for every arm: the results are identical by construction, and nothing is dropped or shed).
+
+**Time.** `uv run scripts/t4_runs.py eta`: a run lasts 2,100 rounds × w ÷ (ρ × saturation) plus about 3 s. At the saturation of the smoke run (1,934 QPS, battery, warm page cache) the T4 grid is 2.6 h and the pending T1 grid 2.3 h: **5.0 h for both with their analyses**; at T1's earlier smoke saturation (1,241 QPS) it is 6.9 h.
+
+**Smoke run.** `ONEBIT_ALLOW_DIRTY_MACHINE=1 uv run scripts/t4_runs.py smoke`, then `t4_report.py analyze --smoke` and `tables --smoke`: one seed, 300 rounds, three cells, ρ 0.5 and 0.9, into `results/t4/smoke/` (report headed NOT A RESULT). Taken on battery on 2026-12-11 to exercise the path end to end: 26 runs, every group size as configured, shared-scan fractions 0.24 / 0.46 / 0.63 for real groups of 2 / 4 / 8 (0.12 / 0.27 / 0.45 shuffled), measured ÷ simulated p95 between 1.00 and 1.08.
+
+**Found while smoking: a cold page cache poisons the saturation.** Every run maps the index with `--no-verify`, which reads nothing. The first smoke measured a "saturation" of 79 QPS (38 ms per query: page-ins from disk) where the warm figure is 1,934; ρ is a fraction of that number, so every run of that session would have been at 4% of the intended load. `t4_runs.py` now reads the index and query files before `sat` and before `grid`, and refuses to freeze a saturation whose three passes differ by more than 15%. `run_pending_timed.sh` does the same read before T1's `sat`, whose median of three passes otherwise absorbs one cold pass but not two.
+
+### Limitations
+
+- **No streaming.** A member's response is its group's. The round's is exact.
+- **g is fixed per run**, not chosen from the queue state. The prediction says that costs p50 at every load and p95 at low load.
+- **Groups are consecutive records of a round**, not chosen by overlap (batch.md §9).
+- **The control arm `coded-g4` runs on the two key cells only.** Elsewhere the price of grouping is read from the simulation.
+- **Grouped tail attribution** attributes a group's service to the group's total work; it cannot say which member was slow.
+
 ## 8. How the generator is built
 
 ```text
@@ -231,7 +372,7 @@ target/release/bench index --index data/index/msmarco_n2200_s1.2_b6 \
 ```
 
 - **One dispatcher thread** on its own core. It walks the precomputed schedule and **spin-waits** to each instant. It never sleeps, because a sleeping thread wakes up late by an amount the OS chooses.
-- **`c` worker threads**, one shared queue (FIFO unless `--sched` says otherwise, §7b), one query per worker at a time, one scratch per worker allocated before the clock starts. On the Mac c = 3: the M5 has 4 performance cores and the dispatcher needs one.
+- **`c` worker threads**, one shared queue (FIFO unless `--sched` says otherwise, §7b), one query per worker at a time (several of one round with `--group`, §7c), one scratch per worker allocated before the clock starts. On the Mac c = 3: the M5 has 4 performance cores and the dispatcher needs one.
 - **Round chaining (burst).** Each worker publishes its `t_done` into a per-round atomic maximum, then decrements the round's remaining count. Whoever takes the count to zero reads the maximum (the exact completion time) and posts "release the next round at completion + think" to the dispatcher's inbox. The dispatcher polls the inbox while it spins and keeps pending releases in a min-heap.
 - **Queue choice.** A `std::sync::Mutex` + `Condvar`, not a lock-free queue. The critical section is a pointer bump, there are 4 threads, and it is trivially FIFO, which the simulation assumes. Its real cost is waking a parked worker; `--idle spin` makes workers busy-poll instead, to measure how much of the null-engine tail is wake-up latency.
 - **No allocation in the timed path.** Record slots (one per sub-query, 128-byte aligned so two workers never write the same cache line), the queue, the inbox and the heap are all sized before the run. A test checks the queue capacity is unchanged afterwards. The *engines* at B1 still allocate inside `flat::search` / `Ivf::search`; B4's `Scratch` removes that.

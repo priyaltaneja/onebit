@@ -603,6 +603,141 @@ def test_shedding_simulation_trades_shed_rate_for_tail():
     assert np.percentile(s_lat, 99) < np.percentile(lat, 99)
 
 
+# --- T4: grouped dequeue ------------------------------------------------------
+
+
+def test_grouped_simulator_by_hand():
+    # One server. Round A = 4 sub-queries at t = 0, served as two groups of
+    # two (3 time units each). Round B = 1 sub-query at t = 1 (1 unit).
+    arr, svc, rnd, size = [0, 0, 1], [3, 3, 1], [0, 0, 1], [2, 2, 1]
+    # FIFO: a group holds the server for its whole service time.
+    start, done, shed = al.simulate_policy(arr, svc, rnd, 1, "fifo", size=size)
+    assert start.tolist() == [0, 3, 6] and done.tolist() == [3, 6, 7] and not shed.any()
+    assert np.array_equal(done, al.simulate_fifo(arr, svc, 1)[1])
+    # Pure SRPT at t = 3: A has one group = 2 sub-queries left, B has 1. B passes.
+    assert al.simulate_policy(arr, svc, rnd, 1, "round-srpt", size=size)[1].tolist() == [3, 7, 4]
+    # Aged SRPT counts unserved *sub-queries*, as the Rust queue does: with
+    # age 2, A's key is 0 + 2 x 2 = 4 and B's is 1 + 1 x 2 = 3, so B passes.
+    # Counting groups instead (no sizes) would give A the key 2 and serve it first.
+    assert al.simulate_policy(arr, svc, rnd, 1, "round-srpt", age_ns=2.0, size=size)[1].tolist() == [3, 7, 4]
+    assert al.simulate_policy(arr, svc, rnd, 1, "round-srpt", age_ns=2.0)[1].tolist() == [3, 6, 7]
+
+    # Admission counts sub-queries too, and a finished group of n feeds the
+    # average n samples of service / n. One server, deadline 3.5, estimate 1:
+    #   X (4 sub-queries, one group, 4 units) at 0   -> served 0-4
+    #   Y (2, one group, 2 units) at 1               -> queue empty: admitted, served 4-6
+    #   Z (2) at 2: (2 queued + 2) x 1 = 4 > 3.5     -> shed  (counting groups: (1 + 1) x 1 = 2, admitted)
+    #   U (1, 1 unit) at 4.5                          -> queue empty (Y is in service): admitted, served 6-7
+    #   T (2, 2 units) at 5: X is done, 4 samples of 4 / 4 = 1 leave the average at 1;
+    #       (1 queued + 2) x 1 = 3 <= 3.5            -> admitted, served 7-9
+    #       (one sample of 4 would make it 1.375 and shed T)
+    arr, svc, rnd, size = [0, 1, 2, 4.5, 5], [4, 2, 2, 1, 2], [0, 1, 2, 3, 4], [4, 2, 2, 1, 2]
+    start, done, shed = al.simulate_policy(arr, svc, rnd, 1, "fifo", deadline_ns=3.5, admit="shed-round", ewma0=1, size=size)
+    assert shed.tolist() == [False, False, True, False, False]
+    assert done.tolist() == [4, 6, 2, 7, 9]
+    assert not al.simulate_policy(arr, svc, rnd, 1, "fifo", deadline_ns=3.5, admit="shed-round", ewma0=1)[2][2]
+
+
+def test_group_jobs_names_each_group_once():
+    # Rows 0-1 and 3-4 are two groups of two (same worker, same dequeue);
+    # row 2 was served alone at the same instant by another worker; row 5 has
+    # the dequeue time of the first group but is ungrouped (group = 1).
+    df = pd.DataFrame({"worker": [0, 0, 1, 0, 0, 0], "t_dequeue_ns": [10, 10, 10, 50, 50, 10], "group": [2, 2, 1, 2, 2, 1]})
+    assert al.group_jobs(df).tolist() == [0, 0, 1, 2, 2, 3]
+    # Pooled runs: the same (worker, dequeue) in another run is another group.
+    df["run"] = [0, 0, 0, 1, 1, 1]
+    df["t_dequeue_ns"] = 10
+    assert al.group_jobs(df).tolist() == [0, 0, 1, 2, 2, 3]
+    # Records from before T4 have no `group` column: every row is its own job.
+    assert al.group_jobs(df.drop(columns="group")).tolist() == list(range(6))
+
+
+def _grouped_run(seed: int, w: int = 8, g: int = 4, n_rounds: int = 3000, c: int = 3, rho: float = 0.6) -> pd.DataFrame:
+    """An ideal trace of grouped service: every round of w is served as
+    ceil(w / g) groups; a group holds one of c servers for its (random)
+    service time and its members finish together. Each sub-query probes 10
+    lists; a group of n loads 10 + 5 (n - 1) of them."""
+    rng = np.random.default_rng(seed)
+    sizes = [min(g, w - at) for at in range(0, w, g)]
+    per_round = len(sizes)
+    j_size = np.tile(sizes, n_rounds)
+    j_round = np.repeat(np.arange(n_rounds), per_round)
+    j_service = (rng.exponential(60_000, len(j_size)) * j_size).round()
+    release = np.cumsum(rng.exponential(j_service.mean() * per_round / (rho * c), n_rounds)).round()
+    start, done = al.simulate_fifo(release[j_round], j_service, c)
+    rows = []
+    for j in range(len(j_size)):
+        r, k = j_round[j], j % per_round
+        for m in range(j_size[j]):
+            row = _row(int(r), 0, sum(sizes[:k]) + m, int(release[r]), int(start[j]), int(done[j]), worker=k % c)
+            rows.append(row + [int(j_size[j]), int(10 + 5 * (j_size[j] - 1))])
+    df = pd.DataFrame(rows, columns=COLS + ["group", "group_list_loads"])
+    df["lists_probed"] = 10
+    df["codes_scanned"] = 1000 + 10 * df["pos"]
+    return df
+
+
+def test_grouped_trace_is_simulated_as_groups_and_reports_its_sharing():
+    w, g, c = 8, 4, 3
+    df = _grouped_run(31, w, g, c=c)
+    res = al.analyze(_meta(workers=c, group=g), df, n_boot=30)
+    m = res["metrics_ns"]
+    # The simulation serves the recorded groups: an ideal grouped trace has ratio 1.
+    for p in al.ROUND_PCTS:
+        assert m[f"ratio_round_p{p}"]["value"] == pytest.approx(1.0), p
+    # Round latency is what it always was: last completion minus release.
+    rounds = df.assign(response=df["t_done_ns"] - df["t_intended_ns"]).groupby("task")["response"].max()
+    assert m["round_p95"]["value"] == al.pct(rounds.to_numpy(), 95)
+    gr = res["grouping"]
+    assert (gr["group"], gr["grouped"], gr["n_groups"]) == (g, True, len(df) // g)
+    assert gr["mean_group_size"] == pytest.approx(4.0)
+    # Two groups of four per round: 2 x 25 loads for 80 scans.
+    assert gr["shared_scan_fraction"] == pytest.approx(1 - 50 / 80)
+    # A group's time is counted once: utilisation is the busy share of the servers.
+    jobs = df.drop_duplicates(["worker", "t_dequeue_ns"])
+    busy = (jobs["t_done_ns"] - jobs["t_dequeue_ns"]).sum()
+    span = df["t_intended_ns"].max() - df["t_intended_ns"].min()
+    assert res["utilisation"] == pytest.approx(busy / (c * span))
+    assert 0.5 < res["utilisation"] < 0.7
+    assert gr["service_per_query_mean_ns"] == pytest.approx(busy / len(df))
+    # ceil(ceil(8 / 4) / 3) = 1 group service time.
+    assert res["burst_floor"][0]["ceil_w_over_c"] == 1 and res["burst_floor"][0]["group"] == g
+    # The concurrency table counts a group as one occupant: never more than c - 1 others.
+    assert max(r["others_in_service"] for r in res["tail_attribution"]["service_by_concurrency"]) <= c - 1
+    assert "grouped dequeue, g = 4" in al.render_markdown(res) and "shared-scan fraction realised 0.375" in al.render_markdown(res)
+
+    # Read as ungrouped records (every member a job of the group's length),
+    # the same trace would look far better than an "ideal" queue: that is the
+    # mistake the group columns prevent.
+    naive = al.analyze(_meta(workers=c), df.drop(columns=["group", "group_list_loads"]), n_boot=30)
+    assert naive["metrics_ns"]["ratio_round_p50"]["value"] < 0.8
+    assert naive["utilisation"] > 1.5 and naive["grouping"]["shared_scan_fraction"] == pytest.approx(0.0)
+
+    # Uneven groups (w = 5, g = 2: 2, 2, 1) under SRPT and with pooled runs.
+    a, b = _grouped_run(32, 5, 2, n_rounds=800), _grouped_run(33, 5, 2, n_rounds=800)
+    meta = _meta(workers=3, group=2)
+    res = al.analyze(*al.pool_runs([(meta, a), (meta, b)]), n_boot=30)
+    assert res["grouping"]["mean_group_size"] == pytest.approx(5 / 3)
+    assert res["grouping"]["shared_scan_fraction"] == pytest.approx(1 - 40 / 50)
+    assert res["metrics_ns"]["ratio_round_p95"]["value"] == pytest.approx(1.0)
+    one_width = al.analyze(_meta(workers=3, group=2, sched="round-srpt"), a, n_boot=30)
+    assert one_width["metrics_ns"]["ratio_round_p95"]["value"] == pytest.approx(1.0)  # one width: SRPT is FIFO
+
+
+def test_ungrouped_records_are_unchanged_by_the_group_columns():
+    # A run without --group: adding the two columns as the generator writes
+    # them (group = 1, loads = lists probed) changes no number.
+    df = _synthetic_run(5, "burst", n_rounds=600)
+    df["lists_probed"] = 7
+    before = al.public(al.analyze(_meta(workers=3), df, n_boot=30))
+    with_cols = df.assign(group=1, group_list_loads=7)
+    after = al.public(al.analyze(_meta(workers=3), with_cols, n_boot=30))
+    assert json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True)
+    assert before["grouping"] == {**before["grouping"], "group": 1, "grouped": False, "mean_group_size": 1.0,
+                                  "shared_scan_fraction": 0.0}
+    assert "grouped dequeue" not in al.render_markdown(al.analyze(_meta(workers=3), df, n_boot=30))
+
+
 def test_cli_end_to_end(tmp_path, capsys):
     df = _synthetic_run(9, "burst", n_rounds=400)
     for name in ("a", "b"):

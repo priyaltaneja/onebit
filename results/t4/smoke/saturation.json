@@ -1,0 +1,17 @@
+{
+ "passes_qps": [
+  1933.7748332112778
+ ],
+ "passes_spread": 0.0,
+ "qps": 1933.7748332112778,
+ "mean_service_us": 1551.3707278993622,
+ "engine": "coded (single queries; every arm's rho is a fraction of this)",
+ "config": {
+  "index": "data/index/msmarco_n2200_s1.2_b6",
+  "nprobe": 220,
+  "kprime": 2000,
+  "workers": 3,
+  "sat_secs": 3
+ },
+ "git": "6d03192-dirty"
+}

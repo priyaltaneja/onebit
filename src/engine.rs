@@ -81,6 +81,17 @@ impl From<QueryStats> for WorkRecord {
     }
 }
 
+/// What one group of sub-queries, answered together by
+/// [`Engine::search_round_counted`], did as a whole: the realised sharing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupWork {
+    /// (query, list) pairs: the list scans an unbatched engine runs, `Σ nprobe`.
+    pub list_scans: u32,
+    /// Lists actually loaded. Equal to `list_scans` when nothing is shared;
+    /// `1 − list_loads / list_scans` is the shared-scan fraction realised.
+    pub list_loads: u32,
+}
+
 /// Something that can answer a top-k query on one thread.
 pub trait Engine: Sync {
     /// Per-worker mutable state, allocated once, reused for every query.
@@ -112,6 +123,34 @@ pub trait Engine: Sync {
     fn search_round(&self, queries: &[&[f32]], k: usize, scratch: &mut Self::Scratch, recs: &mut [WorkRecord]) -> usize {
         assert_eq!(queries.len(), recs.len(), "one work record per query of the round");
         queries.iter().zip(recs).map(|(q, rec)| self.search(q, k, scratch, rec)).sum()
+    }
+
+    /// [`Engine::search_round`] as the load generator calls it (grouped
+    /// dequeue, `--group`): the same round, the same answers, and in
+    /// addition the number of results **per query** (`n_results[i]`, where
+    /// `search_round` returns only their sum) and the group's sharing
+    /// ([`GroupWork`]). Allocates nothing of its own.
+    ///
+    /// The default is the default `search_round` (a loop over `search`) with
+    /// the counts kept, and reports no sharing. An engine that overrides
+    /// `search_round` must override this as well ([`BatchedEngine`] does),
+    /// or the load generator will not see its shared path.
+    fn search_round_counted(
+        &self,
+        queries: &[&[f32]],
+        k: usize,
+        scratch: &mut Self::Scratch,
+        recs: &mut [WorkRecord],
+        n_results: &mut [u32],
+    ) -> GroupWork {
+        assert_eq!(queries.len(), recs.len(), "one work record per query of the round");
+        assert_eq!(queries.len(), n_results.len(), "one result count per query of the round");
+        let mut scans = 0;
+        for ((q, rec), n) in queries.iter().zip(recs).zip(n_results) {
+            *n = self.search(q, k, scratch, rec) as u32;
+            scans += rec.lists_probed;
+        }
+        GroupWork { list_scans: scans, list_loads: scans }
     }
 }
 
@@ -360,6 +399,22 @@ impl Engine for BatchedEngine<'_> {
         }
         n
     }
+
+    fn search_round_counted(
+        &self,
+        queries: &[&[f32]],
+        k: usize,
+        scratch: &mut RoundScratch,
+        recs: &mut [WorkRecord],
+        n_results: &mut [u32],
+    ) -> GroupWork {
+        assert_eq!(queries.len(), n_results.len(), "one result count per query of the round");
+        self.search_round(queries, k, scratch, recs);
+        for (i, n) in n_results.iter_mut().enumerate() {
+            *n = scratch.hits(i).len() as u32;
+        }
+        GroupWork { list_scans: scratch.stats.list_scans, list_loads: scratch.stats.list_loads }
+    }
 }
 
 #[cfg(test)]
@@ -525,6 +580,27 @@ mod tests {
             }
             // The default leaves the last query's hits in the scratch.
             assert_eq!(s_coded.hits(), s_batched.hits(qs.len() - 1));
+        }
+
+        // The counted form the load generator calls: per-query counts, the
+        // same records, and the group's sharing. The default shares nothing;
+        // the batched engine loads each distinct list of the group once
+        // (3 probes each out of 8 lists: at most 8 loads whatever the width).
+        for round in [&[0usize][..], &[1, 2, 3, 4], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]] {
+            let qs: Vec<&[f32]> = round.iter().map(|&i| queries.row(i)).collect();
+            let w = qs.len();
+            let (mut r_coded, mut r_batched) = (vec![WorkRecord::default(); w], vec![WorkRecord::default(); w]);
+            let (mut c_coded, mut c_batched) = (vec![99u32; w], vec![99u32; w]);
+            let g_coded = coded.search_round_counted(&qs, 7, &mut s_coded, &mut r_coded, &mut c_coded);
+            let g_batched = batched.search_round_counted(&qs, 7, &mut s_batched, &mut r_batched, &mut c_batched);
+            assert_eq!((c_coded, c_batched), (vec![7u32; w], vec![7u32; w]));
+            assert_eq!(g_coded, GroupWork { list_scans: 3 * w as u32, list_loads: 3 * w as u32 });
+            assert_eq!(g_batched.list_scans, 3 * w as u32);
+            assert!(g_batched.list_loads <= 8 && g_batched.list_loads >= 3);
+            assert_eq!(g_batched.list_loads == g_batched.list_scans, w == 1, "a round of {w}");
+            for i in 0..w {
+                assert_eq!(work(&r_batched[i]), work(&r_coded[i]));
+            }
         }
 
         // One query at a time through the batched engine.

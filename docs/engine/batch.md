@@ -149,7 +149,7 @@ trait Engine {
 - **`BatchedEngine { searcher, params, max_w, max_union_lists }`** overrides it with `Searcher::search_round`. Its scratch is a `RoundScratch`; its `search` is `Searcher::search` on slot 0. It is a second adapter rather than an override on `CodedEngine` because the per-worker state has another type, and a trait's associated type cannot differ per method.
 - The two engines return the same results and the same per-query work counters for the same calls, so a run with one and a run with the other differ in the scan and in nothing else. `recs[i].scan_ns` of a batched round is the query's share of the shared scan by codes scored; the shares add up to the scan time.
 
-What the load generator (T1's `src/loadgen.rs`) needs, none of which is done here:
+What the load generator (T1's `src/loadgen.rs`) needs. **All five are now built** (`load --group G --engine batched`; design, tests, prediction and run commands in docs/eval.md §7c). The timed grid is still to run. The list as it was written before the integration:
 
 1. **Hand a worker several sub-queries of one round at once.** Today a worker pops one sub-query. For T4 it pops up to `g` sub-queries *of the same round that are already in the queue* and calls `engine.search_round`. It must not wait for more to arrive: no window (PLAN §5). With burst arrival all `w` are in the queue at the same instant, so this is a pop-many, not a timer.
 2. **Choose `g`, the group size per worker.** This is the real design question, and it is a scheduling one. Handing the whole round to one worker maximises sharing and serialises the round: with idle workers, eight sub-queries on four workers finish in two service times unbatched, and in about seven on one worker batched (eight, less the saving). Batching only pays when workers are scarce, which is exactly the regime E3 found the tail in (queue wait 96 to 100% of the slowest 0.1%). A reasonable first rule: `g = ⌈w / workers⌉` when the queue is empty, the whole round when it is not; or simply sweep `g ∈ {1, 2, 4, 8, w}`. `max_union_lists` is the same knob expressed in lists.
@@ -212,7 +212,7 @@ How to read it:
 
 ## 9. What is not done
 
-- **No load-generator run.** Round p95 / p99 at equal offered QPS, the exit of PLAN §5, needs §7. The microbenchmark says the service time of a fully batched round drops by 13 to 14% at w = 8; what that does to the tail depends on `g` and the utilisation, and on a serialised round being worse when workers are idle.
+- **No timed load-generator run.** Round p95 / p99 at equal offered QPS, the exit of PLAN §5. The integration of §7 is built and smoke-tested (docs/eval.md §7c, `scripts/t4_runs.py`); the grid waits for AC power. A trace-driven prediction is in `results/t4/whatif.md`. The microbenchmark says the service time of a fully batched round drops by 13 to 14% at w = 8; what that does to the tail depends on `g` and the utilisation, and on a serialised round being worse when workers are idle.
 - **No AVX2 interleaved nest**, and the AVX2 block-outer nest is compiled for x86_64 but **has not been run** (this machine has no Rosetta): the kernel tests iterate `Kernel::available()`, so the first `cargo test` on the Linux box covers it.
 - **No clean-machine timing.** Battery, another job running.
 - **Groups are consecutive runs**, not chosen by overlap. Sorting the queries of a round so that neighbours share most would raise the sharing of a capped round; uncapped it changes nothing.

@@ -1,0 +1,354 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy>=1.26", "pandas>=2.0", "matplotlib>=3.8"]
+# ///
+"""T4 measurement driver: the burst-batched scan under load (grouped dequeue).
+
+    uv run scripts/t4_runs.py sat      # closed-loop saturation of the *coded* engine at the operating point (3 passes)
+    uv run scripts/t4_runs.py grid     # every arm at every point, interleaved within each seed
+    uv run scripts/t4_runs.py all      # sat, grid
+    uv run scripts/t4_runs.py smoke    # a short pass over the same code path (never a result)
+    uv run scripts/t4_runs.py list     # print the commands of the grid without running anything
+    uv run scripts/t4_runs.py eta      # how long the T4 grid (and the pending T1 grid) will take
+
+Operating point (the same as T1): index msmarco_n2200_s1.2_b6, nprobe 220,
+k' 2000, c = 3 workers, burst mode, FIFO, no admission control.
+
+Cells (one tasks file each; a task is one round, tasks are cycled as in E3):
+
+    trecrag / bcp  x  w = 4, 8  x  real / shuffled
+        real      the decomposed sub-query rounds of E3
+        shuffled  the same sub-queries with round membership randomised: the
+                  control. At nprobe 220 unrelated queries still share ~45%
+                  of their list visits, so the control gains too, only less
+                  (docs/engine/batch.md §8).
+
+Arms (the innermost loop, so the ones being compared run back to back; the
+order is rotated from seed to seed so no arm always runs first):
+
+    coded        --engine coded                 baseline: one sub-query per dequeue
+    coded@b      the baseline again, same seed and schedule: the A/A pair (key cells)
+    coded-g4     --engine coded --group 4       control on the key cells: grouped
+                                                dequeue *without* a shared scan (what
+                                                serialising a round costs by itself)
+    batched-gG   --engine batched --group G     G in {2, 4, 8}, G <= w: the shared scan
+
+**Equal offered load.** rho is a fraction of the saturation QPS of the
+*coded* engine, measured once (`sat`) and frozen in results/t4/saturation.json.
+Every arm of a (cell, rho) is given the same `--rho --sat-qps`, hence the same
+absolute sub-query rate and, with the same seed, the same arrival schedule.
+A batched arm is therefore at a lower utilisation of its own capacity: that
+is the effect being measured, not a confound.
+
+Layout: results/t4/runs/<cell>_r<rho>_<arm>__s<seed>[b].json, records in
+results/raw/t4/. Resumable: a run whose summary exists is skipped. A run
+during which the machine slept is set aside and repeated (as in E3).
+
+Timed phases refuse to start unless scripts/machine_guard.py passes (AC
+power, Low Power Mode off, caffeinate). `smoke` runs anywhere with
+ONEBIT_ALLOW_DIRTY_MACHINE=1; it writes under results/t4/smoke/ and records
+the machine state, and nothing in it is a result.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import e3_runs  # noqa: E402  (machine_note: stray-process check and machine log)
+from machine_guard import require_clean_machine  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+LOAD = ROOT / "target/release/load"
+INDEX = "data/index/msmarco_n2200_s1.2_b6"
+QUERIES = ("data/workloads/subq/queries.256.f16", "data/workloads/subq/queries.meta.json")
+NPROBE, KPRIME, WORKERS = 220, 2000, 3
+
+RHOS = (0.5, 0.7, 0.8, 0.9)
+SEEDS = (1, 2, 3, 4, 5)
+ROUNDS = 2100  # per run after warm-up; 5 seeds -> >= 10k rounds per point
+SOURCES = ("trecrag", "bcp")
+WIDTHS = (4, 8)
+KINDS = ("real", "shuffled")
+GROUPS = (2, 4, 8)
+# A/A pairs (the baseline twice with the same seed) and the grouped-unbatched control.
+KEY_CELLS = {("trecrag", "real", 8), ("bcp", "real", 8)}
+CONTROL_GROUP = 4
+ALL_CELLS = [(src, kind, w) for w in WIDTHS for src in SOURCES for kind in KINDS]
+# Seconds a run takes beyond its schedule: process start, mapping the index,
+# reading the queries, the 1 s warm-up window, draining the queue.
+RUN_OVERHEAD_S = 3.0
+
+
+class Dirs:
+    def __init__(self, base: Path, raw: Path):
+        self.base, self.runs, self.raw = base, base / "runs", raw
+        self.sat = base / "saturation.json"
+
+
+FULL = Dirs(ROOT / "results/t4", ROOT / "results/raw/t4")
+SMOKE = Dirs(ROOT / "results/t4/smoke", ROOT / "results/raw/t4/smoke")
+
+
+def cell_name(src: str, kind: str, w: int) -> str:
+    return f"subq-{src}_{kind}_w{w}"
+
+
+def arms_of(cell: tuple[str, str, int]) -> list[str]:
+    """The arms of a cell, baseline first."""
+    w = cell[2]
+    arms = ["coded"]
+    if cell in KEY_CELLS:
+        arms += ["coded@b", f"coded-g{CONTROL_GROUP}"]
+    return arms + [f"batched-g{g}" for g in GROUPS if g <= w]
+
+
+def arm_args(arm: str) -> list[str]:
+    """`coded`, `coded-gG` or `batched-gG` -> the engine and group flags."""
+    engine, _, g = arm.partition("-g")
+    if engine not in ("coded", "batched") or (engine == "batched" and not g):
+        raise ValueError(arm)
+    return ["--engine", engine] + (["--group", g] if g else [])
+
+
+def common_args() -> list[str]:
+    return ["--index", INDEX, "--no-verify", "--queries", QUERIES[0], "--queries-meta", QUERIES[1],
+            "--nprobe", str(NPROBE), "--kprime", str(KPRIME), "--workers", str(WORKERS)]
+
+
+def n_tasks(rounds: int, rho: float, sat: float, w: float) -> int:
+    # One round per task. Rounds released during the 1 s warm-up are dropped, so add them.
+    return rounds + math.ceil(rho * sat / w) + 20
+
+
+def load_cmd(d: Dirs, name: str, cell, rho: float, seed: int, sat: float, rounds: int, arm: str) -> list[str]:
+    src, kind, w = cell
+    # `load` derives the summary path with Path::with_extension("json"), which
+    # would cut a name like "…_r0.5_coded__s1" at its last dot: pass the full file name.
+    return [str(LOAD.relative_to(ROOT)), *arm_args(arm), *common_args(), "--mode", "burst",
+            "--tasks-file", e3_runs.tasks_file(src, kind, w),
+            "--rho", str(rho), "--sat-qps", f"{sat:.1f}", "--tasks", str(n_tasks(rounds, rho, sat, w)),
+            "--warmup-secs", "1", "--seed", str(seed),
+            "--out", str((d.runs / f"{name}.json").relative_to(ROOT)),
+            "--csv", str((d.raw / f"{name}.csv").relative_to(ROOT))]
+
+
+def run(d: Dirs, name: str, cmd: list[str]) -> None:
+    out = d.runs / f"{name}.json"
+    if out.exists():
+        return
+    d.runs.mkdir(parents=True, exist_ok=True)
+    d.raw.mkdir(parents=True, exist_ok=True)
+    # Wall clock ahead of the monotonic clock = the machine slept: repeat the run.
+    for attempt in range(4):
+        t0, m0 = time.time(), time.monotonic()
+        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stdout[-2000:], r.stderr[-2000:])
+            sys.exit(f"run {name} failed")
+        wall, mono = time.time() - t0, time.monotonic() - m0
+        if wall - mono < 1.0:
+            break
+        aside = d.raw / "sleep_contaminated"
+        aside.mkdir(exist_ok=True)
+        out.rename(aside / f"{name}.attempt{attempt}.json")
+        (d.raw / f"{name}.csv").rename(aside / f"{name}.attempt{attempt}.csv")
+        print(f"{time.strftime('%H:%M:%S')} {name}: the machine slept {wall - mono:.0f}s during the run; set aside, repeating",
+              flush=True)
+        time.sleep(20)
+    else:
+        sys.exit(f"run {name}: four attempts, a sleep in each")
+    s = json.loads(out.read_text())["run"]
+    if s.get("group_buffers_grew"):
+        sys.exit(f"run {name}: a group buffer grew (an allocation in the timed path)")
+    print(f"{time.strftime('%H:%M:%S')} {name}  {wall:.0f}s  load {os.getloadavg()[0]:.1f}  "
+          f"util {s['utilisation']:.2f}  group {s['mean_group_size']:.2f}  shared {s['shared_scan_fraction']:.3f}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+
+
+def warm_index() -> None:
+    """Read the index files once, so they are in the page cache before
+    anything is timed. Every run maps the index with `--no-verify`, which
+    reads nothing; on a cold cache the first seconds of the first run are
+    page-ins from disk (the first T4 smoke measured a "saturation" of 79 QPS
+    that way, against ~1,240 warm), and rho is a fraction of that number."""
+    t0, n = time.monotonic(), 0
+    for path in sorted((ROOT / INDEX).iterdir()) + [ROOT / QUERIES[0]]:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 24):
+                n += len(chunk)
+    print(f"index and queries read into the page cache: {n / 1e9:.2f} GB in {time.monotonic() - t0:.1f} s", flush=True)
+
+
+def phase_sat(d: Dirs, secs: float = 10, passes: int = 3) -> None:
+    """Saturation of the coded engine, single queries: the scale of rho for every arm."""
+    if d.sat.exists():
+        return
+    e3_runs.machine_note("t4 sat")
+    warm_index()
+    d.runs.mkdir(parents=True, exist_ok=True)
+    runs = []
+    for p in range(passes):
+        out = d.runs / f"sat__p{p}.json"
+        if not out.exists():
+            subprocess.run([str(LOAD), "--engine", "coded", *common_args(), "--saturate", "--sat-secs", str(secs),
+                            "--out", str(out.relative_to(ROOT).with_suffix(""))], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        runs.append(json.loads(out.read_text()))
+        s = runs[-1]["saturation"]
+        print(f"sat pass {p}: {s['qps']:.0f} QPS, service {s['mean_service_us']:.0f} us", flush=True)
+    res = {
+        "passes_qps": [r["saturation"]["qps"] for r in runs],
+        "passes_spread": max(r["saturation"]["qps"] for r in runs) / min(r["saturation"]["qps"] for r in runs) - 1,
+        "qps": statistics.median(r["saturation"]["qps"] for r in runs),
+        "mean_service_us": statistics.median(r["saturation"]["mean_service_us"] for r in runs),
+        "engine": "coded (single queries; every arm's rho is a fraction of this)",
+        "config": {"index": INDEX, "nprobe": NPROBE, "kprime": KPRIME, "workers": WORKERS, "sat_secs": secs},
+        "git": runs[0].get("git"),
+    }
+    if passes > 1 and res["passes_spread"] > 0.15:
+        # rho for the whole grid hangs on this number: do not freeze a shaky one.
+        sys.exit(f"saturation passes disagree by {res['passes_spread'] * 100:.0f}% ({res['passes_qps']}): "
+                 "the machine is not steady; remove results/t4/runs/sat__p*.json and repeat `sat`")
+    d.sat.write_text(json.dumps(res, indent=1) + "\n")
+    print(f"saturation: {res['qps']:.1f} QPS (median of {passes}), service {res['mean_service_us']:.0f} us")
+
+
+def sat_of(d: Dirs) -> float:
+    return json.loads(d.sat.read_text())["qps"]
+
+
+def plan(seeds=SEEDS, rhos=RHOS, cells=ALL_CELLS):
+    """(run name, cell, rho, seed, arm) of every grid run, in execution order."""
+    for i, seed in enumerate(seeds):
+        for rho in rhos:
+            for cell in cells:
+                arms = arms_of(cell)
+                # Rotate the order by seed: over five seeds every arm takes
+                # (nearly) every place, so a drift within a cell's block of
+                # runs is not charged to one arm.
+                k = i % len(arms)
+                for arm in arms[k:] + arms[:k]:
+                    base, rep = (arm.split("@") + [""])[:2]
+                    yield f"{cell_name(*cell)}_r{rho}_{base}__s{seed}{rep}", cell, rho, seed, base
+
+
+def grid(d: Dirs, seeds, rhos, cells, rounds: int):
+    sat = sat_of(d)
+    for name, cell, rho, seed, arm in plan(seeds, rhos, cells):
+        yield name, load_cmd(d, name, cell, rho, seed, sat, rounds, arm)
+
+
+def phase_grid(d: Dirs, seeds=SEEDS, rhos=RHOS, cells=ALL_CELLS, rounds: int = ROUNDS) -> None:
+    e3_runs.machine_note("t4 grid")
+    warm_index()
+    for name, cmd in grid(d, seeds, rhos, cells, rounds):
+        run(d, name, cmd)
+
+
+def phase_smoke(state: dict) -> None:
+    d = SMOKE
+    d.base.mkdir(parents=True, exist_ok=True)
+    (d.base / "machine_state.json").write_text(json.dumps(
+        {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "state": state, "dirty": bool(state.get("dirty")),
+         "note": "smoke run: exercises the code path only; none of these numbers is a result"}, indent=1) + "\n")
+    phase_sat(d, secs=3, passes=1)
+    cells = [("trecrag", "real", 8), ("trecrag", "shuffled", 8), ("bcp", "real", 4)]
+    phase_grid(d, seeds=(1,), rhos=(0.5, 0.9), cells=cells, rounds=300)
+
+
+# --------------------------------------------------------------------------- eta
+
+
+def run_seconds(rounds: int, rho: float, sat: float, w: float) -> float:
+    """Wall time of one open-loop run: its schedule (tasks ÷ task rate) plus the fixed overhead."""
+    return n_tasks(rounds, rho, sat, w) * w / (rho * sat) + RUN_OVERHEAD_S
+
+
+def t4_eta(sat: float) -> tuple[int, float]:
+    runs = [run_seconds(ROUNDS, rho, sat, cell[2]) for _, cell, rho, _, _ in plan()]
+    return len(runs), sum(runs) + 3 * 12  # + the three saturation passes
+
+
+def t1_eta(sat: float) -> tuple[int, float]:
+    """The pending T1 grid (scripts/t1_runs.py), from its own constants."""
+    import t1_runs as t1
+
+    runs = [run_seconds(t1.ROUNDS, 0.5, sat, t1.mean_width(w)) for _, w in t1.ALL_CELLS]  # calib
+    for _seed in t1.SEEDS:
+        for rho in t1.RHOS:
+            for src, w in t1.ALL_CELLS:
+                n = 3 + (0 if w == "mix" else 2) + ((src, w) in t1.AA_CELLS)
+                runs += [run_seconds(t1.ROUNDS, rho, sat, t1.mean_width(w))] * n
+    return len(runs), sum(runs) + 3 * 12
+
+
+def known_saturation() -> tuple[float, str]:
+    for path, note in ((FULL.sat, "results/t4/saturation.json"),
+                       (ROOT / "results/t1/saturation.json", "results/t1/saturation.json"),
+                       (SMOKE.sat, "the T4 smoke run, on battery: a clean machine is usually faster, so this is an upper bound"),
+                       (ROOT / "results/t1/smoke/saturation.json", "the T1 smoke run, on battery: likewise an upper bound")):
+        if path.exists():
+            return json.loads(path.read_text())["qps"], note
+    return 1200.0, "assumed"
+
+
+def phase_eta(sat: float | None = None) -> None:
+    sat, note = (sat, "given") if sat else known_saturation()
+    fmt = lambda s: f"{s / 3600:.1f} h"  # noqa: E731
+    n4, s4 = t4_eta(sat)
+    n1, s1 = t1_eta(sat)
+    print(f"saturation {sat:.0f} QPS ({note}); {ROUNDS} measured rounds per run, {RUN_OVERHEAD_S:g} s overhead per run")
+    print(f"T1 grid: {n1} runs, {fmt(s1)}")
+    print(f"T4 grid: {n4} runs, {fmt(s4)}")
+    print(f"both, plus the two analyses (~10 min): {fmt(s1 + s4 + 600)}")
+    print("(a run's length is its schedule, 2,100 rounds x w / (rho x saturation): half the saturation, twice the time)")
+
+
+def phase_list() -> None:
+    """The exact commands of the real runs (the grid needs the frozen saturation)."""
+    print("# 0. build, then the guard-checked driver (AC power, Low Power Mode off; it re-execs under caffeinate -dims)")
+    print("cargo build --release")
+    print("uv run scripts/t4_runs.py sat && uv run scripts/t4_runs.py grid")
+    print("uv run scripts/t4_report.py analyze && uv run scripts/t4_report.py tables")
+    if not FULL.sat.exists():
+        print("# the grid's commands depend on results/t4/saturation.json (phase sat); with SAT = that QPS, each run is:")
+        for arm in ("coded", f"coded-g{CONTROL_GROUP}", "batched-g2", "batched-g4", "batched-g8"):
+            print(f"#   {arm:10s}: target/release/load {' '.join(arm_args(arm))} {' '.join(common_args())} --mode burst "
+                  "--tasks-file <cell>.tasks.jsonl --rho <rho> --sat-qps <SAT> --tasks <n> --warmup-secs 1 --seed <seed>")
+        print(f"# {sum(1 for _ in plan())} runs:")
+        for name, *_ in plan():
+            print(f"#   {name}")
+        return
+    for _, cmd in grid(FULL, SEEDS, RHOS, ALL_CELLS, ROUNDS):
+        print(" ".join(cmd))
+
+
+if __name__ == "__main__":
+    which = sys.argv[1:] or ["all"]
+    if which == ["list"]:
+        phase_list()
+        sys.exit(0)
+    if which[0] == "eta":
+        phase_eta(float(which[1]) if len(which) > 1 else None)
+        sys.exit(0)
+    state = require_clean_machine()
+    if which == ["smoke"]:
+        e3_runs.MACHINE_LOG = SMOKE.base / "machine.log"
+        phase_smoke(state)
+        sys.exit(0)
+    if state.get("dirty"):
+        sys.exit("t4_runs: the machine guard was overridden; only `smoke` may run on a dirty machine")
+    if which == ["all"]:
+        which = ["sat", "grid"]
+    e3_runs.MACHINE_LOG = FULL.base / "machine.log"
+    for name in which:
+        {"sat": phase_sat, "grid": phase_grid}[name](FULL)
