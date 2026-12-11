@@ -668,10 +668,11 @@ impl fmt::Display for BuildStats {
 /// Per-query stats record (PLAN §2.5 item 7). The caller owns it and passes
 /// it in, so recording never allocates. Both search paths overwrite every
 /// field; the exact path ([`Ivf::search`]) has no candidate stage, so it
-/// leaves `kprime`, `tier2_reads` and `rerank_ns` at zero.
+/// leaves `candidates`, `tier2_reads` and `rerank_ns` at zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct QueryStats {
-    /// Lists scanned (= `nprobe` after clamping).
+    /// Lists scanned: `nprobe` after clamping, or what the budget rule
+    /// chose ([`crate::budget::Budget`]).
     pub lists_probed: u32,
     /// Vectors scored in those lists: the quantity that sets scan time.
     pub codes_scanned: u32,
@@ -679,18 +680,23 @@ pub struct QueryStats {
     pub largest_list: u32,
     /// Candidates the tier-1 scan handed to the rerank stage: `k′`, or fewer
     /// when the probed lists hold fewer than `k′` vectors.
-    pub kprime: u32,
+    pub candidates: u32,
     /// Tier-2 records read by the rerank (0 for the other rerank modes).
     pub tier2_reads: u32,
     /// Time to score all centroids and select the lists to probe.
     pub centroid_ns: u64,
     /// Time to build the per-query lookup tables of the tier-1 kernel
-    /// ([`crate::kernel::LutU8`]). 0 on paths that build none (exact rows,
-    /// the scalar estimator, Hamming).
+    /// ([`crate::kernel::LutU8`]) and **nothing else**. 0 on paths that
+    /// build none (exact rows, the scalar estimator, Hamming).
+    ///
+    /// PLAN §2.5 words this stage as "anchors and lookup table". That is not
+    /// what is timed here: the anchor dots are computed inside the scan
+    /// loop, one per probed list, and are part of `scan_ns`.
     pub lut_ns: u64,
-    /// Time to scan the probed lists. On the coded path this includes the
-    /// rest of the per-query preparation (rotation, query sign code) and the
-    /// `⟨q, anchor⟩` dot of each probed list, but not `lut_ns`.
+    /// Time to scan the probed lists. On the coded path this is everything
+    /// between routing and the rerank except `lut_ns`: the query rotation
+    /// and sign code, the `⟨q, anchor⟩` dot of each probed list, the kernel,
+    /// the candidate collector and its final selection.
     pub scan_ns: u64,
     /// Time to re-rank the candidates.
     pub rerank_ns: u64,
@@ -873,8 +879,10 @@ impl Ivf {
     /// `nprobe` lists as `(centroid score, list)`, best first. `nprobe` is
     /// clamped to `1..=nlist`.
     ///
-    /// Allocates the score vector; PLAN §2.5's zero-allocation rule arrives
-    /// with the per-worker `Scratch` in B4.
+    /// Allocates the score vector. This is the routing of the exact-rows
+    /// path ([`Ivf::search`]) and the reference in tests; the coded query
+    /// path routes inside [`crate::search::Searcher`], with the same order
+    /// and no allocation (its buffers live in the worker's `Scratch`).
     pub fn route(&self, q: &[f32], nprobe: usize) -> Vec<(f32, u32)> {
         assert_eq!(q.len(), self.dim, "query dimension mismatch");
         let nprobe = nprobe.clamp(1, self.nlist);

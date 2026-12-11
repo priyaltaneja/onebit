@@ -1,19 +1,29 @@
-//! The coded search path: milestone B2 of PLAN.md (§2.2, §2.5).
+//! The coded search path: milestones B2 and B4 of PLAN.md (§2.2, §2.5).
 //!
 //! [`crate::ivf`] decides *which list* each vector lives in. This file decides
-//! *what is stored* for it and how a query is answered from that:
+//! *what is stored* for it ([`Codes`]) and how a query is answered from that
+//! ([`Searcher`], with every buffer in a per-worker [`Scratch`]):
 //!
 //! ```text
-//!   route          score all centroids, pick nprobe lists        (Ivf::route)
+//!   route          score all centroids, partial-select and sort the
+//!                  budget's cap of them                           (Searcher::route)
+//!   budget         how many of those to scan: fixed nprobe or
+//!                  the ε-rule, under a hard cap                   (crate::budget)
 //!   tier-1 scan    per probed list: s_m = ⟨q, anchor⟩ once, then
 //!                  estimate = s_m + α′ · Σ q_i·(2b_i − 1) per 32-byte code,
 //!                  32 codes at a time with the lookup-table kernel
-//!                  (crate::kernel), into a bounded heap of k′
-//!                  candidates                                     (Codes::scan)
-//!   rerank         re-score the k′ candidates with the b-bit
-//!                  tier-2 record (or exact rows, or not at all),
-//!                  return the best k                              (Codes::rerank)
+//!                  (crate::kernel), into an append buffer that keeps
+//!                  the best k′ candidates                         (crate::collect)
+//!   rerank         (dedup by id, when replication is on;) re-score the
+//!                  k′ candidates with the b-bit tier-2 record (or exact
+//!                  rows, or not at all), prefetching ahead; return the
+//!                  best k                                         (Searcher::search)
 //! ```
+//!
+//! [`Searcher::search`] is the query path and allocates nothing.
+//! [`Codes::scan`], [`Codes::rerank`] and [`Codes::search`] are the same
+//! stages behind an allocating, return-a-`Vec` interface for experiments and
+//! tests. The line-by-line explainer is docs/engine/search.md.
 //!
 //! **Memory layout** ([`Codes`]).
 //!
@@ -47,12 +57,14 @@
 //! encoder with an f32 query (rotated or not), the scalar estimator
 //! otherwise.
 
+use crate::budget::Budget;
+use crate::collect::{self, Collector, Sink};
 use crate::flat::dot;
 use crate::io::Rows;
 use crate::ivf::{Ivf, QueryStats};
-use crate::kernel::{self, Kernel, LutU8};
+use crate::kernel::{self, Kernel, LutF32, LutU8};
 use crate::quant::{self, Encoder, QueryMode, Reference, Rotation, Scale};
-use crate::topk::{Hit, TopK};
+use crate::topk::Hit;
 use half::f16;
 use rayon::prelude::*;
 use std::time::Instant;
@@ -101,6 +113,7 @@ impl Default for CodeParams {
 }
 
 /// How the `k′` tier-1 candidates are turned into the final top-k.
+#[derive(Clone, Copy)]
 pub enum Rerank<'a> {
     /// Keep the tier-1 order: isolates tier-1 quality.
     None,
@@ -374,14 +387,14 @@ impl Codes {
     /// same for the whole list. `query` is the per-code part, and decides the
     /// path: the block kernel, or one of the two scalar loops over
     /// un-transposed codes (`code` is their scratch buffer).
-    fn scan_list(
+    fn scan_list<S: Sink>(
         &self,
         ivf: &Ivf,
         list: usize,
         reference_dot: f32,
         query: &ListQuery,
         code: &mut [u8],
-        top: &mut TopK,
+        top: &mut S,
     ) {
         let (start, end) = (ivf.offsets[list], ivf.offsets[list + 1]);
         if let ListQuery::Lut { kernel, lut } = query {
@@ -404,119 +417,33 @@ impl Codes {
         }
     }
 
-    /// Stages 1 and 2: route, then scan the probed lists with tier-1 codes.
-    /// Returns the best `kprime` candidates by estimated score, best first
-    /// (ties by lower id), with the estimate in [`Hit::score`]. Overwrites
-    /// `stats`.
+    /// Stages 1 and 2 for experiments: route, then scan the `nprobe` best
+    /// lists. Returns the best `kprime` candidates by estimated score, best
+    /// first (ties by lower id), with the estimate in [`Hit::score`].
+    /// Overwrites `stats`.
     ///
     /// The candidates for a smaller `kprime` are a prefix of the candidates
     /// for a larger one (the order is a strict total order), which lets an
     /// experiment scan once and evaluate several `k′`.
+    ///
+    /// A convenience wrapper: it builds a [`Scratch`] and copies the result
+    /// out, so it allocates. The serving path is [`Searcher::search`].
     pub fn scan(&self, ivf: &Ivf, q: &[f32], nprobe: usize, kprime: usize, stats: &mut QueryStats) -> Vec<Hit> {
-        assert_eq!(q.len(), self.dim, "query dimension mismatch");
-        self.check_pairing(ivf);
-        // "NaN never enters" (see crate::kernel). One pass over the query:
-        // a NaN or an infinity anywhere makes the sum of magnitudes
-        // non-finite. A finite ‖q‖₁ also bounds every Σ q_i·s_i, so the
-        // scalar paths cannot overflow into NaN either.
-        let l1: f32 = q.iter().map(|x| x.abs()).sum();
-        assert!(l1.is_finite(), "the query is not finite (NaN or infinity)");
-        let enc = self.params.encoder;
-
-        let t0 = Instant::now();
-        let probes = ivf.route(q, nprobe);
-        let t1 = Instant::now();
-
-        // --- Per-query preparation.
-        // RaBitQ: the codes describe rotated residuals, so compare them with
-        // the rotated query. Once per query: R·q does not depend on the list.
-        let mut rotated = Vec::new();
-        let q_scan: &[f32] = match &self.rotation {
-            Some(rot) => {
-                rotated.extend_from_slice(q);
-                rot.apply(&mut rotated);
-                &rotated
-            }
-            None => q,
-        };
-        // Hamming modes: the query's own sign code and its scale β = mean|q|,
-        // the least-squares scale of "q ≈ β·sign(q)". `SignRaw` computes them
-        // once here; `SignCentred` recomputes them per list below.
-        let mut q_code = vec![0u8; self.code_bytes];
-        let mut beta = 0f32;
-        let mut centred = Vec::new();
-        if enc.query == QueryMode::SignRaw {
-            quant::binarize(q_scan, &mut q_code);
-            beta = quant::mean_abs(q_scan);
-        }
-        // The kernel's lookup tables: once per query, from the query as the
-        // codes see it (rotated if they are). Timed on its own.
-        let t_lut = Instant::now();
-        let lut = match self.tier1_scan {
-            Tier1Scan::Kernel(kernel) if enc.query == QueryMode::Float => Some((kernel, LutU8::new(q_scan))),
-            _ => None,
-        };
-        let lut_ns = if lut.is_some() { t_lut.elapsed().as_nanos() as u64 } else { 0 };
-        // Scratch for the scalar paths: one un-transposed code.
-        let mut code = vec![0u8; self.code_bytes];
-
-        // --- Scan, most promising list first.
-        let mut top = TopK::new(kprime);
-        let (mut scanned, mut largest) = (0usize, 0usize);
-        for &(_, list) in &probes {
-            let reference = reference_row(enc.reference, &self.global_mean, ivf, list);
-            // The exact term: one dot product per probed list.
-            let reference_dot = reference.map_or(0.0, |m| dot(m, q));
-
-            if enc.query == QueryMode::SignCentred {
-                // Binarise the query the way this list's vectors were:
-                // sign(q − reference). Note what this drops: ⟨q, r⟩ =
-                // ⟨reference, r⟩ + ⟨q − reference, r⟩, and only the second
-                // part is estimated. The first averages to zero over a list
-                // (the anchor is the list mean) but is not zero per vector.
-                centred.clear();
-                centred.extend_from_slice(q);
-                if let Some(m) = reference {
-                    subtract(&mut centred, m);
-                }
-                quant::binarize(&centred, &mut q_code);
-                beta = quant::mean_abs(&centred);
-            }
-            let query = match (enc.query, &lut) {
-                (QueryMode::Float, Some((kernel, lut))) => ListQuery::Lut { kernel: *kernel, lut },
-                (QueryMode::Float, None) => ListQuery::Float(q_scan),
-                (QueryMode::SignRaw | QueryMode::SignCentred, _) => ListQuery::Bits { code: &q_code, beta },
-            };
-
-            let list = list as usize;
-            self.scan_list(ivf, list, reference_dot, &query, &mut code, &mut top);
-            scanned += ivf.list_len(list);
-            largest = largest.max(ivf.list_len(list));
-        }
-        // Seam for T2 (replication): a vector stored in two lists would
-        // appear twice here; sort by id and keep the max before reranking.
-        let candidates = top.into_sorted();
-        let t2 = Instant::now();
-
-        *stats = QueryStats {
-            lists_probed: probes.len() as u32,
-            codes_scanned: scanned as u32,
-            largest_list: largest as u32,
-            kprime: candidates.len() as u32,
-            centroid_ns: (t1 - t0).as_nanos() as u64,
-            lut_ns,
-            scan_ns: ((t2 - t1).as_nanos() as u64).saturating_sub(lut_ns),
-            ..QueryStats::default()
-        };
+        let searcher = Searcher::new(ivf, self);
+        let mut scratch = Scratch::new(&searcher);
+        let candidates = searcher.candidates(q, Budget::Fixed(nprobe), kprime, &mut scratch).to_vec();
+        *stats = scratch.stats;
         candidates
     }
 
-    /// Stage 3: re-score `candidates` and return the best `k`, best first
-    /// (ties by lower id). Sets `stats.tier2_reads` and `stats.rerank_ns`,
-    /// leaves the other fields alone.
+    /// Stage 3 for experiments: re-score `candidates` and return the best
+    /// `k`, best first (ties by lower id). Sets `stats.tier2_reads` and
+    /// `stats.rerank_ns`, leaves the other fields alone.
     ///
     /// The candidates can come from [`Codes::scan`] or from anywhere else:
-    /// the tier-2 ceiling test feeds it the exact top-500.
+    /// the tier-2 ceiling test feeds it the exact top-500. For
+    /// [`Rerank::None`] they must be sorted best first. Allocates, like
+    /// [`Codes::scan`].
     pub fn rerank(
         &self,
         ivf: &Ivf,
@@ -526,70 +453,18 @@ impl Codes {
         mode: &Rerank,
         stats: &mut QueryStats,
     ) -> Vec<Hit> {
-        assert_eq!(q.len(), self.dim, "query dimension mismatch");
-        self.check_pairing(ivf);
-        let t = Instant::now();
-        let mut tier2_reads = 0;
-        let hits = match mode {
-            // Candidates are already sorted by estimate.
-            Rerank::None => candidates[..k.min(candidates.len())].to_vec(),
-            Rerank::Tier2 => {
-                let kind = self.params.tier2.expect("these codes were built without tier 2");
-                let bits = self.params.tier2_bits;
-                // Σ q_i, the query-only half of the decode-free score.
-                let q_sum: f32 = q.iter().sum();
-                // Residual records need ⟨q, anchor⟩ of each candidate's list.
-                // Computed on first use and remembered: candidates come from
-                // at most nprobe lists. NaN marks "not computed yet".
-                let mut anchor_dot = match kind {
-                    Tier2Kind::Residual => vec![f32::NAN; ivf.nlist],
-                    Tier2Kind::Direct => Vec::new(),
-                };
-                let mut top = TopK::new(k);
-                for c in candidates {
-                    let mut score = quant::tier2_score(q, q_sum, bits, self.tier2_record(c.id));
-                    if kind == Tier2Kind::Residual {
-                        let list = ivf.list_of[c.id as usize] as usize;
-                        if anchor_dot[list].is_nan() {
-                            anchor_dot[list] = dot(ivf.anchors.row(list), q);
-                        }
-                        score += anchor_dot[list];
-                    }
-                    top.push(score, c.id);
-                }
-                tier2_reads = candidates.len();
-                top.into_sorted()
-            }
-            Rerank::Exact(rows) => {
-                // Candidate ids index straight into `rows`, so it must be the
-                // collection this index was built from.
-                assert_eq!(
-                    (rows.len(), rows.dim()),
-                    (ivf.ids.len(), self.dim),
-                    "exact rerank: the rows source does not match the index (rows, dim)"
-                );
-                let mut x = vec![0f32; self.dim];
-                let mut top = TopK::new(k);
-                for c in candidates {
-                    rows.row_into(c.id as usize, &mut x);
-                    // Same argument order as flat::search, so the bits match.
-                    top.push(dot(&x, q), c.id);
-                }
-                top.into_sorted()
-            }
-        };
-        stats.tier2_reads = tier2_reads as u32;
-        stats.rerank_ns = t.elapsed().as_nanos() as u64;
+        let searcher = Searcher::new(ivf, self);
+        let mut scratch = Scratch::new(&searcher);
+        let params = SearchParams { rerank: *mode, ..SearchParams::new(Budget::Fixed(1), candidates.len(), k) };
+        let hits = searcher.rerank(q, candidates, &params, &mut scratch).to_vec();
+        stats.tier2_reads = scratch.stats.tier2_reads;
+        stats.rerank_ns = scratch.stats.rerank_ns;
         hits
     }
 
-    /// The whole coded query: route, tier-1 scan into `kprime` candidates,
-    /// rerank, top `k`. `kprime` is raised to `k` if it is smaller (there is
-    /// no way to return k results from fewer candidates).
-    ///
-    /// Allocation: the heaps, the candidate list and a few query-sized
-    /// buffers are allocated per call. PLAN §2.5's zero-allocation rule
-    /// arrives with the per-worker `Scratch` in B4.
+    /// The whole coded query at a fixed `nprobe`, for experiments and tests:
+    /// [`Searcher::search`] with a fresh [`Scratch`], the hits copied out
+    /// (so it allocates). `kprime` is raised to `k` if it is smaller.
     #[allow(clippy::too_many_arguments)]
     pub fn search(
         &self,
@@ -601,8 +476,12 @@ impl Codes {
         mode: &Rerank,
         stats: &mut QueryStats,
     ) -> Vec<Hit> {
-        let candidates = self.scan(ivf, q, nprobe, kprime.max(k), stats);
-        self.rerank(ivf, q, &candidates, k, mode, stats)
+        let searcher = Searcher::new(ivf, self);
+        let mut scratch = Scratch::new(&searcher);
+        let params = SearchParams { rerank: *mode, ..SearchParams::new(Budget::Fixed(nprobe), kprime, k) };
+        let hits = searcher.search(q, &params, &mut scratch).to_vec();
+        *stats = scratch.stats;
+        hits
     }
 }
 
@@ -634,6 +513,620 @@ impl Ivf {
         let codes = self.codes.as_ref().expect("this index was built without codes (IvfParams::codes = None)");
         codes.search(self, q, k, nprobe, kprime, mode, stats)
     }
+}
+
+// ---------------------------------------------------------------------------
+// B4: the allocation-free query pipeline
+// ---------------------------------------------------------------------------
+
+/// Tier-2 records fetched ahead of the one being scored, by default (PLAN
+/// §2.5 says 8). Measured (docs/engine/search.md §8, provisional): with
+/// prefetch the rerank of 500 6-bit records took about 12% less time on
+/// dbpedia-100k (19 MB of tier 2) and about 30% less on 392 MB of synthetic
+/// records; distances 4, 8 and 16 were indistinguishable.
+pub const PREFETCH_AHEAD: usize = 8;
+
+/// What one query asks for. Small and `Copy`: a caller keeps one and changes
+/// a field between queries without touching the [`Scratch`].
+#[derive(Clone, Copy)]
+pub struct SearchParams<'a> {
+    /// How many lists to scan ([`crate::budget`]).
+    pub budget: Budget,
+    /// `k′`: candidates the tier-1 scan keeps for the rerank. Raised to `k`
+    /// if smaller, lowered to the number of stored codes if larger.
+    pub kprime: usize,
+    /// Results to return. At least 1.
+    pub k: usize,
+    /// How the candidates become results.
+    pub rerank: Rerank<'a>,
+    /// Remove repeated ids from the candidates before reranking, keeping
+    /// each id's best estimate. Only boundary replication (T2) stores a
+    /// vector in two lists, so this is off by default: without replication
+    /// it is a sort that changes nothing.
+    pub dedup: bool,
+    /// Tier-2 prefetch distance, in candidates; 0 = no prefetch.
+    pub prefetch: usize,
+}
+
+impl SearchParams<'static> {
+    /// The production shape: tier-2 rerank, no dedup, default prefetch.
+    pub fn new(budget: Budget, kprime: usize, k: usize) -> Self {
+        Self { budget, kprime, k, rerank: Rerank::Tier2, dedup: false, prefetch: PREFETCH_AHEAD }
+    }
+}
+
+/// Every buffer one query needs, owned by one worker thread and reused for
+/// all its queries (PLAN §2.5, the hot-path rule).
+///
+/// | buffer | size | stage |
+/// |---|---|---|
+/// | `centroid_scores` | `nlist` f32 | route: `⟨q, centroid⟩` for every list |
+/// | `order` | `nlist` u32 | route: the partial-selection buffer; afterwards its first `probes` entries are the lists to scan, best first |
+/// | `best_scores` | `≤ nlist` f32 | route: sorted scores of the budget's cap, the budget rule's input |
+/// | `anchor_dot`, `touched` | `nlist` f32, `≤ nlist` u32 | scan and rerank: `⟨q, anchor⟩` per list, computed at most once per query |
+/// | `rotated` | `dim` f32 | scan: `R·q` (rotated encoders only) |
+/// | `luts` | 4 KB + 1 KB at D = 256 | scan: the f32 tables and their u8 quantisation |
+/// | `centred`, `q_code`, `code` | `dim` f32, 2 × `dim/8` bytes | scan: the scalar and Hamming reference paths |
+/// | `collector` | `2k′` u64 | scan: the candidate buffer ([`Collector`]) |
+/// | `candidates` | `k′` [`Hit`] | scan → rerank |
+/// | `keys` | `k′` u64 | rerank: one key per re-scored candidate |
+/// | `row` | `dim` f32 | exact rerank: one decoded row |
+/// | `hits` | `k` [`Hit`] | the result [`Searcher::search`] returns a slice of |
+/// | `stats` | 56 bytes | the per-query record |
+///
+/// **When it allocates.** The buffers sized by the index are allocated in
+/// [`Scratch::new`]. The four sized by the query (`collector`, `candidates`,
+/// `keys`, `hits`) are grown at the start of a query that asks for a larger
+/// `k′` or `k` than any query before it on this scratch, and never shrink.
+/// They are sized by the parameters' bounds, never by how many candidates a
+/// particular query happened to find;
+/// [`Scratch::with_capacity`] sizes them up front. So a worker's queries
+/// allocate nothing after the first, or nothing at all with `with_capacity`.
+/// `tests/zero_alloc.rs` asserts both with a counting allocator.
+///
+/// A scratch belongs to the index shape it was made for (`nlist`, `dim`,
+/// number of codes); [`Searcher::search`] checks that.
+pub struct Scratch {
+    dim: usize,
+    nlist: usize,
+    /// Stored tier-1 codes: the most candidates any query can produce.
+    n_codes: usize,
+    centroid_scores: Vec<f32>,
+    /// A permutation of `0..nlist`. It is *not* reset between queries: the
+    /// selection is by a strict total order, so its result does not depend
+    /// on the order the indices start in.
+    order: Vec<u32>,
+    best_scores: Vec<f32>,
+    /// Lists this query scans: `order[..probes]`.
+    probes: usize,
+    /// `⟨q, anchor⟩` by list; NaN = not computed for this query.
+    anchor_dot: Vec<f32>,
+    /// The lists whose `anchor_dot` is set, so the next query can clear
+    /// exactly those instead of all `nlist`.
+    touched: Vec<u32>,
+    rotated: Vec<f32>,
+    centred: Vec<f32>,
+    q_code: Vec<u8>,
+    code: Vec<u8>,
+    /// `None` when the dimension has no lookup-table kernel.
+    luts: Option<(LutF32, LutU8)>,
+    collector: Collector,
+    candidates: Vec<Hit>,
+    keys: Vec<u64>,
+    row: Vec<f32>,
+    hits: Vec<Hit>,
+    /// The record of the last query (PLAN §2.5 item 7). Overwritten by
+    /// every [`Searcher::search`].
+    pub stats: QueryStats,
+}
+
+impl Scratch {
+    /// The buffers that depend on the index. The query-sized ones start
+    /// empty and are allocated by the first query.
+    pub fn new(searcher: &Searcher) -> Self {
+        let (ivf, codes) = (searcher.ivf, searcher.codes);
+        let (dim, nlist) = (codes.dim, ivf.nlist);
+        Self {
+            dim,
+            nlist,
+            n_codes: codes.scale.len(),
+            centroid_scores: vec![0.0; nlist],
+            order: (0..nlist as u32).collect(),
+            best_scores: Vec::with_capacity(nlist),
+            probes: 0,
+            anchor_dot: vec![f32::NAN; nlist],
+            touched: Vec::with_capacity(nlist),
+            rotated: vec![0.0; if codes.rotation.is_some() { dim } else { 0 }],
+            centred: vec![0.0; dim],
+            q_code: vec![0; codes.code_bytes],
+            code: vec![0; codes.code_bytes],
+            luts: (dim % 8 == 0 && dim <= kernel::MAX_DIM).then(|| (LutF32::zeroed(dim), LutU8::zeroed(dim))),
+            collector: Collector::with_capacity(1),
+            candidates: Vec::new(),
+            keys: Vec::new(),
+            row: vec![0.0; dim],
+            hits: Vec::new(),
+            stats: QueryStats::default(),
+        }
+    }
+
+    /// [`Scratch::new`] plus the query-sized buffers for queries up to
+    /// `kprime` candidates and `k` results: no such query allocates, not
+    /// even the first.
+    pub fn with_capacity(searcher: &Searcher, kprime: usize, k: usize) -> Self {
+        let mut scratch = Self::new(searcher);
+        scratch.reserve(kprime, k);
+        scratch
+    }
+
+    /// Make room for queries up to `kprime` candidates and `k` results:
+    /// `2k′` collector slots, `k′` candidates, `k′` rerank keys and
+    /// `min(k, k′)` hits (`k′` clamped as the pipeline clamps it). Does
+    /// nothing when the capacities are already there.
+    pub fn reserve(&mut self, kprime: usize, k: usize) {
+        let kprime = self.clamp_kprime(kprime, k);
+        self.collector.reset(kprime);
+        // `Vec::reserve(n)` guarantees capacity ≥ len + n, so ask for the
+        // part of the bound the current length does not already cover.
+        self.candidates.reserve(kprime.saturating_sub(self.candidates.len()));
+        self.keys.reserve(kprime.saturating_sub(self.keys.len()));
+        self.hits.reserve(k.min(kprime).saturating_sub(self.hits.len()));
+    }
+
+    /// The capacity of every buffer, in a fixed order. Two snapshots are
+    /// equal exactly when no buffer was reallocated in between, which is
+    /// what `tests/zero_alloc.rs` asserts after every query.
+    pub fn capacities(&self) -> [usize; 14] {
+        [
+            self.centroid_scores.capacity(),
+            self.order.capacity(),
+            self.best_scores.capacity(),
+            self.anchor_dot.capacity(),
+            self.touched.capacity(),
+            self.rotated.capacity(),
+            self.centred.capacity(),
+            self.q_code.capacity(),
+            self.code.capacity(),
+            self.collector.capacity(),
+            self.candidates.capacity(),
+            self.keys.capacity(),
+            self.row.capacity(),
+            self.hits.capacity(),
+        ]
+    }
+
+    /// `k′` as the pipeline uses it: at least `k`, at most every stored code.
+    fn clamp_kprime(&self, kprime: usize, k: usize) -> usize {
+        kprime.max(k).min(self.n_codes).max(1)
+    }
+
+    /// Forget the previous query's anchor dots.
+    fn begin(&mut self) {
+        for &list in &self.touched {
+            self.anchor_dot[list as usize] = f32::NAN;
+        }
+        self.touched.clear();
+    }
+
+    /// The lists the last query scanned, best centroid score first.
+    pub fn probes(&self) -> &[u32] {
+        &self.order[..self.probes]
+    }
+
+    /// Centroid scores of the best lists the last query's budget looked at
+    /// (its cap), best first: `best_scores()[i]` belongs to list
+    /// `order[i]`, and the first `probes().len()` of them were scanned.
+    pub fn best_scores(&self) -> &[f32] {
+        &self.best_scores
+    }
+
+    /// The candidates the last query's tier-1 scan produced (after dedup, if
+    /// it was on). Best first only when the query needed that order: after
+    /// [`Searcher::candidates`], or with [`Rerank::None`].
+    pub fn candidates(&self) -> &[Hit] {
+        &self.candidates
+    }
+
+    /// The last query's results, best first (ties by lower id).
+    pub fn hits(&self) -> &[Hit] {
+        &self.hits
+    }
+
+    /// Compactions the candidate collector ran during the last scan.
+    pub fn compactions(&self) -> u32 {
+        self.collector.compactions()
+    }
+}
+
+/// An index ready to answer queries: a partition and the codes encoded for
+/// it. Two references, `Copy`, shared by all worker threads; everything a
+/// query mutates is in the worker's [`Scratch`].
+#[derive(Clone, Copy)]
+pub struct Searcher<'a> {
+    ivf: &'a Ivf,
+    codes: &'a Codes,
+}
+
+impl<'a> Searcher<'a> {
+    /// Pair a partition with codes. Panics unless the codes were encoded
+    /// for exactly this partition (the fingerprint test): checked here,
+    /// once, so a query does not have to.
+    pub fn new(ivf: &'a Ivf, codes: &'a Codes) -> Self {
+        codes.check_pairing(ivf);
+        Self { ivf, codes }
+    }
+
+    /// The codes the index was built with ([`crate::ivf::IvfParams::codes`]).
+    /// Panics if it has none.
+    pub fn of(ivf: &'a Ivf) -> Self {
+        let codes = ivf.codes.as_ref().expect("this index was built without codes (IvfParams::codes = None)");
+        Self::new(ivf, codes)
+    }
+
+    pub fn ivf(&self) -> &'a Ivf {
+        self.ivf
+    }
+
+    pub fn codes(&self) -> &'a Codes {
+        self.codes
+    }
+
+    /// Panic unless `q` and `scratch` fit this index. Three integer
+    /// compares per query.
+    fn check(&self, q: &[f32], scratch: &Scratch) {
+        assert_eq!(q.len(), self.codes.dim, "query dimension mismatch");
+        assert_eq!(
+            (scratch.dim, scratch.nlist, scratch.n_codes),
+            (self.codes.dim, self.ivf.nlist, self.codes.scale.len()),
+            "this Scratch was made for another index (dim, nlist, codes)"
+        );
+    }
+
+    /// **The query path.** Route, scan the budgeted lists with tier 1 into
+    /// `k′` candidates, rerank, and return the best `k`, best first (ties by
+    /// lower id). The slice points into `scratch`; `scratch.stats` holds the
+    /// query's record afterwards.
+    ///
+    /// Allocates nothing once `scratch` has seen (or was sized for) this
+    /// `k′` and `k`: see [`Scratch`].
+    pub fn search<'s>(&self, q: &[f32], params: &SearchParams, scratch: &'s mut Scratch) -> &'s [Hit] {
+        self.check(q, scratch);
+        assert!(params.k > 0, "k must be at least 1");
+        scratch.begin();
+        // Size the query-dependent buffers by their *bounds* (k′ candidates,
+        // min(k, k′) hits), not by what this query turns out to produce. A
+        // query that finds few candidates must not leave buffers that the
+        // next one, with the same parameters and more candidates, outgrows.
+        // A no-op once the scratch has seen these parameters.
+        scratch.reserve(params.kprime, params.k);
+        let kprime = scratch.clamp_kprime(params.kprime, params.k);
+        // The rerank re-scores every candidate, so the order the scan leaves
+        // them in only matters when there is no rerank; and a dedup re-sorts
+        // anyway. Skipping the sort saves ordering k′ candidates per query.
+        let sorted = matches!(params.rerank, Rerank::None) && !params.dedup;
+        self.route_and_scan(q, params.budget, kprime, sorted, scratch);
+        self.rerank_stage(q, params, scratch);
+        &scratch.hits
+    }
+
+    /// Stages 1 and 2 only: the best `kprime` candidates by tier-1 estimate,
+    /// best first. For experiments that look at tier 1 on its own.
+    pub fn candidates<'s>(&self, q: &[f32], budget: Budget, kprime: usize, scratch: &'s mut Scratch) -> &'s [Hit] {
+        self.check(q, scratch);
+        scratch.begin();
+        let kprime = scratch.clamp_kprime(kprime, 1);
+        self.route_and_scan(q, budget, kprime, true, scratch);
+        &scratch.candidates
+    }
+
+    /// Stage 3 only, on candidates from anywhere (the tier-2 ceiling test
+    /// passes the exact top-500): the best `params.k` after re-scoring.
+    /// `params.budget` and `params.kprime` are not used. Sets the rerank
+    /// fields of `scratch.stats` and leaves the others.
+    pub fn rerank<'s>(&self, q: &[f32], candidates: &[Hit], params: &SearchParams, scratch: &'s mut Scratch) -> &'s [Hit] {
+        self.check(q, scratch);
+        assert!(params.k > 0, "k must be at least 1");
+        scratch.begin();
+        scratch.candidates.clear();
+        scratch.candidates.extend_from_slice(candidates);
+        self.rerank_stage(q, params, scratch);
+        &scratch.hits
+    }
+
+    /// Stage 1: score every centroid, move the best `cap` to the front of
+    /// `order`, sort those, and let the budget decide how many to scan.
+    fn route(&self, q: &[f32], budget: Budget, scratch: &mut Scratch) {
+        let ivf = self.ivf;
+        let Scratch { centroid_scores, order, best_scores, probes, .. } = scratch;
+        for (list, score) in centroid_scores.iter_mut().enumerate() {
+            *score = dot(ivf.centroids.row(list), q);
+        }
+        // Score descending, ties by lower list index: a strict total order
+        // over the lists. So the best `cap` are one definite set, whatever
+        // permutation `order` was left in by the previous query, and "the
+        // best p" is a prefix of "the best p + 1" (recall is monotone in p).
+        let scores = &*centroid_scores;
+        let best_first =
+            |a: &u32, b: &u32| scores[*b as usize].total_cmp(&scores[*a as usize]).then_with(|| a.cmp(b));
+        let cap = budget.cap(ivf.nlist);
+        if cap < ivf.nlist {
+            // Quickselect: O(nlist) to put the best `cap` in front, in any
+            // order. A full sort would be O(nlist · log nlist) and order
+            // lists nobody will read.
+            order.select_nth_unstable_by(cap - 1, best_first);
+        }
+        // Only the selected prefix is sorted: O(cap · log cap). Best first
+        // also means the scan meets the strongest lists first, which raises
+        // the collector's threshold early.
+        order[..cap].sort_unstable_by(best_first);
+        best_scores.clear();
+        best_scores.extend(order[..cap].iter().map(|&list| scores[list as usize]));
+        *probes = budget.probes(best_scores);
+    }
+
+    /// Stages 1 and 2, timed: fills `scratch.candidates` with the best
+    /// `kprime` by estimate (best first if `sorted`, otherwise in no
+    /// particular order) and overwrites `scratch.stats`.
+    fn route_and_scan(&self, q: &[f32], budget: Budget, kprime: usize, sorted: bool, scratch: &mut Scratch) {
+        let (ivf, codes) = (self.ivf, self.codes);
+        // "NaN never enters" (see crate::kernel). One pass over the query:
+        // a NaN or an infinity anywhere makes the sum of magnitudes
+        // non-finite. A finite ‖q‖₁ also bounds every Σ q_i·s_i, so the
+        // scalar paths cannot overflow into NaN either.
+        let l1: f32 = q.iter().map(|x| x.abs()).sum();
+        assert!(l1.is_finite(), "the query is not finite (NaN or infinity)");
+        let enc = codes.params.encoder;
+
+        let t0 = Instant::now();
+        self.route(q, budget, scratch);
+        let t1 = Instant::now();
+
+        let Scratch { order, probes, anchor_dot, touched, rotated, centred, q_code, code, luts, collector, candidates, .. } =
+            scratch;
+
+        // --- Per-query preparation.
+        // RaBitQ: the codes describe rotated residuals, so compare them with
+        // the rotated query. Once per query: R·q does not depend on the list.
+        let q_scan: &[f32] = match &codes.rotation {
+            Some(rot) => {
+                rotated.copy_from_slice(q);
+                rot.apply(rotated);
+                &rotated[..]
+            }
+            None => q,
+        };
+        // Hamming modes: the query's own sign code and its scale β = mean|q|,
+        // the least-squares scale of "q ≈ β·sign(q)". `SignRaw` computes them
+        // once here; `SignCentred` recomputes them per list below.
+        let mut beta = 0f32;
+        if enc.query == QueryMode::SignRaw {
+            quant::binarize(q_scan, q_code);
+            beta = quant::mean_abs(q_scan);
+        }
+        // The kernel's lookup tables: once per query, from the query as the
+        // codes see it (rotated if they are), written over the previous
+        // query's. Timed on its own.
+        let t_lut = Instant::now();
+        let lut: Option<(Kernel, &LutU8)> = match codes.tier1_scan {
+            Tier1Scan::Kernel(kernel) if enc.query == QueryMode::Float => {
+                let (lut_f32, lut_u8) = luts.as_mut().expect("the kernel scan needs a dimension with lookup tables");
+                lut_f32.fill(q_scan);
+                lut_u8.requantise(lut_f32);
+                Some((kernel, &*lut_u8))
+            }
+            _ => None,
+        };
+        let lut_ns = if lut.is_some() { t_lut.elapsed().as_nanos() as u64 } else { 0 };
+
+        // --- Scan, most promising list first.
+        collector.reset(kprime);
+        let (mut scanned, mut largest) = (0usize, 0usize);
+        for &list in &order[..*probes] {
+            let reference = reference_row(enc.reference, &codes.global_mean, ivf, list);
+            // The exact term: one dot product per probed list.
+            let reference_dot = reference.map_or(0.0, |m| dot(m, q));
+            if enc.reference == Reference::Anchor {
+                // Remembered for the rerank: a residual tier-2 record needs
+                // the same ⟨q, anchor⟩ of its list.
+                anchor_dot[list as usize] = reference_dot;
+                touched.push(list);
+            }
+
+            if enc.query == QueryMode::SignCentred {
+                // Binarise the query the way this list's vectors were:
+                // sign(q − reference). Note what this drops: ⟨q, r⟩ =
+                // ⟨reference, r⟩ + ⟨q − reference, r⟩, and only the second
+                // part is estimated. The first averages to zero over a list
+                // (the anchor is the list mean) but is not zero per vector.
+                centred.copy_from_slice(q);
+                if let Some(m) = reference {
+                    subtract(centred, m);
+                }
+                quant::binarize(centred, q_code);
+                beta = quant::mean_abs(centred);
+            }
+            let query = match (enc.query, &lut) {
+                (QueryMode::Float, Some((kernel, lut))) => ListQuery::Lut { kernel: *kernel, lut },
+                (QueryMode::Float, None) => ListQuery::Float(q_scan),
+                (QueryMode::SignRaw | QueryMode::SignCentred, _) => ListQuery::Bits { code: q_code, beta },
+            };
+
+            let list = list as usize;
+            codes.scan_list(ivf, list, reference_dot, &query, code, collector);
+            scanned += ivf.list_len(list);
+            largest = largest.max(ivf.list_len(list));
+        }
+        // Out of the collector: the best k′ keys, back to (score, id).
+        candidates.clear();
+        candidates.reserve(kprime);
+        candidates.extend(collector.finish(sorted).iter().map(|&key| collect::unkey(key)));
+        let t2 = Instant::now();
+
+        scratch.stats = QueryStats {
+            lists_probed: scratch.probes as u32,
+            codes_scanned: scanned as u32,
+            largest_list: largest as u32,
+            candidates: scratch.candidates.len() as u32,
+            centroid_ns: (t1 - t0).as_nanos() as u64,
+            lut_ns,
+            scan_ns: ((t2 - t1).as_nanos() as u64).saturating_sub(lut_ns),
+            ..QueryStats::default()
+        };
+    }
+
+    /// Stage 3, timed: optional dedup, then re-score `scratch.candidates`
+    /// and write the best `k` to `scratch.hits`. Sets `stats.candidates` (the
+    /// candidates actually reranked), `tier2_reads` and `rerank_ns`.
+    fn rerank_stage(&self, q: &[f32], params: &SearchParams, scratch: &mut Scratch) {
+        let (ivf, codes) = (self.ivf, self.codes);
+        let t = Instant::now();
+        let Scratch { candidates, keys, hits, anchor_dot, touched, row, .. } = scratch;
+
+        if params.dedup {
+            dedup_by_id(candidates);
+            if matches!(params.rerank, Rerank::None) {
+                // No rerank: the answer is the head of the estimate order.
+                candidates.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+            }
+        }
+        let k = params.k.min(candidates.len());
+        hits.clear();
+        hits.reserve(k);
+        keys.clear();
+        keys.reserve(candidates.len());
+
+        let mut tier2_reads = 0;
+        match params.rerank {
+            // Candidates are sorted by estimate (the caller's contract).
+            Rerank::None => hits.extend_from_slice(&candidates[..k]),
+            Rerank::Tier2 => {
+                let kind = codes.params.tier2.expect("these codes were built without tier 2");
+                let bits = codes.params.tier2_bits;
+                // Σ q_i, the query-only half of the decode-free score.
+                let q_sum: f32 = q.iter().sum();
+                for (i, c) in candidates.iter().enumerate() {
+                    // Ask for the record `prefetch` candidates ahead now, so
+                    // that it is in cache when the loop reaches it. Tier 2
+                    // is in id order and the candidates are not, so every
+                    // record is a jump the hardware prefetcher cannot guess.
+                    if params.prefetch > 0 {
+                        // `checked_add`: a huge distance means "none", not a wrapped index.
+                        if let Some(ahead) = i.checked_add(params.prefetch).and_then(|j| candidates.get(j)) {
+                            prefetch_read(codes.tier2_record(ahead.id));
+                            if kind == Tier2Kind::Residual {
+                                prefetch_read(std::slice::from_ref(&ivf.list_of[ahead.id as usize]));
+                            }
+                        }
+                    }
+                    let mut score = quant::tier2_score(q, q_sum, bits, codes.tier2_record(c.id));
+                    if kind == Tier2Kind::Residual {
+                        // The record encodes x − anchor of the vector's own
+                        // list: add ⟨q, anchor⟩ back. Usually the scan has
+                        // computed it (the list was probed); otherwise once
+                        // here. NaN marks "not yet for this query".
+                        let list = ivf.list_of[c.id as usize];
+                        if anchor_dot[list as usize].is_nan() {
+                            anchor_dot[list as usize] = dot(ivf.anchors.row(list as usize), q);
+                            touched.push(list);
+                        }
+                        score += anchor_dot[list as usize];
+                    }
+                    keys.push(collect::key(score, c.id));
+                }
+                tier2_reads = candidates.len();
+                best_into(keys, k, hits);
+            }
+            Rerank::Exact(rows) => {
+                // Candidate ids index straight into `rows`, so it must be the
+                // collection this index was built from.
+                assert_eq!(
+                    (rows.len(), rows.dim()),
+                    (ivf.ids.len(), codes.dim),
+                    "exact rerank: the rows source does not match the index (rows, dim)"
+                );
+                for c in candidates.iter() {
+                    rows.row_into(c.id as usize, row);
+                    // Same argument order as flat::search, so the bits match.
+                    keys.push(collect::key(dot(row, q), c.id));
+                }
+                best_into(keys, k, hits);
+            }
+        }
+        scratch.stats.candidates = scratch.candidates.len() as u32;
+        scratch.stats.tier2_reads = tier2_reads as u32;
+        scratch.stats.rerank_ns = t.elapsed().as_nanos() as u64;
+    }
+}
+
+/// Keep one candidate per id, the one with the highest estimate. Leaves the
+/// candidates sorted by id.
+///
+/// Sort by (id ascending, score descending): equal ids become neighbours
+/// with the best first, and `dedup_by_key` keeps the first of every run.
+/// In place: an unstable sort and a compaction, no allocation.
+pub fn dedup_by_id(candidates: &mut Vec<Hit>) {
+    candidates.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| b.score.total_cmp(&a.score)));
+    candidates.dedup_by_key(|h| h.id);
+}
+
+/// The best `k` of `keys` (`k ≤ keys.len()`), best first, appended to
+/// `hits` as (score, id). Reorders `keys`.
+///
+/// The rerank re-scores every candidate, so there is no threshold to prune
+/// with: write all the scores, select once (O(k′)), sort the k winners.
+fn best_into(keys: &mut [u64], k: usize, hits: &mut Vec<Hit>) {
+    if k == 0 {
+        return;
+    }
+    if k < keys.len() {
+        collect::select_best(keys, k);
+    }
+    keys[..k].sort_unstable_by(|a, b| b.cmp(a));
+    hits.extend(keys[..k].iter().map(|&key| collect::unkey(key)));
+}
+
+/// Hint the CPU to load the cache lines of `data` (for reading, into L1).
+///
+/// A prefetch is only a hint: it cannot fault, reads nothing the program can
+/// observe and changes no result, so it can only move time around. One
+/// instruction per 64 bytes plus one for the last byte (a record does not
+/// start on a line boundary); on a CPU with larger lines (Apple silicon:
+/// 128 bytes) some of them are redundant and cost about nothing.
+#[inline(always)]
+pub fn prefetch_read<T>(data: &[T]) {
+    let bytes = std::mem::size_of_val(data);
+    if bytes == 0 {
+        return;
+    }
+    let start = data.as_ptr().cast::<u8>();
+    // Every address below is inside `data` (offset ≤ bytes − 1).
+    for offset in (0..bytes).step_by(64) {
+        prefetch_line(start.wrapping_add(offset));
+    }
+    prefetch_line(start.wrapping_add(bytes - 1));
+}
+
+/// One prefetch instruction for the cache line that holds `address`.
+#[inline(always)]
+fn prefetch_line(address: *const u8) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `prfm pldl1keep` (prefetch for load, into L1, keep it there)
+    // is a hint instruction: it never raises a fault whatever the address,
+    // writes no register and no memory, and leaves the flags alone, which is
+    // what the three options declare. The intrinsic for it
+    // (`core::arch::aarch64::_prefetch`) is not stable yet, hence one line
+    // of inline assembly.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{address}]", address = in(reg) address, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `PREFETCHT0` is a hint and never faults; SSE is part of the
+    // x86_64 baseline, so the instruction exists on every such CPU.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(address.cast::<i8>());
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = address;
 }
 
 #[cfg(test)]
@@ -1063,16 +1556,16 @@ mod tests {
             (coded.lists_probed, coded.codes_scanned, coded.largest_list),
             (exact.lists_probed, exact.codes_scanned, exact.largest_list)
         );
-        assert_eq!((coded.kprime, coded.tier2_reads), (50, 50));
-        assert_eq!((exact.kprime, exact.tier2_reads, exact.rerank_ns), (0, 0, 0));
+        assert_eq!((coded.candidates, coded.tier2_reads), (50, 50));
+        assert_eq!((exact.candidates, exact.tier2_reads, exact.rerank_ns), (0, 0, 0));
         // No tier-2 reads in the other modes; k′ is raised to k; and k′ is
         // capped by what the probed lists hold.
         codes.search(&ivf, q, 10, 3, 50, &Rerank::None, &mut coded);
-        assert_eq!((coded.kprime, coded.tier2_reads), (50, 0));
+        assert_eq!((coded.candidates, coded.tier2_reads), (50, 0));
         codes.search(&ivf, q, 10, 3, 1, &Rerank::Exact(&base), &mut coded);
-        assert_eq!((coded.kprime, coded.tier2_reads), (10, 0));
+        assert_eq!((coded.candidates, coded.tier2_reads), (10, 0));
         codes.search(&ivf, q, 10, 1, N, &Rerank::Tier2, &mut coded);
-        assert_eq!(coded.kprime, coded.codes_scanned);
+        assert_eq!(coded.candidates, coded.codes_scanned);
         assert_eq!(coded.tier2_reads, coded.codes_scanned);
     }
 
@@ -1265,4 +1758,241 @@ mod tests {
         let ivf = Ivf::build(&base, &IvfParams::new(4, 1.2)).unwrap();
         Codes::encode(&ivf, &base, &CodeParams::new(Encoder::from_name("rabitq").unwrap()));
     }
+    // --- B4: Searcher, Scratch, budget, dedup --------------------------------
+
+    fn bits(hits: &[Hit]) -> Vec<(u32, u32)> {
+        hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+    }
+
+    #[test]
+    fn fixed_budget_probes_the_lists_ivf_route_returns() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        // One scratch for everything: `order` is never reset, and must not
+        // need to be.
+        let mut scratch = Scratch::new(&searcher);
+        for nprobe in [1, 2, 5, NLIST - 1, NLIST, NLIST + 7, 0] {
+            for qi in 0..queries.len() {
+                let q = queries.row(qi);
+                searcher.search(q, &SearchParams::new(Budget::Fixed(nprobe), 50, 10), &mut scratch);
+                let want = ivf.route(q, nprobe);
+                assert_eq!(scratch.probes(), want.iter().map(|&(_, list)| list).collect::<Vec<_>>(), "nprobe {nprobe}");
+                assert_eq!(scratch.best_scores(), want.iter().map(|&(score, _)| score).collect::<Vec<_>>());
+                assert_eq!(scratch.stats.lists_probed as usize, nprobe.clamp(1, NLIST));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reused_scratch_gives_the_answers_of_a_fresh_one() {
+        let (base, queries, ivf) = fixture();
+        for (name, kind) in [("residual", Tier2Kind::Residual), ("rabitq", Tier2Kind::Direct), ("hamming", Tier2Kind::Residual)] {
+            let codes = encode(&ivf, &base, name, kind);
+            let searcher = Searcher::new(&ivf, &codes);
+            let mut reused = Scratch::new(&searcher);
+            // Different budgets, k′, k and rerank modes back to back on one
+            // scratch: nothing of one query may leak into the next (stale
+            // anchor dots, stale tables, a stale threshold, leftover hits).
+            let shapes = [
+                SearchParams::new(Budget::Fixed(3), 80, 10),
+                SearchParams { rerank: Rerank::Exact(&base), ..SearchParams::new(Budget::Fixed(NLIST), N, 25) },
+                SearchParams { rerank: Rerank::None, ..SearchParams::new(Budget::Fixed(1), 40, 40) },
+                SearchParams::new(Budget::Epsilon { eps: 0.1, p_min: 2, p_cap: 9 }, 200, 50),
+                SearchParams { dedup: true, prefetch: 0, ..SearchParams::new(Budget::Fixed(5), 60, 5) },
+            ];
+            for qi in 0..queries.len() {
+                let params = &shapes[qi % shapes.len()];
+                let q = queries.row(qi);
+                let got = bits(searcher.search(q, params, &mut reused));
+                let got_stats = reused.stats;
+                let mut fresh = Scratch::new(&searcher);
+                assert_eq!(got, bits(searcher.search(q, params, &mut fresh)), "{name}, query {qi}");
+                let want = fresh.stats;
+                assert_eq!(
+                    (got_stats.lists_probed, got_stats.codes_scanned, got_stats.largest_list, got_stats.candidates, got_stats.tier2_reads),
+                    (want.lists_probed, want.codes_scanned, want.largest_list, want.candidates, want.tier2_reads)
+                );
+            }
+        }
+    }
+
+    /// `search` skips the candidate sort when a rerank follows. The result
+    /// must be what the staged path (sorted candidates, then rerank) gives.
+    #[test]
+    fn search_equals_scan_then_rerank() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        let mut scratch = Scratch::new(&searcher);
+        let mut st = QueryStats::default();
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            let candidates = codes.scan(&ivf, q, 4, 120, &mut st);
+            for mode in [Rerank::Tier2, Rerank::Exact(&base), Rerank::None] {
+                let want = codes.rerank(&ivf, q, &candidates, 20, &mode, &mut st);
+                let params = SearchParams { rerank: mode, ..SearchParams::new(Budget::Fixed(4), 120, 20) };
+                assert_eq!(bits(searcher.search(q, &params, &mut scratch)), bits(&want));
+                // The candidate *set* is the same either way.
+                let mut got: Vec<_> = bits(scratch.candidates());
+                let mut all = bits(&candidates);
+                got.sort_unstable();
+                all.sort_unstable();
+                assert_eq!(got, all);
+            }
+        }
+    }
+
+    #[test]
+    fn prefetch_distance_changes_no_result() {
+        let (base, queries, ivf) = fixture();
+        for kind in [Tier2Kind::Direct, Tier2Kind::Residual] {
+            let codes = encode(&ivf, &base, "residual", kind);
+            let searcher = Searcher::new(&ivf, &codes);
+            let mut scratch = Scratch::new(&searcher);
+            for qi in 0..queries.len() {
+                let q = queries.row(qi);
+                let base_params = SearchParams::new(Budget::Fixed(4), 150, 30);
+                let off = bits(searcher.search(q, &SearchParams { prefetch: 0, ..base_params }, &mut scratch));
+                for ahead in [1, 8, 149, 150, 10_000, usize::MAX] {
+                    let on = bits(searcher.search(q, &SearchParams { prefetch: ahead, ..base_params }, &mut scratch));
+                    assert_eq!(on, off, "prefetch {ahead}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn epsilon_budget_scans_a_prefix_bounded_by_the_cap() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        let mut scratch = Scratch::new(&searcher);
+        let (p_min, p_cap) = (2, 9);
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            let all = ivf.route(q, NLIST);
+            let mut last = 0;
+            for eps in [0.0f32, 0.02, 0.05, 0.1, 0.3, 1.0, 5.0] {
+                let params = SearchParams::new(Budget::Epsilon { eps, p_min, p_cap }, 100, 10);
+                searcher.search(q, &params, &mut scratch);
+                let p = scratch.probes().len();
+                // Against the definition, from an independent routing.
+                let within = all.iter().filter(|&&(s, _)| s >= all[0].0 - eps).count();
+                assert_eq!(p, within.clamp(p_min, p_cap), "query {qi}, eps {eps}");
+                // The probed lists are the best p, in order.
+                assert_eq!(scratch.probes(), all[..p].iter().map(|&(_, l)| l).collect::<Vec<_>>());
+                // Monotone in ε, and the cap bounds the work.
+                assert!(p >= last);
+                last = p;
+                assert!(scratch.stats.codes_scanned as usize <= p_cap * ivf.stats.capacity);
+                assert_eq!(scratch.stats.lists_probed as usize, p);
+            }
+            // ε beyond every gap is Fixed(p_cap), result and work.
+            let wide = SearchParams::new(Budget::Epsilon { eps: 5.0, p_min, p_cap }, 100, 10);
+            let got = bits(searcher.search(q, &wide, &mut scratch));
+            let codes_scanned = scratch.stats.codes_scanned;
+            let fixed = bits(searcher.search(q, &SearchParams::new(Budget::Fixed(p_cap), 100, 10), &mut scratch));
+            assert_eq!((got, codes_scanned), (fixed, scratch.stats.codes_scanned));
+        }
+    }
+
+    #[test]
+    fn dedup_keeps_the_best_estimate_of_each_id() {
+        let hit = |score: f32, id: u32| Hit { score, id };
+        let mut c = vec![hit(0.5, 7), hit(0.9, 3), hit(0.7, 7), hit(0.1, 3), hit(0.4, 1), hit(0.7, 7)];
+        dedup_by_id(&mut c);
+        assert_eq!(c, vec![hit(0.4, 1), hit(0.9, 3), hit(0.7, 7)]);
+        let mut empty: Vec<Hit> = Vec::new();
+        dedup_by_id(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    /// What boundary replication (T2) will produce: the same vector found in
+    /// two lists, so twice among the candidates, with two different
+    /// estimates. Simulated by doubling a candidate list by hand.
+    #[test]
+    fn rerank_with_dedup_returns_each_vector_once() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        let mut scratch = Scratch::new(&searcher);
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            let unique = searcher.candidates(q, Budget::Fixed(4), 60, &mut scratch).to_vec();
+            // Every candidate a second time, with a slightly worse estimate.
+            let mut doubled = unique.clone();
+            doubled.extend(unique.iter().map(|h| Hit { score: h.score - 0.01, id: h.id }));
+
+            for mode in [Rerank::Tier2, Rerank::Exact(&base), Rerank::None] {
+                let params = SearchParams { rerank: mode, ..SearchParams::new(Budget::Fixed(4), 60, 20) };
+                let want = bits(searcher.rerank(q, &unique, &params, &mut scratch));
+
+                let with = SearchParams { dedup: true, ..params };
+                let got = bits(searcher.rerank(q, &doubled, &with, &mut scratch));
+                assert_eq!(got, want, "query {qi}");
+                assert_eq!(scratch.stats.candidates as usize, unique.len(), "one candidate per id is reranked");
+
+                // Without it, tier-2 and exact reranks return ids twice.
+                if !matches!(mode, Rerank::None) {
+                    let ids: Vec<u32> = searcher.rerank(q, &doubled, &params, &mut scratch).iter().map(|h| h.id).collect();
+                    let distinct: HashSet<u32> = ids.iter().copied().collect();
+                    assert!(distinct.len() < ids.len(), "expected duplicates without dedup");
+                }
+            }
+        }
+    }
+
+    /// Without replication no id repeats, so dedup must change nothing.
+    #[test]
+    fn dedup_is_a_no_op_without_replication() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        let mut scratch = Scratch::new(&searcher);
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            for mode in [Rerank::Tier2, Rerank::Exact(&base), Rerank::None] {
+                let params = SearchParams { rerank: mode, ..SearchParams::new(Budget::Fixed(5), 90, 20) };
+                let plain = bits(searcher.search(q, &params, &mut scratch));
+                let deduped = bits(searcher.search(q, &SearchParams { dedup: true, ..params }, &mut scratch));
+                assert_eq!(deduped, plain);
+                assert_eq!(scratch.stats.candidates, 90);
+            }
+        }
+    }
+
+    #[test]
+    fn searcher_of_uses_the_codes_built_with_the_index() {
+        let (base, queries, _) = fixture();
+        let p = IvfParams { seed: 3, codes: Some(CodeParams::default()), ..IvfParams::new(NLIST, 1.2) };
+        let ivf = Ivf::build(&base, &p).unwrap();
+        let searcher = Searcher::of(&ivf);
+        let mut scratch = Scratch::with_capacity(&searcher, 100, 10);
+        let mut st = QueryStats::default();
+        let q = queries.row(0);
+        let got = bits(searcher.search(q, &SearchParams::new(Budget::Fixed(4), 100, 10), &mut scratch));
+        assert_eq!(got, bits(&ivf.search_coded(q, 10, 4, 100, &Rerank::Tier2, &mut st)));
+    }
+
+    #[test]
+    #[should_panic(expected = "this Scratch was made for another index")]
+    fn a_scratch_of_another_index_is_refused() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let other = Ivf::build(&base, &IvfParams { seed: 3, ..IvfParams::new(NLIST / 2, 1.2) }).unwrap();
+        let other_codes = encode(&other, &base, "residual", Tier2Kind::Residual);
+        let mut scratch = Scratch::new(&Searcher::new(&other, &other_codes));
+        Searcher::new(&ivf, &codes).search(queries.row(0), &SearchParams::new(Budget::Fixed(4), 50, 10), &mut scratch);
+    }
+
+    #[test]
+    #[should_panic(expected = "k must be at least 1")]
+    fn zero_results_is_refused() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        searcher.search(queries.row(0), &SearchParams::new(Budget::Fixed(4), 50, 0), &mut Scratch::new(&searcher));
+    }
+
 }

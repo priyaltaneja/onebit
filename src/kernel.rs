@@ -30,8 +30,9 @@
 //! ([`write_code`]).
 //!
 //! **4. Float stage.** Per block, the 32 u16 sums become scores with two
-//! fused multiply-adds, are compared with the heap's current threshold, and
-//! only the survivors are pushed.
+//! fused multiply-adds, are compared with the current threshold of whatever
+//! collects the candidates (a [`Sink`]: B4's append buffer, or the B3 heap),
+//! and only the survivors are pushed.
 //!
 //! **The correctness ladder.** Each rung is tested against the one before:
 //!
@@ -47,7 +48,7 @@
 //! fused multiply-adds, which is why they can be compared with `==`.
 //!
 //! **NaN never enters.** The survivor test is `score >= threshold`, which is
-//! false for a NaN score, while [`TopK::push`] orders with `total_cmp` and
+//! false for a NaN score, while both sinks order with `total_cmp` and
 //! would keep one. So that the two can never disagree, NaN is ruled out at
 //! the inputs instead: [`LutU8::quantise`] refuses a query whose tables are
 //! not finite, [`Kernel::scan_list`] refuses a non-finite `s_m`, and the
@@ -62,7 +63,7 @@
 //! the feature was detected. Each has its own `// SAFETY:` comment.
 
 use crate::quant;
-use crate::topk::TopK;
+use crate::collect::Sink;
 use half::f16;
 
 // ---------------------------------------------------------------------------
@@ -175,19 +176,29 @@ impl LutF32 {
     /// Build the `dim / 4` tables for query `q` (rotated first if the codes
     /// are): 16 sums of four terms each per table.
     pub fn new(q: &[f32]) -> Self {
-        assert!(!q.is_empty() && q.len() % 8 == 0, "dim must be a positive multiple of 8");
-        let tables = q
-            .chunks_exact(4)
-            .map(|q4| {
-                let mut table = [0f32; 16];
-                for (n, entry) in table.iter_mut().enumerate() {
-                    let term = |b: usize| if (n >> b) & 1 == 1 { q4[b] } else { -q4[b] };
-                    *entry = (term(0) + term(1)) + (term(2) + term(3));
-                }
-                table
-            })
-            .collect();
-        Self { tables }
+        let mut lut = Self::zeroed(q.len());
+        lut.fill(q);
+        lut
+    }
+
+    /// All-zero tables for `dim` dimensions (the tables of the zero query).
+    /// The allocation of a per-worker scratch; [`LutF32::fill`] then
+    /// overwrites it for each query.
+    pub fn zeroed(dim: usize) -> Self {
+        assert!(dim > 0 && dim % 8 == 0, "dim must be a positive multiple of 8");
+        Self { tables: vec![[0f32; 16]; dim / 4] }
+    }
+
+    /// Overwrite the tables with those of query `q`. No allocation; `q` must
+    /// have the dimension the tables were made for.
+    pub fn fill(&mut self, q: &[f32]) {
+        assert_eq!(q.len(), 4 * self.tables.len(), "query has the wrong dimension for these tables");
+        for (table, q4) in self.tables.iter_mut().zip(q.chunks_exact(4)) {
+            for (n, entry) in table.iter_mut().enumerate() {
+                let term = |b: usize| if (n >> b) & 1 == 1 { q4[b] } else { -q4[b] };
+                *entry = (term(0) + term(1)) + (term(2) + term(3));
+            }
+        }
     }
 
     /// The tables, one per nibble position.
@@ -270,9 +281,33 @@ impl LutU8 {
     /// Panics if the query was not finite (NaN, ±∞, or so large that the
     /// tables overflow): a NaN here would become a NaN score for every code.
     pub fn quantise(lut: &LutF32) -> Self {
-        let positions = lut.tables.len();
-        assert!(positions > 0 && positions % 2 == 0, "the kernels need a positive, even number of nibble positions");
+        let mut tables = Self::zeroed(4 * lut.tables.len());
+        tables.requantise(lut);
+        tables
+    }
+
+    /// All-zero tables for `dim` dimensions: `Δ = C = 0`, the tables of the
+    /// zero query, so the invariants hold. The allocation of a per-worker
+    /// scratch; [`LutU8::requantise`] then overwrites it for each query.
+    pub fn zeroed(dim: usize) -> Self {
+        // dim a positive multiple of 8 = a positive, even number of tables.
+        assert!(
+            dim > 0 && dim % 8 == 0,
+            "the kernels need a positive, even number of nibble positions (dim a multiple of 8), got dim {dim}"
+        );
+        let positions = self::positions(dim);
         assert!(positions <= self::positions(MAX_DIM), "the u16 accumulators overflow beyond {MAX_DIM} dimensions");
+        Self { tables: vec![0u8; 16 * positions], delta: 0.0, c: 0.0 }
+    }
+
+    /// [`LutU8::quantise`] into the existing tables: no allocation. `lut`
+    /// must have the dimension these tables were made for.
+    ///
+    /// Panics like `quantise` on a non-finite query, and then leaves `self`
+    /// in an unspecified (but still invariant-respecting) state.
+    pub fn requantise(&mut self, lut: &LutF32) {
+        let positions = lut.tables.len();
+        assert_eq!(16 * positions, self.tables.len(), "f32 and u8 tables disagree on the dimension");
         let low = |t: &[f32; 16]| t.iter().copied().fold(f32::INFINITY, f32::min);
         let high = |t: &[f32; 16]| t.iter().copied().fold(f32::NEG_INFINITY, f32::max);
 
@@ -284,16 +319,17 @@ impl LutU8 {
         let widest = lut.tables.iter().map(|t| high(t) - low(t)).fold(0f32, f32::max);
         let delta = widest / 255.0;
 
-        let mut tables = Vec::with_capacity(16 * positions);
         let mut c = 0f64;
-        for table in &lut.tables {
+        for (bytes, table) in self.tables.chunks_exact_mut(16).zip(&lut.tables) {
             let lo = low(table);
             c += lo as f64;
             // An all-zero query has Δ = 0: every byte is 0 and Δ·acc + C = 0.
             // Otherwise divide by Δ (rather than multiply by 1/Δ, which
             // rounds twice and can land a half-way value on the other side).
             // `as u8` saturates, so 255.0001 still becomes 255.
-            tables.extend(table.iter().map(|&x| if delta > 0.0 { ((x - lo) / delta).round() as u8 } else { 0 }));
+            for (byte, &x) in bytes.iter_mut().zip(table) {
+                *byte = if delta > 0.0 { ((x - lo) / delta).round() as u8 } else { 0 };
+            }
         }
         let c = c as f32;
         // The largest value Δ·acc + C can take. Finite here means finite for
@@ -303,7 +339,7 @@ impl LutU8 {
             delta.is_finite() && c.is_finite() && top.is_finite(),
             "the query is too large for f32 lookup tables (Δ = {delta}, C = {c})"
         );
-        Self { tables, delta, c }
+        (self.delta, self.c) = (delta, c);
     }
 
     /// The bytes of all tables: 16 per nibble position, back to back.
@@ -408,17 +444,20 @@ fn check_list(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32)
 
 /// Scan one list, scalar: score every block and push the survivors.
 ///
-/// **Threshold.** A candidate can only enter the heap if its score is at
-/// least the heap's current worst ([`TopK::threshold`]; equal scores can win
-/// on id). The threshold is read once per block. Pushes inside the block can
-/// only raise it, so the stale value lets through a superset of what the
-/// fresh one would, and `push` itself makes the final decision: nothing that
-/// belongs in the heap is ever dropped here.
+/// **Threshold.** A candidate can only be kept if its score is at least the
+/// sink's threshold ([`Sink::threshold`]; equal scores can win on id). The
+/// threshold is read once per block. Pushes inside the block can only raise
+/// it, so the stale value lets through a superset of what the fresh one
+/// would, and `push` itself makes the final decision: nothing that belongs
+/// in the top `k` is ever dropped here. This holds for the heap
+/// ([`crate::topk::TopK`], whose threshold moves with every push) and for
+/// the append buffer ([`crate::collect::Collector`], whose threshold moves
+/// only when the buffer is compacted).
 ///
 /// **Padding.** Slots at or beyond the list length are cleared from the mask
 /// (`valid`) before anything is pushed, so a padded slot's score and its
 /// (non-existent) id are never read.
-fn scan_list_scalar(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut TopK) {
+fn scan_list_scalar<S: Sink>(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut S) {
     let mut pad = [f16::ZERO; BLOCK];
     let mut scores = [0f32; BLOCK];
     for (b, block) in blocks.chunks_exact(lut.block_bytes()).enumerate() {
@@ -447,7 +486,7 @@ fn low_bits(n: usize) -> u32 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{BLOCK, LutU8, block_alpha};
-    use crate::topk::TopK;
+    use crate::collect::Sink;
     use half::f16;
     use std::arch::aarch64::*;
 
@@ -535,7 +574,7 @@ mod neon {
     /// Scan one list: see [`super::scan_list_scalar`], which this mirrors
     /// line for line. The only difference is the shape of the survivor mask.
     #[target_feature(enable = "neon,fp16")]
-    pub(super) fn scan_list(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut TopK) {
+    pub(super) fn scan_list<S: Sink>(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut S) {
         let mut pad = [f16::ZERO; BLOCK];
         let mut scores = [0f32; BLOCK];
         for (b, block) in blocks.chunks_exact(lut.block_bytes()).enumerate() {
@@ -581,7 +620,7 @@ mod neon {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::{BLOCK, LutU8, block_alpha, low_bits};
-    use crate::topk::TopK;
+    use crate::collect::Sink;
     use half::f16;
     use std::arch::x86_64::*;
 
@@ -666,7 +705,7 @@ mod avx2 {
 
     /// Scan one list: [`super::scan_list_scalar`] with the AVX2 block scorer.
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub(super) fn scan_list(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut TopK) {
+    pub(super) fn scan_list<S: Sink>(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut S) {
         let mut pad = [f16::ZERO; BLOCK];
         let mut scores = [0f32; BLOCK];
         for (b, block) in blocks.chunks_exact(lut.block_bytes()).enumerate() {
@@ -782,7 +821,7 @@ impl Kernel {
     ///
     /// Panics if `s_m` is not finite. The scales must be finite too (the
     /// encoder's guarantee; checked here in debug builds only).
-    pub fn scan_list(self, lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut TopK) {
+    pub fn scan_list<S: Sink>(self, lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, top: &mut S) {
         check_list(lut, blocks, scales, ids, s_m);
         match self.0 {
             Imp::Scalar => scan_list_scalar(lut, blocks, scales, ids, s_m, top),
@@ -802,7 +841,7 @@ impl Kernel {
 mod tests {
     use super::*;
     use crate::ivf::SplitMix64;
-    use crate::topk::Hit;
+    use crate::topk::{Hit, TopK};
     use proptest::prelude::*;
 
     const DIM: usize = 256;
@@ -1332,6 +1371,46 @@ mod tests {
                     kernel.scan_list(&lut, blocks, scales, ids, *s_m, &mut top);
                 }
                 assert_eq!(bits(&top.into_sorted()), want, "{} with k = {k}", kernel.name());
+            }
+        }
+    }
+
+    /// B4: the append buffer behind the same mask. Its threshold is staler
+    /// than the heap's (it moves only at a compaction, possibly in the
+    /// middle of a block), and the result must still be the heap's, bit for
+    /// bit, ties included.
+    #[test]
+    fn the_append_buffer_collects_what_the_heap_does() {
+        use crate::collect::{Collector, unkey};
+        let mut rng = SplitMix64::new(9);
+        let q = random_query(DIM, &mut rng);
+        let lut = LutU8::new(&q);
+        let patterns = random_codes(7, CODE, &mut rng);
+        let lists: Vec<(Vec<u8>, Vec<f16>, Vec<u32>, f32)> = (0..20u32)
+            .map(|l| {
+                let n = 33 + 29 * l as usize;
+                // Half the lists are a few repeated codes with one scale
+                // (exact ties in bulk), half are random.
+                let codes: Vec<u8> = if l % 2 == 0 {
+                    (0..n).flat_map(|_| patterns.chunks_exact(CODE).nth((rng.next_u64() % 7) as usize).unwrap().to_vec()).collect()
+                } else {
+                    random_codes(n, CODE, &mut rng)
+                };
+                let scales = if l % 2 == 0 { vec![f16::from_f32(0.05); n] } else { random_scales(n, &mut rng) };
+                let ids = (0..n as u32).map(|i| (19 - l) * 10_000 + i).collect();
+                (pack_blocks(&codes, CODE), scales, ids, 0.1 * (l % 3) as f32)
+            })
+            .collect();
+        for k in [1usize, 7, 64, 500, 100_000] {
+            for kernel in Kernel::available() {
+                let mut heap = TopK::new(k);
+                let mut buffer = Collector::with_capacity(k);
+                for (blocks, scales, ids, s_m) in &lists {
+                    kernel.scan_list(&lut, blocks, scales, ids, *s_m, &mut heap);
+                    kernel.scan_list(&lut, blocks, scales, ids, *s_m, &mut buffer);
+                }
+                let got: Vec<Hit> = buffer.finish(true).iter().map(|&key| unkey(key)).collect();
+                assert_eq!(bits(&got), bits(&heap.into_sorted()), "{} with k = {k}", kernel.name());
             }
         }
     }

@@ -522,11 +522,14 @@ struct Slot {
     centroid_ns: AtomicU64,
     lut_ns: AtomicU64,
     scan_ns: AtomicU64,
+    rerank_ns: AtomicU64,
     worker: AtomicU32,
     n_results: AtomicU32,
     lists_probed: AtomicU32,
     codes_scanned: AtomicU32,
     largest_list: AtomicU32,
+    candidates: AtomicU32,
+    tier2_reads: AtomicU32,
     dropped: AtomicBool,
 }
 
@@ -631,9 +634,12 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
         slot.lists_probed.store(work.lists_probed, Ordering::Relaxed);
         slot.codes_scanned.store(work.codes_scanned, Ordering::Relaxed);
         slot.largest_list.store(work.largest_list, Ordering::Relaxed);
+        slot.candidates.store(work.candidates, Ordering::Relaxed);
+        slot.tier2_reads.store(work.tier2_reads, Ordering::Relaxed);
         slot.centroid_ns.store(work.centroid_ns, Ordering::Relaxed);
         slot.lut_ns.store(work.lut_ns, Ordering::Relaxed);
         slot.scan_ns.store(work.scan_ns, Ordering::Relaxed);
+        slot.rerank_ns.store(work.rerank_ns, Ordering::Relaxed);
 
         if plan.mode == Mode::Burst {
             // Round bookkeeping. Every worker publishes its t_done *before*
@@ -796,9 +802,12 @@ pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -
                     lists_probed: s.lists_probed.load(Ordering::Relaxed),
                     codes_scanned: s.codes_scanned.load(Ordering::Relaxed),
                     largest_list: s.largest_list.load(Ordering::Relaxed),
+                    candidates: s.candidates.load(Ordering::Relaxed),
+                    tier2_reads: s.tier2_reads.load(Ordering::Relaxed),
                     centroid_ns: s.centroid_ns.load(Ordering::Relaxed),
                     lut_ns: s.lut_ns.load(Ordering::Relaxed),
                     scan_ns: s.scan_ns.load(Ordering::Relaxed),
+                    rerank_ns: s.rerank_ns.load(Ordering::Relaxed),
                 },
             }
         })
@@ -877,7 +886,7 @@ pub fn saturate<E: Engine>(engine: &E, queries: &Matrix, cfg: &RunCfg, dur: Dura
 
 pub const CSV_HEADER: &str = "task,task_id,round_idx,pos,query_idx,worker,warmup,dropped,\
 t_intended_ns,t_enqueue_ns,t_dequeue_ns,t_done_ns,think_before_ns,n_results,\
-lists_probed,codes_scanned,largest_list,centroid_ns,scan_ns,lut_ns";
+lists_probed,codes_scanned,largest_list,centroid_ns,scan_ns,lut_ns,candidates,tier2_reads,rerank_ns";
 
 /// One CSV row per sub-query. `task` is the run-unique task instance;
 /// `task_id` is the id from tasks.jsonl (instances repeat it when the task
@@ -891,7 +900,7 @@ pub fn write_csv<W: Write>(w: &mut W, plan: &Plan, tasks: &[Task], records: &[Re
         let id: String = id.chars().map(|ch| if matches!(ch, ',' | '"' | '\n' | '\r') { '_' } else { ch }).collect();
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             qp.task,
             id,
             qp.round_idx,
@@ -911,7 +920,10 @@ pub fn write_csv<W: Write>(w: &mut W, plan: &Plan, tasks: &[Task], records: &[Re
             r.work.largest_list,
             r.work.centroid_ns,
             r.work.scan_ns,
-            r.work.lut_ns
+            r.work.lut_ns,
+            r.work.candidates,
+            r.work.tier2_reads,
+            r.work.rerank_ns
         )?;
     }
     Ok(())

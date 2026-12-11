@@ -15,14 +15,21 @@
 //! cargo run --release --bin load -- --engine ivf --data data/dbpedia100k --dims 256 \
 //!     --nlist 100 --slack 1.2 --nprobe 16 --workers 3 --mode burst --width 8 \
 //!     --rho 0.5 --duration 10 --out results/load/ivf_w8
+//!
+//! # the real pipeline (B4): kernel scan, 6-bit tier-2 rerank, no allocation per query
+//! cargo run --release --bin load -- --engine coded --data data/dbpedia100k --dims 256 \
+//!     --nlist 100 --slack 1.2 --nprobe 64 --kprime 500 --tier2-bits 6 --workers 3 \
+//!     --mode burst --width 8 --rho 0.5 --duration 10 --out results/load/coded_w8
 //! ```
 //!
 //! Options (defaults in brackets):
 //!
 //! ```text
-//! engine    --engine null|flat|ivf [null]   --null-us U [100]   --k K [50]
-//!           --data DIR  --dims D|full [full]         (flat, ivf: DIR/base.fvecs, DIR/queries.fvecs)
-//!           --nlist N [100]  --slack S [1.2]  --nprobe P [16]     (ivf)
+//! engine    --engine null|flat|ivf|coded [null]   --null-us U [100]   --k K [50]
+//!           --data DIR  --dims D|full [full]         (flat, ivf, coded: DIR/base.fvecs, DIR/queries.fvecs)
+//!           --nlist N [100]  --slack S [1.2]  --nprobe P [16]     (ivf, coded)
+//!           --kprime K' [500]  --tier2-bits 4|5|6|8 [4]           (coded)
+//!           --eps E  [--p-min P [1]]  [--p-cap P [nlist]]         (coded: the ε-rule instead of --nprobe)
 //!           --nq N [1000]                             (null: size of the dummy query set)
 //! workload  --tasks-file tasks.jsonl                  ({task_id, source, rounds: [[query_idx…]…]})
 //!           or synthetic: --width W [1]  --rounds R [1]   (query indices uniform at random)
@@ -41,10 +48,12 @@
 //! `--rate` and `--rho` are in **sub-queries per second**. Tasks arrive at
 //! that rate divided by the mean number of sub-queries per task.
 
-use onebit::engine::{Engine, FlatEngine, IvfEngine, NullEngine};
+use onebit::budget::Budget;
+use onebit::engine::{CodedEngine, Engine, FlatEngine, IvfEngine, NullEngine};
 use onebit::io::{self, Matrix};
 use onebit::ivf::{Ivf, IvfParams};
 use onebit::loadgen::{self, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Think};
+use onebit::search::{CodeParams, SearchParams, Searcher};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
@@ -391,7 +400,7 @@ fn main() -> std::io::Result<()> {
         return drive(&NullEngine::new(service), &queries, &args);
     }
 
-    let dir = PathBuf::from(args.str("data").unwrap_or_else(|| die("--data DIR is required for flat and ivf")));
+    let dir = PathBuf::from(args.str("data").unwrap_or_else(|| die("--data DIR is required for flat, ivf and coded")));
     let mut base = io::read_fvecs(dir.join("base.fvecs"))?;
     let mut queries = io::read_fvecs(dir.join("queries.fvecs"))?;
     // Matryoshka truncation, same convention as the bench binary.
@@ -409,6 +418,24 @@ fn main() -> std::io::Result<()> {
             let ivf = Ivf::build(&base, &params).unwrap_or_else(|e| die(&format!("ivf build failed: {e}")));
             drive(&IvfEngine { ivf: &ivf, nprobe: args.or("nprobe", 16) }, &queries, &args)
         }
-        other => die(&format!("unknown engine '{other}' (null, flat, ivf)")),
+        "coded" => {
+            let nlist: usize = args.or("nlist", 100);
+            let code_params = CodeParams { tier2_bits: args.or("tier2-bits", 4u8), ..CodeParams::default() };
+            // The coded path never reads the f32 rows: do not keep a copy.
+            let params =
+                IvfParams { store_rows: false, codes: Some(code_params), ..IvfParams::new(nlist, args.or("slack", 1.2f64)) };
+            let ivf = Ivf::build(&base, &params).unwrap_or_else(|e| die(&format!("ivf build failed: {e}")));
+            let budget = match args.str("eps") {
+                Some(eps) => Budget::Epsilon {
+                    eps: eps.parse().unwrap_or_else(|_| die("--eps must be a number")),
+                    p_min: args.or("p-min", 1),
+                    p_cap: args.or("p-cap", nlist),
+                },
+                None => Budget::Fixed(args.or("nprobe", 16)),
+            };
+            let params = SearchParams::new(budget, args.or("kprime", 500), args.or("k", 50));
+            drive(&CodedEngine { searcher: Searcher::of(&ivf), params }, &queries, &args)
+        }
+        other => die(&format!("unknown engine '{other}' (null, flat, ivf, coded)")),
     }
 }

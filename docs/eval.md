@@ -130,6 +130,7 @@ pub trait Engine: Sync {
 
 - `NullEngine` busy-spins for a fixed time (100 µs by default). Whatever tail it shows under load belongs to the harness and the machine, not to any index. No engine result below that floor means anything.
 - `FlatEngine` and `IvfEngine` are thin adapters over `flat::search` and `Ivf::search`. `WorkRecord` carries the same fields as the index's `QueryStats` (lists probed, codes scanned, largest list, stage times) into each CSV row, so a slow query can later be attributed to queue wait or to large work.
+- `CodedEngine` (B4) is the real pipeline: `Searcher::search` with a per-worker `Scratch`, no allocation per query (`--engine coded`, with `--nprobe` or `--eps/--p-min/--p-cap`, `--kprime`, `--tier2-bits`). It fills every `WorkRecord` field; the CSV gained three last columns, `candidates` (the realised count handed to the rerank), `tier2_reads` and `rerank_ns`. The two reference adapters above still allocate per query.
 
 ## 9. How to run everything
 

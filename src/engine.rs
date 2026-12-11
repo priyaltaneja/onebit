@@ -10,20 +10,26 @@
 //!   scheduler noise), i.e. the floor below which no engine result means
 //!   anything.
 //! - [`FlatEngine`]: exact search, a slow engine with near-constant work.
-//! - [`IvfEngine`]: the B1 index at a fixed `nprobe`.
-//! - later: the full onebit pipeline and FAISS through a C shim (P2).
+//! - [`IvfEngine`]: the B1 index at a fixed `nprobe` (exact rows inside the
+//!   probed lists).
+//! - [`CodedEngine`]: the real pipeline (B4): route, budget, tier-1 kernel
+//!   scan, tier-2 rerank, through [`Searcher`] and its [`Scratch`].
+//! - later: FAISS through a C shim (P2).
 //!
 //! **Contract.** `search` is called by one worker at a time *per scratch*:
 //! the engine itself is shared (`Sync`), every worker owns one `Scratch`
 //! created once before the run starts. An engine that needs per-query
 //! temporary memory should keep it in the scratch so the timed path does not
-//! allocate. (The B1 adapters below still allocate inside `flat::search` /
-//! `Ivf::search`; that goes away with B4's `Scratch`. The harness itself never
-//! allocates in the timed path.)
+//! allocate. [`CodedEngine`] does: its queries allocate nothing
+//! (`tests/zero_alloc.rs`). The two reference adapters, [`FlatEngine`] and
+//! [`IvfEngine`], still allocate their heap and result vector per query
+//! inside `flat::search` / `Ivf::search`. The harness itself never allocates
+//! in the timed path.
 
 use crate::flat;
 use crate::io::Matrix;
 use crate::ivf::{Ivf, QueryStats};
+use crate::search::{Rerank, Scratch, SearchParams, Searcher, Tier2Kind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -38,13 +44,22 @@ pub struct WorkRecord {
     pub codes_scanned: u32,
     /// Size of the largest list this query probed.
     pub largest_list: u32,
+    /// Candidates actually handed to the rerank stage: the requested `k′`,
+    /// or fewer when the probed lists hold fewer (0 for engines without a
+    /// rerank).
+    pub candidates: u32,
+    /// Tier-2 records read by the rerank.
+    pub tier2_reads: u32,
     /// Time to score centroids and choose lists.
     pub centroid_ns: u64,
-    /// Time to build the per-query lookup tables of the tier-1 kernel (0 for
-    /// engines that build none). Not included in `scan_ns`.
+    /// Time to build the per-query lookup tables of the tier-1 kernel and
+    /// nothing else (0 for engines that build none). Not included in
+    /// `scan_ns`; the anchor dots are in `scan_ns`, not here.
     pub lut_ns: u64,
     /// Time to scan the chosen lists.
     pub scan_ns: u64,
+    /// Time to rerank the candidates (0 for engines without a rerank).
+    pub rerank_ns: u64,
 }
 
 impl From<QueryStats> for WorkRecord {
@@ -53,9 +68,12 @@ impl From<QueryStats> for WorkRecord {
             lists_probed: s.lists_probed,
             codes_scanned: s.codes_scanned,
             largest_list: s.largest_list,
+            candidates: s.candidates,
+            tier2_reads: s.tier2_reads,
             centroid_ns: s.centroid_ns,
             lut_ns: s.lut_ns,
             scan_ns: s.scan_ns,
+            rerank_ns: s.rerank_ns,
         }
     }
 }
@@ -168,9 +186,8 @@ impl Engine for FlatEngine<'_> {
             lists_probed: 1,
             codes_scanned: self.base.len() as u32,
             largest_list: self.base.len() as u32,
-            centroid_ns: 0,
-            lut_ns: 0,
             scan_ns: t.elapsed().as_nanos() as u64,
+            ..WorkRecord::default()
         };
         hits.len()
     }
@@ -207,10 +224,58 @@ impl Engine for IvfEngine<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// CodedEngine
+// ---------------------------------------------------------------------------
+
+/// The coded pipeline of [`crate::search`]: what onebit actually serves.
+/// An adapter only: every decision is in `params`, every buffer in the
+/// worker's [`Scratch`], all the logic in [`Searcher::search`].
+pub struct CodedEngine<'a> {
+    pub searcher: Searcher<'a>,
+    /// Budget, `k′`, rerank mode. Its `k` sizes the scratch; the `k` of each
+    /// query is the one the load generator passes to [`Engine::search`].
+    pub params: SearchParams<'a>,
+}
+
+impl Engine for CodedEngine<'_> {
+    type Scratch = Scratch;
+
+    fn describe(&self) -> String {
+        let (ivf, codes) = (self.searcher.ivf(), self.searcher.codes());
+        let rerank = match (&self.params.rerank, codes.params.tier2) {
+            (Rerank::Tier2, Some(Tier2Kind::Direct)) => format!("{}bit-direct", codes.params.tier2_bits),
+            (Rerank::Tier2, Some(Tier2Kind::Residual)) => format!("{}bit-residual", codes.params.tier2_bits),
+            (Rerank::Tier2, None) => "tier2-missing".to_string(),
+            (Rerank::Exact(_), _) => "exact".to_string(),
+            (Rerank::None, _) => "none".to_string(),
+        };
+        format!(
+            "coded(nlist={},dim={},budget={:?},kprime={},rerank={rerank})",
+            ivf.nlist, ivf.dim, self.params.budget, self.params.kprime
+        )
+    }
+
+    /// Sized for `params`, so a worker's first query allocates nothing
+    /// either (as long as the harness asks for `k ≤ params.k`).
+    fn new_scratch(&self) -> Scratch {
+        Scratch::with_capacity(&self.searcher, self.params.kprime, self.params.k)
+    }
+
+    fn search(&self, q: &[f32], k: usize, scratch: &mut Scratch, rec: &mut WorkRecord) -> usize {
+        let params = SearchParams { k, ..self.params };
+        let n = std::hint::black_box(self.searcher.search(q, &params, scratch)).len();
+        *rec = WorkRecord::from(scratch.stats);
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::Budget;
     use crate::ivf::IvfParams;
+    use crate::search::CodeParams;
 
     /// Deterministic unit vectors, good enough to build a tiny index.
     fn toy_matrix(n: usize, dim: usize, seed: u64) -> Matrix {
@@ -289,5 +354,38 @@ mod tests {
             (rec.lists_probed, rec.codes_scanned, rec.largest_list),
             (want.lists_probed, want.codes_scanned, want.largest_list)
         );
+    }
+
+    #[test]
+    fn coded_engine_is_the_searcher_and_fills_every_work_field() {
+        let base = toy_matrix(600, 16, 3);
+        let queries = toy_matrix(5, 16, 4);
+        let ivf = Ivf::build(&base, &IvfParams { codes: Some(CodeParams::default()), ..IvfParams::new(8, 1.2) })
+            .expect("build");
+        let searcher = Searcher::of(&ivf);
+        let params = SearchParams::new(Budget::Fixed(3), 40, 5);
+        let e = CodedEngine { searcher, params };
+        assert_eq!(e.describe(), "coded(nlist=8,dim=16,budget=Fixed(3),kprime=40,rerank=4bit-residual)");
+
+        let mut scratch = e.new_scratch();
+        let mut reference = Scratch::new(&searcher);
+        let mut rec = WorkRecord::default();
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            // The harness's k (7) overrides the engine's own (5).
+            assert_eq!(e.search(q, 7, &mut scratch, &mut rec), 7);
+            let want = searcher.search(q, &SearchParams { k: 7, ..params }, &mut reference).to_vec();
+            assert_eq!(scratch.hits(), want);
+            // Work counters are deterministic; stage times are not.
+            let st = reference.stats;
+            assert_eq!(
+                (rec.lists_probed, rec.codes_scanned, rec.largest_list, rec.candidates, rec.tier2_reads),
+                (st.lists_probed, st.codes_scanned, st.largest_list, st.candidates, st.tier2_reads)
+            );
+            assert_eq!((rec.lists_probed, rec.candidates, rec.tier2_reads), (3, 40, 40));
+            assert!(rec.centroid_ns > 0 && rec.lut_ns > 0 && rec.scan_ns > 0 && rec.rerank_ns > 0);
+        }
+        let none = CodedEngine { searcher, params: SearchParams { rerank: Rerank::None, ..params } };
+        assert!(none.describe().ends_with("rerank=none)"));
     }
 }

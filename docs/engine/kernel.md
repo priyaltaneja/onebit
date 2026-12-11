@@ -356,13 +356,15 @@ Units: G codes/s/core. For scale, the f32 estimator on row-major codes (rung 1) 
 
 **What the heap costs.** In the nprobe-32-shaped L2 scan the heap takes the rate from 0.50 to 0.20: more time goes to `TopK` than to scoring. The end-to-end timings say the same: going from nprobe 16 to 64 adds about 2 ns per extra code (the kernel's rate), on top of roughly 90 µs that does not scale with the codes scanned, mostly the first few thousand pushes while the heap fills and the threshold is still loose. `TopK::push` was changed to overwrite the worst hit in place (one sift instead of a pop and a push), which is safe and a little faster, but the heap is now the largest item in a short scan. That is B4's "partial sort" work, not kernel work.
 
+**Update (B4).** Done: the scan now appends survivors to a buffer and selects the best k′ when it fills (`src/collect.rs`, [search.md](search.md) §5). On the same workload the scan went from 0.17–0.20 to 0.36 G codes/s and the collector's share of a 32,768-code scan from about 120 µs to about 25 µs. `Kernel::scan_list` is generic over a `Sink` so that the heap and the buffer can be measured through the same loop; `kernelbench` reports both.
+
 ## 15. What is not done
 
 - **AVX2 is untested: it has never run** (section 9). First execution is planned for the Linux machine in P2.
 - **The 0.5 G codes/s exit is not established** (section 14): the kernel alone is at the line, the scan with its heap is at 0.20.
 - **The clock is assumed**, so cycles per code are nominal (section 14).
 - **No hardware prefetch hints and no 64-byte alignment** of the blocks. The DRAM numbers suggest the hardware prefetcher keeps up with a sequential scan; alignment was not measured.
-- **Allocation.** `LutU8::new` allocates its two small vectors per query, and `scan` still allocates the heap and scratch buffers. The per-worker `Scratch` is B4.
+- **Allocation.** Fixed in B4: the tables are rebuilt in place (`LutF32::fill`, `LutU8::requantise`) inside a per-worker `Scratch`, and the query path makes no allocator call ([search.md](search.md) §2). `LutU8::new` still exists for tests and tools and allocates.
 - **The f16 → f32 conversion on aarch64 needs `fp16`** (ARMv8.2). Every Apple silicon chip and every recent server ARM core has it; on a CPU without it the scalar kernel is used.
 - **Scalar u8 is not tuned.** It is a reference: 64 dependent table reads per code, about ten times slower than NEON.
 
@@ -402,7 +404,7 @@ A per-code threshold would put a data-dependent load and compare inside the SIMD
 Compute. The kernel streams about 16 GB/s of codes from DRAM; the same core reads the same memory at 57 GB/s when it does no work on it, and the kernel is as fast from DRAM as from L2.
 
 **What would you try next to make it faster?**
-First measure properly (quiet machine, cycle counter) to see why it is at half the instruction-count ceiling. Then the heap: collect survivors into a buffer and select, instead of pushing one by one. On x86 with AVX-512, `VPSHUFB` handles four positions per register.
+First measure properly (quiet machine, cycle counter) to see why it is at half the instruction-count ceiling. Then the heap: collect survivors into a buffer and select, instead of pushing one by one (done in B4, [search.md](search.md) §5). On x86 with AVX-512, `VPSHUFB` handles four positions per register.
 
 **Why is building the tables not a problem?**
 It is 3,072 additions (64 tables × 16 entries × 3) and 1,024 divide-and-round steps, about 1.4 µs, once per query, against 100–200 µs of scan.

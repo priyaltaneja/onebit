@@ -3,7 +3,8 @@
 //! Layout (see PLAN.md for the day-by-day build order):
 //! - [`io`]      — [`io::Matrix`] (f32 in RAM), [`io::F16Matrix`] (mmap'd f16 file), the
 //!   [`io::Rows`] trait over both, and `.fvecs` / `.ivecs` readers/writers.
-//! - [`topk`]    — bounded top-k heap shared by every index.
+//! - [`topk`]    — bounded top-k heap: exact search, the exact-rows IVF path, and the oracle
+//!   the collector is tested against.
 //! - [`flat`]    — exact brute-force search. Ground truth and the correctness oracle.
 //! - [`metrics`] — recall@k and latency percentiles.
 //! - [`ivf`]     — balanced spherical k-means + CSR inverted file index (B1).
@@ -11,11 +12,16 @@
 //! - [`loadgen`] — open-loop load generator core: schedules, FIFO server, records (E1).
 //! - [`quant`]   — 1-bit sign codes, the α′ estimator, ablation encoders, RaBitQ rotation,
 //!   4-bit tier-2 records (B2). Pure per-vector maths.
-//! - [`search`]  — tier-1 / tier-2 storage for an IVF partition and the coded query path:
-//!   route → tier-1 scan → rerank (B2).
+//! - [`search`]  — tier-1 / tier-2 storage for an IVF partition (B2) and the allocation-free
+//!   query pipeline over it: `Searcher`, `Scratch`, route → budget → scan → rerank (B4).
+//! - [`budget`]  — how many lists a query scans: fixed nprobe or the ε-rule, with a hard cap (B4).
+//! - [`collect`] — the tier-1 candidate collector: an append buffer with a cached threshold,
+//!   exact top-k′ without a heap (B4).
 //! - [`kernel`]  — the tier-1 scan kernel: 32-code transposed blocks, u8 lookup tables,
 //!   scalar / NEON / AVX2 block scorers with a float + threshold stage (B3).
 
+pub mod budget;
+pub mod collect;
 pub mod engine;
 pub mod flat;
 pub mod io;

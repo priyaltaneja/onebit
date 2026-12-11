@@ -6,12 +6,13 @@
 //!   cargo run --release --bin bench -- data/dbpedia100k ivf <NLIST> [DIMS] [SLACK]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfk <NLIST> [DIMS] [SLACK]
+//!   cargo run --release --bin bench -- data/dbpedia100k ivfs <NLIST> [DIMS] [SLACK]
 //!
 //! Expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
 //!
 //! - DIMS: Matryoshka-truncate base and queries to DIMS and renormalise.
 //!   Omitted, `full`, or equal to the stored dimension = no truncation.
-//! - SLACK (ivf, ivfq, ivfk): capacity slack, default 1.2; `inf` = unconstrained.
+//! - SLACK (ivf, ivfq, ivfk, ivfs): capacity slack, default 1.2; `inf` = unconstrained.
 //! - ENCODERS (ivfq): `all` (default) or a comma-separated list of the preset
 //!   names in `quant::Encoder::PRESETS`, e.g. `residual,rabitq`.
 //!
@@ -25,6 +26,13 @@
 //! the default encoder: the scalar f32 estimator and the u8 lookup-table
 //! kernel. Recall after the tier-2 rerank must agree within 0.5 points; see
 //! `bench_ivfk`. It needs the same-dimension truth file too.
+//!
+//! **The `ivfs` arm (B4)** runs the real query pipeline
+//! (`Searcher::search` with one reused `Scratch`: no allocation per query)
+//! and reports recall, robustness, work and the stage split over a grid of
+//! nprobe × k′ for 4-bit and 6-bit tier 2, the fixed budget against the
+//! ε-rule at matched mean work, and the rerank with and without prefetch;
+//! see `bench_ivfs`. It needs the same-dimension truth file too.
 //!
 //! **Same work for every index.** Both arms fetch the top `K` = 50 per query,
 //! so their QPS columns are comparable; recall@10 is read off the first 10 of
@@ -54,11 +62,12 @@
 //! not latency under load. The open-loop load generator (E1) is separate, to
 //! avoid coordinated omission.
 
+use onebit::budget::Budget;
 use onebit::io::{self, Matrix};
 use onebit::ivf::{Ivf, IvfParams, QueryStats};
 use onebit::quant::{self, Encoder};
 use onebit::kernel::{Kernel, LutU8};
-use onebit::search::{CodeParams, Codes, Rerank, Tier1Scan, Tier2Kind};
+use onebit::search::{CodeParams, Codes, Rerank, Scratch, SearchParams, Searcher, Tier1Scan, Tier2Kind};
 use onebit::topk::Hit;
 use onebit::{flat, metrics};
 use std::collections::HashMap;
@@ -67,7 +76,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]";
+const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfs <NLIST> [DIMS] [SLACK]";
 
 /// Hits fetched per query by every index.
 const K: usize = 50;
@@ -787,6 +796,398 @@ fn bench_ivfk(base: &Matrix, queries: &Matrix, gt_same: &[Vec<u32>], nlist: usiz
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// B4: the full pipeline
+// ---------------------------------------------------------------------------
+
+/// Grid of the `ivfs` sweep (nprobe values at or above nlist collapse to
+/// nlist).
+const S_NPROBES: [usize; 7] = [8, 16, 24, 32, 48, 64, 100];
+const S_KPRIMES: [usize; 7] = [200, 300, 500, 750, 1000, 1500, 2000];
+/// Tier-2 widths compared (both residual).
+const S_BITS: [u8; 2] = [4, 6];
+/// B4's exit line: recall@50 against the same-dimension truth.
+const S_TARGET: f64 = 0.95;
+/// "Robustness-0.9@50": the share of queries whose own recall@50 is at
+/// least this.
+const S_ROBUST: f64 = 0.9;
+/// Fixed probe counts the ε-rule is matched against, and the k′ used there.
+const S_MATCH_NPROBES: [usize; 5] = [8, 16, 32, 48, 64];
+const S_MATCH_KPRIME: usize = 500;
+/// Alternating passes per setting in the prefetch comparison.
+const S_PREFETCH_PASSES: usize = 7;
+
+/// Everything measured in one pass over the query set with one parameter
+/// set. All buffers are allocated before the pass: the timed region holds
+/// the search call and nothing else.
+struct PipelineRun {
+    /// Recall@10 and recall@50 of every query (warm-up included).
+    r10: Vec<f64>,
+    r50: Vec<f64>,
+    /// The record of every query.
+    stats: Vec<QueryStats>,
+    /// Latency of the timed queries (`warmup..`).
+    lat: Vec<Duration>,
+    warmup: usize,
+}
+
+impl PipelineRun {
+    fn mean_r10(&self) -> f64 {
+        mean(&self.r10)
+    }
+
+    fn mean_r50(&self) -> f64 {
+        mean(&self.r50)
+    }
+
+    /// Share of queries with recall@50 ≥ `S_ROBUST`.
+    fn robustness(&self) -> f64 {
+        self.r50.iter().filter(|&&r| r >= S_ROBUST).count() as f64 / self.r50.len() as f64
+    }
+
+    /// Mean recall@50 of the worst 1% of queries (at least one query).
+    fn worst_1pct(&self) -> f64 {
+        let mut r = self.r50.clone();
+        r.sort_by(f64::total_cmp);
+        let n = r.len().div_ceil(100);
+        mean(&r[..n])
+    }
+
+    /// (mean, p50, p99) of codes scanned, nearest-rank percentiles.
+    fn codes(&self) -> (f64, u32, u32) {
+        let mut c: Vec<u32> = self.stats.iter().map(|s| s.codes_scanned).collect();
+        c.sort_unstable();
+        let rank = |p: f64| c[((p * c.len() as f64).ceil() as usize).clamp(1, c.len()) - 1];
+        (c.iter().map(|&x| x as f64).sum::<f64>() / c.len() as f64, rank(0.50), rank(0.99))
+    }
+
+    fn mean_lists(&self) -> f64 {
+        self.stats.iter().map(|s| s.lists_probed as f64).sum::<f64>() / self.stats.len() as f64
+    }
+
+    /// Mean stage times over the timed queries, in µs:
+    /// (centroids, lookup table, scan, rerank).
+    fn stages_us(&self) -> [f64; 4] {
+        let timed = &self.stats[self.warmup..];
+        let avg = |f: fn(&QueryStats) -> u64| timed.iter().map(|s| f(s) as f64).sum::<f64>() / timed.len() as f64 / 1e3;
+        [avg(|s| s.centroid_ns), avg(|s| s.lut_ns), avg(|s| s.scan_ns), avg(|s| s.rerank_ns)]
+    }
+
+    /// (QPS, mean ms, p50 ms, p99 ms) over the timed queries.
+    fn latency(&self) -> (f64, f64, f64, f64) {
+        let total: Duration = self.lat.iter().sum();
+        let s = metrics::summarize(self.lat.clone());
+        (self.lat.len() as f64 / total.as_secs_f64(), ms(s.mean), ms(s.p50), ms(s.p99))
+    }
+}
+
+/// One pass over all queries through `Searcher::search`. The first `WARMUP`
+/// queries are run but not timed.
+fn run_pipeline(
+    searcher: &Searcher,
+    queries: &Matrix,
+    gt: &[Vec<u32>],
+    params: &SearchParams,
+    scratch: &mut Scratch,
+) -> PipelineRun {
+    let nq = queries.len();
+    let warmup = WARMUP.min(nq / 2);
+    let mut run = PipelineRun {
+        r10: Vec::with_capacity(nq),
+        r50: Vec::with_capacity(nq),
+        stats: Vec::with_capacity(nq),
+        lat: Vec::with_capacity(nq - warmup),
+        warmup,
+    };
+    let mut ids = [0u32; K];
+    for qi in 0..nq {
+        let q = queries.row(qi);
+        let t = Instant::now();
+        let hits = std::hint::black_box(searcher.search(q, params, scratch));
+        let elapsed = t.elapsed();
+        // Everything below is bookkeeping, outside the timed region.
+        let n = hits.len();
+        for (slot, h) in ids.iter_mut().zip(hits) {
+            *slot = h.id;
+        }
+        if qi >= warmup {
+            run.lat.push(elapsed);
+        }
+        run.stats.push(scratch.stats);
+        run.r10.push(metrics::recall_at_k(&ids[..n], &gt[qi], 10));
+        run.r50.push(metrics::recall_at_k(&ids[..n], &gt[qi], K));
+    }
+    run
+}
+
+/// Mean codes scanned over the query set under `budget`, from routing alone
+/// (no scan): `routed[q]` is every list of query `q` as (centroid score,
+/// list length), best first.
+fn mean_codes(routed: &[Vec<(f32, usize)>], scores: &[Vec<f32>], budget: Budget) -> f64 {
+    let nlist = routed[0].len();
+    let cap = budget.cap(nlist);
+    let total: usize = routed
+        .iter()
+        .zip(scores)
+        .map(|(lists, s)| lists[..budget.probes(&s[..cap])].iter().map(|&(_, len)| len).sum::<usize>())
+        .sum();
+    total as f64 / routed.len() as f64
+}
+
+/// The smallest ε (to bisection accuracy) for which the ε-rule with these
+/// clamps scans at least `target` codes per query on average, or `None` if
+/// even ε = 4 (every list within the cap) scans fewer. Mean codes is a
+/// non-decreasing step function of ε, so bisection applies.
+fn match_epsilon(routed: &[Vec<(f32, usize)>], scores: &[Vec<f32>], p_min: usize, p_cap: usize, target: f64) -> Option<f32> {
+    let at = |eps: f32| mean_codes(routed, scores, Budget::Epsilon { eps, p_min, p_cap });
+    // Centroids and queries are unit vectors: no two scores differ by more than 2.
+    let (mut lo, mut hi) = (0f32, 4f32);
+    if at(hi) < target {
+        return None;
+    }
+    if at(lo) >= target {
+        return Some(lo);
+    }
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if at(mid) >= target { hi = mid } else { lo = mid }
+    }
+    Some(hi)
+}
+
+/// B4 (PLAN §5 row B4): the allocation-free pipeline end to end, on one
+/// partition, the default tier-1 encoder and residual tier 2.
+///
+/// 0. **Free check.** `nprobe = nlist`, `k′ = N`, exact rerank is exact
+///    search, so its recall@50 against the truth must be exactly 1. That
+///    exercises the collector at its largest and ties the truth file to the
+///    data.
+/// 1. **Grid.** nprobe × k′ for 4-bit and 6-bit tier 2: recall@10 and @50,
+///    Robustness-0.9@50, worst-1% recall, codes scanned, QPS, p50, p99 and
+///    the mean stage split. Then, per width, the cheapest configuration
+///    that reaches recall@50 ≥ 0.95 (or the statement that none does).
+/// 2. **Fixed vs ε-rule** at matched mean codes scanned. ε is *fitted* on
+///    the even-numbered queries (bisection on their routing alone) and every
+///    rule is then *evaluated* on the odd-numbered queries, so the reported
+///    numbers are out of sample and the mean codes match only approximately.
+/// 3. **Prefetch** on and off, alternating passes, at one configuration.
+///
+/// Recall and work are deterministic. Times are one thread, closed loop,
+/// and only as quiet as the machine was.
+fn bench_ivfs(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, slack: f64) -> std::io::Result<()> {
+    let ivf = match Ivf::build(base, &IvfParams { store_rows: false, ..IvfParams::new(nlist, slack) }) {
+        Ok(ivf) => ivf,
+        Err(e) => {
+            eprintln!("ivf build failed: {e}");
+            std::process::exit(2);
+        }
+    };
+    println!("{}", ivf.stats);
+    let sha = git_sha();
+    let nq = queries.len();
+    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    let tiers: Vec<(u8, Codes)> = S_BITS
+        .iter()
+        .map(|&bits| (bits, Codes::encode(&ivf, base, &CodeParams { tier2_bits: bits, ..CodeParams::default() })))
+        .collect();
+    let scan_name = match tiers[0].1.tier1_scan {
+        Tier1Scan::Kernel(k) => k.name(),
+        Tier1Scan::Estimator => "f32 estimator",
+    };
+    println!(
+        "default encoder, residual tier 2 ({} / {} B per record), tier-1 scan: {scan_name}; hot {} B/vector",
+        tiers[0].1.tier2_bytes,
+        tiers[1].1.tier2_bytes,
+        tiers[0].1.hot_bytes_per_vector()
+    );
+
+    // ---- 0. Free check ------------------------------------------------------
+    {
+        let searcher = Searcher::new(&ivf, &tiers[0].1);
+        let mut scratch = Scratch::new(&searcher);
+        let params = SearchParams { rerank: Rerank::Exact(base), ..SearchParams::new(Budget::Fixed(nlist), base.len(), K) };
+        let run = run_pipeline(&searcher, queries, gt, &params, &mut scratch);
+        assert!(
+            run.mean_r50() == 1.0,
+            "nprobe = nlist, k' = N, exact rerank gave recall@{K} = {}, expected exactly 1: \
+             wrong truth file, or the pipeline lost a candidate",
+            run.mean_r50()
+        );
+        println!("check: nprobe = nlist, k' = N, exact rerank reproduces the {}-d truth exactly (recall@{K} = 1)", base.dim);
+    }
+
+    // ---- 1. Grid --------------------------------------------------------------
+    let mut nprobes: Vec<usize> = S_NPROBES.iter().map(|&p| p.min(nlist)).collect();
+    nprobes.dedup();
+    println!("\n== 1. fixed nprobe x k': recall vs {}-d truth, {nq} queries, k = {K} ==", base.dim);
+    println!(
+        "{:>5} {:>6} {:>5} | {:>6} {:>6} {:>6} {:>7} | {:>7} | {:>8} {:>7} {:>7} | {:>5} {:>4} {:>6} {:>6}",
+        "tier2", "nprobe", "k'", "r@10", "r@50", "rob.9", "worst1%", "codes", "QPS/core", "p50 ms", "p99 ms", "cent", "lut", "scan", "rerank"
+    );
+    // Per width: every grid point as (nprobe, k′, recall@50, mean codes, mean ms).
+    let mut grid: Vec<Vec<(usize, usize, f64, f64, f64)>> = vec![Vec::new(); tiers.len()];
+    for (t, (bits, codes)) in tiers.iter().enumerate() {
+        let searcher = Searcher::new(&ivf, codes);
+        let mut scratch = Scratch::with_capacity(&searcher, *S_KPRIMES.last().unwrap(), K);
+        for &nprobe in &nprobes {
+            for kprime in S_KPRIMES {
+                let params = SearchParams::new(Budget::Fixed(nprobe), kprime, K);
+                let run = run_pipeline(&searcher, queries, gt, &params, &mut scratch);
+                let (r10, r50, rob, worst) = (run.mean_r10(), run.mean_r50(), run.robustness(), run.worst_1pct());
+                let (codes_mean, codes_p50, codes_p99) = run.codes();
+                let (qps, mean_ms, p50, p99) = run.latency();
+                let [cent, lut, scan, rerank] = run.stages_us();
+                println!(
+                    "{:>5} {nprobe:>6} {kprime:>5} | {r10:>6.4} {r50:>6.4} {rob:>6.3} {worst:>7.3} | {codes_mean:>7.0} | {qps:>8.0} {p50:>7.3} {p99:>7.3} | {cent:>5.1} {lut:>4.1} {scan:>6.1} {rerank:>6.1}",
+                    format!("{bits}-bit")
+                );
+                append_result(&format!(
+                    concat!(
+                        r#"{{"index":"ivfs","sweep":"grid","encoder":"residual","scan":"{}","tier2":"residual","tier2_bits":{},"n":{},"dim":{},"queries":{},"queries_timed":{},"k":{},"nlist":{},"slack":{},"#,
+                        r#""budget":"fixed","nprobe":{},"kprime":{},"recall_at_10":{:.5},"recall_at_50":{:.5},"robustness_0.9_at_50":{:.4},"worst_1pct_recall_at_50":{:.4},"#,
+                        r#""codes_scanned_mean":{:.1},"codes_scanned_p50":{},"codes_scanned_p99":{},"qps_per_core":{:.1},"mean_ms":{:.4},"p50_ms":{:.4},"p99_ms":{:.4},"#,
+                        r#""centroid_us_mean":{:.2},"lut_us_mean":{:.2},"scan_us_mean":{:.2},"rerank_us_mean":{:.2},"git":"{}"}}"#
+                    ),
+                    scan_name, bits, base.len(), base.dim, nq, run.lat.len(), K, nlist, slack_json,
+                    nprobe, kprime, r10, r50, rob, worst,
+                    codes_mean, codes_p50, codes_p99, qps, mean_ms, p50, p99,
+                    cent, lut, scan, rerank, sha
+                ))?;
+                grid[t].push((nprobe, kprime, r50, codes_mean, mean_ms));
+            }
+        }
+    }
+
+    println!("\n== B4 exit: recall@{K} >= {S_TARGET} vs {}-d truth ==", base.dim);
+    for (t, (bits, _)) in tiers.iter().enumerate() {
+        let passing: Vec<_> = grid[t].iter().filter(|g| g.2 >= S_TARGET).collect();
+        let best = grid[t].iter().max_by(|a, b| a.2.total_cmp(&b.2)).expect("grid is not empty");
+        if passing.is_empty() {
+            println!(
+                "{bits}-bit: NO configuration of the grid passes. Best: recall@{K} = {:.4} at nprobe {}, k' {}",
+                best.2, best.0, best.1
+            );
+            continue;
+        }
+        // Deterministic: fewest codes scanned, then fewest tier-2 reads.
+        let least_work =
+            passing.iter().min_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.1.cmp(&b.1))).expect("non-empty");
+        // Measured: lowest mean service time in this run (provisional).
+        let fastest = passing.iter().min_by(|a, b| a.4.total_cmp(&b.4)).expect("non-empty");
+        println!(
+            "{bits}-bit: PASS in {} of {} grid points. Least work: nprobe {}, k' {} (recall {:.4}, {:.0} codes, {:.3} ms mean). \
+             Fastest measured: nprobe {}, k' {} (recall {:.4}, {:.0} codes, {:.3} ms mean). Best recall {:.4} at nprobe {}, k' {}",
+            passing.len(), grid[t].len(),
+            least_work.0, least_work.1, least_work.2, least_work.3, least_work.4,
+            fastest.0, fastest.1, fastest.2, fastest.3, fastest.4,
+            best.2, best.0, best.1
+        );
+    }
+
+    // ---- 2. Fixed vs ε-rule at matched mean codes ---------------------------------
+    let (match_bits, match_codes) = tiers.last().expect("two tiers");
+    let searcher = Searcher::new(&ivf, match_codes);
+    let mut scratch = Scratch::with_capacity(&searcher, S_MATCH_KPRIME, K);
+    // Fit on the even-numbered queries, evaluate on the odd-numbered ones:
+    // an ε tuned on the queries it is scored on would flatter the rule.
+    // Routing of every fit query: all lists, best first, with their lengths.
+    let routed: Vec<Vec<(f32, usize)>> = (0..nq)
+        .step_by(2)
+        .map(|qi| ivf.route(queries.row(qi), nlist).into_iter().map(|(s, l)| (s, ivf.list_len(l as usize))).collect())
+        .collect();
+    let scores: Vec<Vec<f32>> = routed.iter().map(|r| r.iter().map(|&(s, _)| s).collect()).collect();
+    let held_out: Vec<usize> = (1..nq).step_by(2).collect();
+    let eval_queries =
+        Matrix::new(queries.dim, held_out.iter().flat_map(|&qi| queries.row(qi).iter().copied()).collect());
+    let eval_gt: Vec<Vec<u32>> = held_out.iter().map(|&qi| gt[qi].clone()).collect();
+    println!(
+        "\n== 2. fixed vs epsilon-rule at matched mean codes scanned ({match_bits}-bit tier 2, k' = {S_MATCH_KPRIME}) ==\n\
+         eps is fitted on the {} even-numbered queries: the smallest value whose mean codes reach the fixed\n\
+         budget's there (bisection on routing only). Every row is measured on the {} odd-numbered queries.\n\
+         'capped' = p_min nprobe/2, p_cap 2*nprobe; 'free' = p_min 1, p_cap nlist.",
+        routed.len(),
+        held_out.len()
+    );
+    println!(
+        "{:<26} {:>8} | {:>6} {:>8} {:>7} {:>7} {:>8} | {:>6} {:>6} {:>7} | {:>7}",
+        "budget", "eps", "lists", "codes", "p50", "p99", "p99/p50", "r@50", "rob.9", "worst1%", "mean ms"
+    );
+    for nprobe in S_MATCH_NPROBES.into_iter().filter(|&p| p < nlist) {
+        let fixed = Budget::Fixed(nprobe);
+        let target = mean_codes(&routed, &scores, fixed);
+        let mut rules: Vec<(String, Budget)> = vec![(format!("fixed nprobe {nprobe}"), fixed)];
+        for (label, p_min, p_cap) in [("capped", (nprobe / 2).max(1), (2 * nprobe).min(nlist)), ("free", 1, nlist)] {
+            match match_epsilon(&routed, &scores, p_min, p_cap, target) {
+                Some(eps) => rules.push((format!("eps {label} [{p_min},{p_cap}]"), Budget::Epsilon { eps, p_min, p_cap })),
+                None => println!("eps {label} [{p_min},{p_cap}]: cannot reach {target:.0} mean codes"),
+            }
+        }
+        for (label, budget) in rules {
+            let params = SearchParams::new(budget, S_MATCH_KPRIME, K);
+            let run = run_pipeline(&searcher, &eval_queries, &eval_gt, &params, &mut scratch);
+            let (codes_mean, codes_p50, codes_p99) = run.codes();
+            let (r50, rob, worst) = (run.mean_r50(), run.robustness(), run.worst_1pct());
+            let (_, mean_ms, _, _) = run.latency();
+            let eps = match budget {
+                Budget::Epsilon { eps, .. } => format!("{eps:.5}"),
+                Budget::Fixed(_) => "-".to_string(),
+            };
+            let ratio = codes_p99 as f64 / codes_p50 as f64;
+            println!(
+                "{label:<26} {eps:>8} | {:>6.2} {codes_mean:>8.0} {codes_p50:>7} {codes_p99:>7} {ratio:>8.2} | {r50:>6.4} {rob:>6.3} {worst:>7.3} | {mean_ms:>7.3}",
+                run.mean_lists()
+            );
+            let (kind, eps_json, p_min, p_cap) = match budget {
+                Budget::Fixed(p) => ("fixed", "null".to_string(), p, p),
+                Budget::Epsilon { eps, p_min, p_cap } => ("epsilon", format!("{eps}"), p_min, p_cap),
+            };
+            append_result(&format!(
+                concat!(
+                    r#"{{"index":"ivfs","sweep":"budget","eps_fit":"even queries","evaluated_on":"odd queries","tier2_bits":{},"n":{},"dim":{},"queries":{},"k":{},"nlist":{},"slack":{},"kprime":{},"#,
+                    r#""budget":"{}","matched_nprobe":{},"eps":{},"p_min":{},"p_cap":{},"lists_probed_mean":{:.3},"#,
+                    r#""codes_scanned_mean":{:.1},"codes_scanned_p50":{},"codes_scanned_p99":{},"codes_p99_over_p50":{:.4},"#,
+                    r#""recall_at_50":{:.5},"robustness_0.9_at_50":{:.4},"worst_1pct_recall_at_50":{:.4},"mean_ms":{:.4},"git":"{}"}}"#
+                ),
+                match_bits, base.len(), base.dim, held_out.len(), K, nlist, slack_json, S_MATCH_KPRIME,
+                kind, nprobe, eps_json, p_min, p_cap, run.mean_lists(),
+                codes_mean, codes_p50, codes_p99, ratio, r50, rob, worst, mean_ms, sha
+            ))?;
+        }
+    }
+
+    // ---- 3. Prefetch on / off -----------------------------------------------------
+    let nprobe = 64.min(nlist);
+    println!(
+        "\n== 3. tier-2 prefetch ({match_bits}-bit, {} B records, {:.1} MB of tier 2; nprobe {nprobe}, k' = {S_MATCH_KPRIME}) ==",
+        match_codes.tier2_bytes,
+        match_codes.tier2.len() as f64 / 1e6
+    );
+    let settings = [0usize, 4, 8, 16];
+    let mut rerank_us: Vec<Vec<f64>> = vec![Vec::new(); settings.len()];
+    let mut reference: Option<f64> = None;
+    for _ in 0..S_PREFETCH_PASSES {
+        // Alternating, so a clock step or a noisy neighbour hits all settings alike.
+        for (i, &ahead) in settings.iter().enumerate() {
+            let params = SearchParams { prefetch: ahead, ..SearchParams::new(Budget::Fixed(nprobe), S_MATCH_KPRIME, K) };
+            let run = run_pipeline(&searcher, queries, gt, &params, &mut scratch);
+            rerank_us[i].push(run.stages_us()[3]);
+            // A hint cannot change an answer.
+            assert_eq!(*reference.get_or_insert(run.mean_r50()), run.mean_r50(), "prefetch changed the results");
+        }
+    }
+    println!("{:>6} | {:>22} {:>10}   ({S_PREFETCH_PASSES} alternating passes of {nq} queries)", "ahead", "rerank us, median pass", "best pass");
+    for (i, &ahead) in settings.iter().enumerate() {
+        rerank_us[i].sort_by(f64::total_cmp);
+        let (median, best) = (rerank_us[i][S_PREFETCH_PASSES / 2], rerank_us[i][0]);
+        println!("{ahead:>6} | {median:>22.1} {best:>10.1}");
+        append_result(&format!(
+            r#"{{"index":"ivfs","sweep":"prefetch","tier2_bits":{match_bits},"n":{},"dim":{},"queries":{nq},"nlist":{nlist},"nprobe":{nprobe},"kprime":{S_MATCH_KPRIME},"prefetch_ahead":{ahead},"rerank_us_median_pass":{median:.2},"rerank_us_best_pass":{best:.2},"passes":{S_PREFETCH_PASSES},"git":"{sha}"}}"#,
+            base.len(), base.dim
+        ))?;
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -806,7 +1207,7 @@ fn main() -> std::io::Result<()> {
             let (base, queries) = maybe_truncate(args.get(3), base, queries);
             bench_flat(&base, &queries, &gt)
         }
-        arm @ ("ivf" | "ivfq" | "ivfk") => {
+        arm @ ("ivf" | "ivfq" | "ivfk" | "ivfs") => {
             let Some(nlist) = args.get(3).and_then(|s| s.parse::<usize>().ok()) else {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -841,13 +1242,16 @@ fn main() -> std::io::Result<()> {
                 return bench_ivf(&base, &queries, &gt, gt_same.as_deref(), nlist, slack);
             }
 
-            // ivfq, ivfk: every number they report is against the same-dimension truth.
+            // ivfq, ivfk, ivfs: every number they report is against the same-dimension truth.
             let Some(gt_same) = gt_same else {
                 eprintln!("{arm} needs the same-dimension truth file (see the header of bench.rs)");
                 std::process::exit(2);
             };
             if arm == "ivfk" {
                 return bench_ivfk(&base, &queries, &gt_same, nlist, slack);
+            }
+            if arm == "ivfs" {
+                return bench_ivfs(&base, &queries, &gt_same, nlist, slack);
             }
             let encoders: Vec<(&str, &str, Encoder)> = match args.get(6).map(String::as_str) {
                 None | Some("all") => Encoder::PRESETS.to_vec(),
@@ -865,7 +1269,7 @@ fn main() -> std::io::Result<()> {
             bench_ivfq(&base, &queries, &gt, &gt_same, nlist, slack, &encoders)
         }
         other => {
-            eprintln!("unknown index '{other}' (implemented: flat, ivf, ivfq, ivfk)\n{USAGE}");
+            eprintln!("unknown index '{other}' (implemented: flat, ivf, ivfq, ivfk, ivfs)\n{USAGE}");
             std::process::exit(2);
         }
     }
