@@ -1,4 +1,4 @@
-# Agent workloads (E2, part 1): sources, calibration, overlap
+# Agent workloads (E2): sources, calibration, overlap
 
 This explains the files under `data/workloads/` and the scripts that make them:
 `fetch_workloads.py`, `drg.py`, `embed_queries.py`, `knn_workload.py`,
@@ -11,10 +11,9 @@ constructions (LLM-decomposed questions and kNN clusters), each with a shuffled
 control, and one statistic, probed-list overlap, says how much each source
 would let an engine share work inside a round.**
 
-Status on 2026-12-11: sources 1, 3 and 4 are built. Source 2 (decomposed
-sub-queries) is set up and smoke-tested on 5 questions; the full run waits for
-the base embedding to release the GPU. All overlap numbers are provisional:
-they use proxy centroids, not the engine's.
+Status on 2026-12-11: all four sources are built. The decomposition ran in
+full (§5), overlap is measured on the engine's own centroids (§6), and the
+T4 gate (§6): **not met on pairwise Jaccard, but passes on the shared-scan fraction PLAN §5 adopted on 2026-12-11**; to be re-measured at the B5 operating nprobe (256).
 
 ## 1. Files, and how a run pairs tasks with queries
 
@@ -31,7 +30,7 @@ means nothing without that matrix, and there are three:
 |---|---|---|---|
 | `load` | `data/msmarco/emb/queries/load.{256,768}.f16` | 100,000 | `load.ids`: MS MARCO train qid per line |
 | `drg` | `data/workloads/drg/queries.{256,768}.f16` | 246,812 | `drg/queries.txt`: distinct query text per line |
-| `subq` | `data/workloads/subq/queries.{256,768}.f16` | grows with the decomposition | `subq/queries.txt` (local only) |
+| `subq` | `data/workloads/subq/queries.{256,768}.f16` | 28,273 | `subq/queries.txt` (local only) |
 
 `data/workloads/manifest.json` (copied to `results/workloads/manifest.json`)
 lists every tasks file with its query set, and counts. `workload_manifest.py`
@@ -43,8 +42,9 @@ writes it and fails if any index is out of range.
 | `drg/tasks.samesec.jsonl` | drg | 95,994 | 345,113 | 1.16 mean; see §3 |
 | `knn/{mix,rep,spec,expl}.w{4,8,16,32}.tasks.jsonl` | load | 12,000 each (16 files) | 12,000 × w | w, one round |
 | `shuffled/{mix,rep,spec,expl}.w{4,8,16,32}.tasks.jsonl` | load | 12,000 each (16 files) | 12,000 × w | w, one round |
-| `subq/{trecrag,bcp}.w{4,8,16}.tasks.jsonl` | subq | 3 and 2 (smoke test only) | | w, one round |
-| `shuffled/subq-{trecrag,bcp}.w{4,8,16}.tasks.jsonl` | subq | 3 and 2 (smoke test only) | | w, one round |
+| `subq/trecrag.w{4,8,16}.tasks.jsonl` | subq | 105 each | 420 / 840 / 1,680 | w, one round |
+| `subq/bcp.w{4,8,16}.tasks.jsonl` | subq | 300 each | 1,200 / 2,400 / 4,800 | w, one round |
+| `shuffled/subq-{trecrag,bcp}.w{4,8,16}.tasks.jsonl` | subq | 105 and 300 each | as above | w, one round |
 | `subq/bcp-traj.qwen3-embed-8b.gpt5.tasks.jsonl` | subq | 830 | 18,046 | 1.01 (21.6 rounds per task) |
 
 The query embeddings use the same model, prefix, pooling and 256-d recipe as
@@ -279,7 +279,7 @@ into rounds of w. Same queries, same multiplicities, same w, same task count;
 only round membership changes. `shuffled/subq-*.tasks.jsonl` is the same
 control for source 2, which is the pairing PLAN §4.1 names.
 
-## 5. Source 2, parallel sub-query sets (set up; full run pending)
+## 5. Source 2, parallel sub-query sets
 
 **What.** A research question is decomposed by a language model into w search
 queries meant to be issued together; one question is one single-round task.
@@ -296,7 +296,9 @@ width effects and overlap-gated decisions.
   `https://trec-rag.github.io/assets/jsonl/trec_rag_2025_queries.jsonl`. Long
   multi-facet information needs (mean 329 characters) written for MS MARCO
   v2.1, so they are in-domain for this corpus family.
-- **BrowseComp-Plus**: 830 questions (`Tevatron/browsecomp-plus`, MIT). Only
+- **BrowseComp-Plus**: 300 of the 830 questions (`Tevatron/browsecomp-plus`,
+  MIT), drawn uniformly without replacement (`--sample 300`, seed 0; the ids
+  are in `subq/browsecomp_plus/sample.ids`, and `build` keeps only those). Only
   the `query_id` and `query` columns are read, by HTTP range requests against
   the 2.8 GB parquet, and de-obfuscated with the key the dataset card
   publishes. Its corpus is not MS MARCO: these questions are out of domain
@@ -310,23 +312,57 @@ than w distinct strings is retried up to twice at temperature 0.7 with seed
 http://127.0.0.1:8080/v1` sends the same messages to a local llama.cpp
 `llama-server`; the script refuses non-local URLs.
 
-**Smoke test** (2026-12-11, 3 TREC topics and 2 BrowseComp-Plus questions,
-w = 4, 8, 16): all 15 decompositions returned exactly w distinct queries on
-the first attempt. One TREC example at w = 4, for a narrative about what makes
-up a community: *"definition of community in scientific research"*,
-*"grassroots organizations and community boundaries"*, *"community
-preparedness and disaster response"*, *"civilized community vs. societal
-development"*. With the GPU shared with the base embedding it took 3.6 / 6.2 /
-9.4 s per TREC topic and 5.5 / 9.4 / 18.1 s per BrowseComp-Plus question at
-w = 4 / 8 / 16. At those rates the full run is about 35 minutes for TREC RAG
-and about 7.5 hours for BrowseComp-Plus; it should be faster on an idle GPU
-(not measured), and `--limit` caps the question count.
+**Full run** (2026-12-11, idle GPU, CPU shared with index builds;
+`results/workloads/decompose_stats.json`):
 
-The sets are small (105 and 830 tasks per width), so a load run cycles through
+| Set | Questions | w | OK | Failed | Needed a retry | Sub-queries | Time | s per question |
+|---|---|---|---|---|---|---|---|---|
+| TREC RAG 2025 | 105 of 105 | 4 | 105 | 0 | 0 | 420 | 2.2 min | 1.3 |
+| | | 8 | 105 | 0 | 0 | 840 | 4.6 min | 2.7 |
+| | | 16 | 105 | 0 | 0 | 1,680 | 7.3 min | 4.3 |
+| BrowseComp-Plus | 300 of 830 | 4 | 300 | 0 | 0 | 1,200 | 10.6 min | 2.1 |
+| | | 8 | 300 | 0 | 0 | 2,400 | 17.2 min | 3.5 |
+| | | 16 | 300 | 0 | 5 (6 extra calls) | 4,800 | 33.7 min | 6.8 |
+
+Every one of the 1,215 decompositions is exactly w distinct, non-empty
+strings (`decompose.py stats` asserts it). The only retries are 5
+BrowseComp-Plus questions at w = 16 whose greedy answer held fewer than 16
+distinct strings; 4 succeeded on the second attempt and 1 on the third.
+Nothing failed. Decomposition took 14 minutes for TREC RAG and 62 minutes for
+BrowseComp-Plus, 76 minutes in all; embedding the 28,273 rows of the `subq`
+set (10,230 distinct sub-query strings and 18,043 distinct trajectory search strings) took 25 s,
+and their 256-d ground truth 3.1 minutes. The times cover the questions run
+here; 3 TREC topics and 1 sampled BrowseComp-Plus question were already done
+in the smoke test with the same model, prompt and decoding.
+
+Sub-queries average 5.2 to 6.8 words. One TREC example at w = 4, for a
+narrative about what makes up a community: *"definition of community in
+scientific research"*, *"grassroots organizations and community boundaries"*,
+*"community preparedness and disaster response"*, *"civilized community vs.
+societal development"*.
+
+**How similar are the members of a round?** Mean pairwise cosine (arctic
+256-d) inside a round, and the 10th / 50th / 90th percentile of pairs:
+
+| Set | w = 4 | w = 8 | w = 16 |
+|---|---|---|---|
+| TREC RAG | 0.52 (0.37 / 0.51 / 0.67) | 0.53 (0.38 / 0.53 / 0.69) | 0.53 (0.36 / 0.53 / 0.70) |
+| BrowseComp-Plus | 0.41 (0.21 / 0.40 / 0.65) | 0.44 (0.21 / 0.41 / 0.72) | 0.45 (0.21 / 0.42 / 0.75) |
+
+This answers an assumption of §7. A planner's parallel sub-queries sit at the
+level of DRG's *exploration* band (mean 0.54), not at DRG's overall transition
+mean (0.79): the prompt asks for different facets, so there are no
+repetitions and almost no specializations (the 90th percentile of pairs is
+0.67 to 0.75, below the specialization band's lower edge of 0.774). Of the
+kNN variants, `expl` is the one that resembles a decomposed round; `mix`,
+with a third of its siblings exact copies, is far more self-similar than
+anything a single planning step produced here.
+
+The sets are small (105 and 300 tasks per width), so a load run cycles through
 them many times to reach 10k rounds; the bootstrap should resample tasks, and
 the number of distinct tasks bounds what the result can claim.
 
-## 6. The overlap statistic (provisional)
+## 6. The overlap statistic, on the real index
 
 The link from a workload to engine behaviour: **how many of the lists a round
 probes are shared between its members.** For each query the probed lists are
@@ -334,73 +370,152 @@ the `nprobe` centroids with the largest inner product. Per tasks file and
 nprobe ∈ {16, 32, 64}, `overlap.py` reports:
 
 - **jaccard**: mean over rounds of the mean pairwise Jaccard of members' probe
-  sets (rounds with w ≥ 2);
+  sets (rounds with w ≥ 2). It also records the 10th, 50th and 90th percentile
+  over rounds and the share of rounds at or above 0.30;
 - **distinct**: mean over rounds of |union of probe sets| ÷ (w · nprobe). 1.0
   means nothing is shared; 1/w means every member probes the same lists.
-  1 − distinct is the share of list scans a task-batched scan could save;
+  1 − distinct is the share of list visits that a task-batched scan would
+  merge;
 - **next_jaccard**: for multi-round tasks, Jaccard between the probe sets of
   consecutive rounds. For `drg` this is the overlap between consecutive steps,
   which is what a cross-round cache would see.
 
-**The centroids are provisional proxies.** The Rust side cannot dump centroids
-yet, and the base embedding is unfinished. `overlap.py proxy-centroids` runs a
-plain spherical k-means (10 Lloyd iterations, seed 0, nlist 2,200) on 200,000
-passages sampled from the first 99 finished shards (the first 4.95M passages
-of the collection). They are not balanced (largest list is 3× the mean), not
-the engine's, and not trained on the whole corpus. Rerun with real centroids:
-`overlap.py suite --centroids C.fvecs --label <index name>`.
+**Centroids.** `data/index/msmarco_n2200_s1.2_b6/centroids.fvecs`: the
+engine's 2,200 balanced centroids over all 8.84M passages (largest list 1.2×
+the mean). Output: `results/workloads/overlap.msmarco_n2200_s1.2_b6.json`.
+The `_b5` and `_b8` indexes have byte-identical centroids. The earlier proxy
+(plain k-means on a 200k sample) has been removed from `results/`; it was
+close: no number it shared with this table moved by more than 0.006.
 
-Within-round overlap, proxy centroids, nlist 2,200 (`results/workloads/overlap.proxy.json`):
+### Source 2: the decomposed sub-query sets
+
+Mean pairwise Jaccard within a round, ± one standard error over rounds:
+
+| Set | w | Rounds | Jaccard @16 | @32 | @64 | Rounds with Jaccard ≥ 0.30 @16 / @32 / @64 |
+|---|---|---|---|---|---|---|
+| subq-trecrag | 4 | 105 | 0.204 ± 0.010 | 0.219 ± 0.010 | 0.240 ± 0.009 | 18% / 21% / 27% |
+| subq-trecrag | 8 | 105 | 0.218 ± 0.009 | 0.234 ± 0.008 | 0.257 ± 0.007 | 16% / 19% / 26% |
+| subq-trecrag | 16 | 105 | 0.210 ± 0.008 | 0.229 ± 0.007 | 0.253 ± 0.006 | 13% / 18% / 20% |
+| subq-bcp | 4 | 300 | 0.192 ± 0.008 | 0.226 ± 0.008 | 0.260 ± 0.008 | 21% / 28% / 32% |
+| subq-bcp | 8 | 300 | 0.210 ± 0.007 | 0.240 ± 0.007 | 0.272 ± 0.007 | 21% / 28% / 35% |
+| subq-bcp | 16 | 300 | 0.215 ± 0.007 | 0.244 ± 0.007 | 0.275 ± 0.007 | 21% / 26% / 34% |
+| shuffled-subq-trecrag | 4 – 16 | 105 | 0.018 – 0.022 | 0.035 – 0.038 | 0.060 – 0.062 | 0% |
+| shuffled-subq-bcp | 4 – 16 | 300 | 0.034 – 0.035 | 0.054 | 0.086 – 0.087 | 0 – 1% |
+
+Share of list visits merged (1 − distinct), with the shuffled control of the
+same queries, width and nprobe in brackets:
+
+| Set | w | @16 | @32 | @64 |
+|---|---|---|---|---|
+| subq-trecrag | 4 | 0.32 (0.05) | 0.34 (0.09) | 0.37 (0.14) |
+| subq-trecrag | 8 | 0.49 (0.12) | 0.52 (0.18) | 0.55 (0.26) |
+| subq-trecrag | 16 | 0.62 (0.20) | 0.65 (0.30) | 0.69 (0.40) |
+| subq-bcp | 4 | 0.30 (0.08) | 0.34 (0.12) | 0.38 (0.18) |
+| subq-bcp | 8 | 0.49 (0.16) | 0.53 (0.23) | 0.57 (0.33) |
+| subq-bcp | 16 | 0.65 (0.27) | 0.69 (0.37) | 0.72 (0.48) |
+
+### T4 gate verdict: superseded (see the update below)
+
+> **Update, 2026-12-11.** PLAN §5 now defines the T4 gate as the **shared-scan fraction** (1 − distinct ÷ (w·nprobe)) ≥ 25% at w = 8 on the decomposed rounds, clearly above the shuffled control, measured on the real index at the B5 operating nprobe. On nlist 2200 at nprobe 16 / 32 / 64: trecrag w8 is 0.49 / 0.52 / 0.55 vs shuffled 0.12 / 0.18 / 0.26; bcp w8 is 0.49 / 0.53 / 0.57 vs 0.16 / 0.23 / 0.33. That **passes** the new gate, pending a measurement at nprobe 256. The pairwise-Jaccard analysis below is kept as the original reading. The per-index `overlap.subq.*.json` keys were relabelled: `shuffled-subq-*` = controls, bare `trecrag.wN` / `bcp.wN` = real rounds.
+
+PLAN §7 gates the task-batched scan (T4) on "probed-list overlap ≥ 30% in real
+parallel sub-query sets". Read as this section's overlap statistic, the mean
+pairwise Jaccard of a round's probe sets, **the gate fails in all 18 cells**
+(2 sets × 3 widths × 3 nprobe): the means run from 0.19 to 0.28, and the
+highest, BrowseComp-Plus at w = 16 and nprobe 64, is 0.275 ± 0.007, more than
+three standard errors below 0.30. Between 13% and 35% of rounds reach 0.30;
+the median round is at 0.15 to 0.25. T4 stays unbuilt.
+
+What qualifies the verdict:
+
+- **The other reading of "overlap" passes.** The share of list visits that
+  batching would merge (1 − distinct) is 0.30 to 0.32 at w = 4, about 0.5 at
+  w = 8 and 0.62 to 0.72 at w = 16. It grows with w by construction, because
+  16 probe sets of 16 lists collide even when they are unrelated: the shuffled
+  control merges 5% to 48%. And a merged visit is not a saved scan: each query
+  still scores every code of the shared list against its own lookup table, so
+  the saving is the memory traffic of loading the list once, not the
+  arithmetic. PLAN does not say which statistic the 30% refers to. The
+  pairwise one is used here because it does not depend on w and is the
+  statistic this document defined before the data existed. If T4 is revisited,
+  the case for it is the w ≥ 8 rows of the second table, and it should be
+  argued from a measured cost model, not from this threshold.
+- **The numbers are an upper bound for an in-domain deployment.** These
+  queries are foreign to the corpus to different degrees, and foreign queries
+  crowd into fewer lists: unrelated sub-queries overlap at 0.02 (TREC RAG) and
+  0.034 (BrowseComp-Plus) at nprobe 16, against 0.007 for MS MARCO queries.
+- **It is stable across the n = 2,200 indexes.** With the balance factor at
+  1.05, 1.5 or unconstrained, every cell is within 0.01 of the table
+  (`overlap.subq.msmarco_n2200_s{1.05,1.5,inf}_b6.json`).
+- **It moves with nlist as expected.** With 8,800 lists the Jaccard at nprobe
+  16 to 64 is 0.13 to 0.21, and still only 0.23 to 0.27 at nprobe 256. With
+  880 lists it is 0.22 to 0.27 at nprobe 16 and reaches 0.30 only at nprobe 64
+  (0.29 to 0.35; 5 of 6 cells), which probes 7% of the lists
+  (`overlap.subq.msmarco_n{880,8800}_s1.2_b6.json`).
+- **Scope.** One 4B planner, one prompt that asks for different facets, 105
+  and 300 questions. A planner that issues reformulations of one query in
+  parallel would overlap more; no public trace shows one (§3).
+
+### The other sources
+
+Within-round overlap, same index (`overlap.msmarco_n2200_s1.2_b6.json`):
 
 | Source | w | Jaccard @16 / @32 / @64 | Distinct @16 / @32 / @64 |
 |---|---|---|---|
 | knn-rep | 4 | 0.998 / 0.998 / 0.998 | 0.251 / 0.251 / 0.251 |
 | knn-rep | 32 | 1.000 / 1.000 / 1.000 | 0.031 / 0.031 / 0.031 |
-| knn-mix | 4 | 0.404 / 0.422 / 0.445 | 0.545 / 0.525 / 0.503 |
-| knn-mix | 8 | 0.347 / 0.367 / 0.390 | 0.437 / 0.412 / 0.383 |
-| knn-mix | 16 | 0.315 / 0.336 / 0.360 | 0.357 / 0.325 / 0.291 |
-| knn-mix | 32 | 0.290 / 0.312 / 0.336 | 0.292 / 0.257 / 0.219 |
-| knn-spec | 4 | 0.280 / 0.301 / 0.327 | 0.620 / 0.595 / 0.565 |
-| knn-spec | 8 | 0.239 / 0.261 / 0.287 | 0.509 / 0.474 / 0.436 |
-| knn-spec | 16 | 0.210 / 0.233 / 0.259 | 0.416 / 0.374 / 0.329 |
-| knn-spec | 32 | 0.185 / 0.208 / 0.235 | 0.336 / 0.290 / 0.243 |
-| knn-expl | 4 | 0.175 / 0.200 / 0.230 | 0.721 / 0.686 / 0.648 |
-| knn-expl | 8 | 0.152 / 0.177 / 0.207 | 0.615 / 0.567 / 0.516 |
-| knn-expl | 16 | 0.136 / 0.161 / 0.191 | 0.517 / 0.460 / 0.399 |
-| knn-expl | 32 | 0.123 / 0.148 / 0.178 | 0.427 / 0.363 / 0.297 |
+| knn-mix | 4 | 0.405 / 0.424 / 0.447 | 0.545 / 0.525 / 0.502 |
+| knn-mix | 8 | 0.348 / 0.369 / 0.393 | 0.438 / 0.411 / 0.381 |
+| knn-mix | 16 | 0.316 / 0.339 / 0.363 | 0.357 / 0.325 / 0.290 |
+| knn-mix | 32 | 0.291 / 0.314 / 0.340 | 0.293 / 0.256 / 0.218 |
+| knn-spec | 4 | 0.282 / 0.304 / 0.330 | 0.620 / 0.594 / 0.564 |
+| knn-spec | 8 | 0.241 / 0.264 / 0.290 | 0.508 / 0.473 / 0.434 |
+| knn-spec | 16 | 0.212 / 0.235 / 0.262 | 0.415 / 0.373 / 0.327 |
+| knn-spec | 32 | 0.187 / 0.211 / 0.239 | 0.336 / 0.289 / 0.241 |
+| knn-expl | 4 | 0.176 / 0.203 / 0.233 | 0.721 / 0.685 / 0.646 |
+| knn-expl | 8 | 0.152 / 0.179 / 0.209 | 0.614 / 0.566 / 0.513 |
+| knn-expl | 16 | 0.136 / 0.163 / 0.194 | 0.517 / 0.458 / 0.396 |
+| knn-expl | 32 | 0.123 / 0.150 / 0.181 | 0.427 / 0.361 / 0.295 |
 | shuffled (any variant) | 4 | 0.007 / 0.013 / 0.025 | 0.98 / 0.97 / 0.94 |
-| shuffled (any variant) | 32 | 0.007 / 0.013 / 0.025 | 0.84 / 0.74 / 0.59 |
-| drg-samesec (rounds with w ≥ 2 only) | 1.16 mean | 0.582 / 0.598 / 0.619 | 0.587 / 0.577 / 0.565 |
+| shuffled (any variant) | 32 | 0.007 / 0.013 / 0.025 | 0.85 / 0.74 / 0.59 |
+| drg-samesec (rounds with w ≥ 2 only) | 1.16 mean | 0.582 / 0.602 / 0.621 | 0.587 / 0.575 / 0.564 |
 
-Between consecutive rounds (`next_jaccard` @16 / @32 / @64): `drg` 0.550 /
-0.571 / 0.595; `bcp-traj` 0.255 / 0.288 / 0.325. DRG consecutive steps split
+Between consecutive rounds (`next_jaccard` @16 / @32 / @64): `drg` 0.553 /
+0.575 / 0.597; `bcp-traj` 0.254 / 0.285 / 0.322. DRG consecutive steps split
 by band (100,000 pairs):
 
 | DRG band | Mean cos | Jaccard @16 / @32 / @64 |
 |---|---|---|
-| repetition | 0.992 | 0.902 / 0.907 / 0.914 |
-| specialization | 0.875 | 0.488 / 0.513 / 0.544 |
-| exploration | 0.556 | 0.303 / 0.333 / 0.367 |
+| repetition | 0.992 | 0.901 / 0.908 / 0.914 |
+| specialization | 0.875 | 0.489 / 0.517 / 0.544 |
+| exploration | 0.556 | 0.310 / 0.343 / 0.372 |
 
-Reading these, with the proxy caveat on every number:
+Reading these:
 
 - The shuffled control sits at chance, so in the knn source all overlap is due
   to round membership, as intended.
-- `knn-mix` shares 45–71% of its list scans inside a round (1 − distinct at
-  nprobe 16, w = 4 to 32), and a third of its siblings are exact copies of the
-  seed. That is the headroom
-  a batched scan has on this source, and it is why this source may not be used
-  to decide whether batching is worth building.
-- **Out-of-domain queries inflate overlap.** Random pairs of DRG queries
-  overlap at 0.018 @16 and BrowseComp-Plus trajectory queries at 0.041,
-  against 0.007 for MS MARCO queries: queries foreign to the corpus crowd into
-  fewer lists (their top-1 lists have an effective count of 330 and 84, against
-  1,139 for MS MARCO queries, of 2,200). So DRG's 0.30 for exploration pairs is
-  not directly comparable with `knn-expl`'s 0.18 at a similar cosine. Overlap
-  measured with DRG or BrowseComp-Plus queries on an MS MARCO index is an
-  upper bound for an in-domain deployment.
+- **`knn-mix` would have passed the gate that the real sets fail** (0.29 to
+  0.45 against 0.19 to 0.28), which is why PLAN §4.1 bars it from the
+  decision. A third of its siblings are exact copies of the seed.
+- **Decomposed rounds behave like `knn-expl`, a little above it**: 0.19 to
+  0.22 against 0.14 to 0.18 at nprobe 16 and w = 4 to 16, at a similar
+  within-round cosine (§5). The out-of-domain inflation below accounts for
+  some of the difference.
+- **Out-of-domain queries inflate overlap.** On the proxy centroids, random
+  pairs of DRG queries overlapped at 0.018 @16 and BrowseComp-Plus trajectory
+  queries at 0.041, against 0.007 for MS MARCO queries: queries foreign to the
+  corpus crowd into fewer lists (their top-1 lists had an effective count of
+  330 and 84, against 1,139 for MS MARCO queries, of 2,200). The shuffled
+  sub-query controls above show the same on the real index. So DRG's 0.31 for
+  exploration pairs is not directly comparable with `knn-expl`'s 0.18 at a
+  similar cosine, and overlap measured with DRG or BrowseComp-Plus queries on
+  an MS MARCO index is an upper bound for an in-domain deployment.
 - The `spec` gap of §4 shows up here: DRG specialization pairs overlap at
   0.49, `knn-spec` rounds at 0.19–0.28.
+- Sequential agents share more across rounds than a parallel planner shares
+  inside one: 0.55 between consecutive DRG steps and 0.25 between consecutive
+  BrowseComp-Plus trajectory searches. That is the cross-round cache's case
+  (T5), not the batched scan's.
 
 ## 7. Assumptions, in one place
 
@@ -409,10 +524,10 @@ Reading these, with the proxy caveat on every number:
 | Parallel width w ≥ 4 exists in production agents | every w ≥ 4 file | **not observed** in any public trace (§3) |
 | Same-second requests were parallel | `drg-samesec` only | upper bound; sensitivity variant |
 | The paper's transition types are ordered by similarity, so cosine rank can stand in for the labels | band edges | supported by the gap check (§4), not by labels |
-| DRG transition similarity is the right target for similarity *within* a parallel round | knn bands | untested; sequential reformulation and parallel decomposition may differ. Source 2 will show |
+| DRG transition similarity is the right target for similarity *within* a parallel round | knn bands | **not supported.** Decomposed rounds have mean pairwise cosine 0.41–0.53, DRG's exploration band; only `knn-expl` resembles them (§5) |
 | A 4B local model decomposes questions the way a production planner would | source 2 | untested; prompt and model are fixed and recorded |
 | Queries from other domains (DRG's web corpus, BrowseComp-Plus) are a fair load for an MS MARCO index | `drg`, `bcp`, `bcp-traj` | they stress the engine realistically in shape, but inflate overlap (§6) and carry no relevance labels |
-| Proxy centroids approximate the engine's | all of §6 | provisional; rerun once the index exists |
+| Proxy centroids approximate the engine's | no longer used | §6 is on the engine's centroids; the proxy was within 0.006 |
 | DRG sessions are tasks | `drg` | the sessionization is the authors' (semantic continuity plus a 10-minute cutoff), not ground truth |
 
 ## 8. Licences and terms
@@ -422,7 +537,7 @@ Reading these, with the proxy caveat on every number:
 | DeepResearchGym logs | CC-BY-4.0; cite arXiv 2601.17617 | Raw file, sample, embeddings and tasks stay under `data/` (gitignored). Only aggregate statistics are in `results/` and here. No query text is committed. Malformed lines, which contain raw request metadata, are dropped unread (§2) |
 | MS MARCO queries (load pool) | non-commercial research | indices and aggregate statistics only (docs/data.md) |
 | TREC RAG 2025 topics | posted publicly by the track; no licence stated on the page | kept under `data/`; one decomposition example is quoted in §5, no narrative text is committed |
-| BrowseComp-Plus questions and trajectories | MIT, but distributed obfuscated with the canary "BENCHMARK DATA SHOULD NEVER APPEAR AS PLAIN TEXT ONLINE" (inherited from OpenAI's BrowseComp) | **local only.** De-obfuscated questions, the agent's search strings, the sub-queries derived from them and `subq/queries.txt` stay under `data/` (gitignored). Nothing in `results/`, `docs/` or any commit contains their text; `results/workloads/decompose_smoke.json` records counts only for these questions. Embeddings of that text also stay local |
+| BrowseComp-Plus questions and trajectories | MIT, but distributed obfuscated with the canary "BENCHMARK DATA SHOULD NEVER APPEAR AS PLAIN TEXT ONLINE" (inherited from OpenAI's BrowseComp) | **local only.** De-obfuscated questions, the agent's search strings, the sub-queries derived from them and `subq/queries.txt` stay under `data/` (gitignored). Nothing in `results/`, `docs/` or any commit contains their text; `results/workloads/decompose_stats.json` and `decompose_smoke.json` hold counts and metrics only for these questions. Embeddings of that text also stay local |
 | Qwen3-4B-Instruct-2507 (MLX 4-bit), arctic-embed-m-v1.5 | Apache-2.0 | downloaded to the Hugging Face cache |
 
 Cost: $0. No paid API is called anywhere; `decompose.py` accepts only a local
@@ -445,38 +560,51 @@ uv run scripts/drg.py tasks               # tasks.jsonl, tasks.samesec.jsonl
 # Sources 3 and 4: kNN clusters and shuffled control (reads the bands from results/workloads/drg_stats.json)
 uv run scripts/knn_workload.py            # 4 min; the neighbour table is cached
 
-# Source 2: decomposed sub-queries (run after the base embedding frees the GPU)
+# Source 2: decomposed sub-queries (76 min on an idle GPU; resumable)
 uv run scripts/decompose.py run --dataset trecrag --widths 4,8,16
-uv run scripts/decompose.py run --dataset bcp --widths 4,8,16
+uv run scripts/decompose.py run --dataset bcp --sample 300 --widths 8,4,16
 uv run scripts/decompose.py build         # queries.txt, tasks, shuffled control, trajectory tasks
-uv run scripts/embed_queries.py --in data/workloads/subq/queries.txt --out-dir data/workloads/subq
+uv run scripts/embed_queries.py --in data/workloads/subq/queries.txt --out-dir data/workloads/subq   # 25 s
+uv run scripts/decompose.py stats         # counts, retries, within-round cosine; asserts w distinct strings
+uv run scripts/gt.py --dim 256 --sets subq --force                        # 3 min; row order changed
 
 # Manifest and overlap
 uv run scripts/workload_manifest.py
-uv run scripts/overlap.py proxy-centroids --nlist 2200                    # provisional proxy
-uv run scripts/overlap.py suite --centroids data/workloads/proxy_centroids.nlist2200.fvecs --label proxy
-# With the engine's centroids, once it can dump them:
-uv run scripts/overlap.py suite --centroids <centroids.fvecs> --label <index name>
+I=msmarco_n2200_s1.2_b6
+uv run scripts/overlap.py suite --centroids data/index/$I/centroids.fvecs --label $I                  # 4.5 min
+# Sub-query sets only, on another index (seconds):
+uv run scripts/overlap.py compute --centroids data/index/<index>/centroids.fvecs --label subq.<index> \
+  --queries data/workloads/subq/queries.256.f16 \
+  --tasks data/workloads/subq/{trecrag,bcp}.w{4,8,16}.tasks.jsonl data/workloads/shuffled/subq-{trecrag,bcp}.w{4,8,16}.tasks.jsonl
+# The proxy used before an index existed (superseded):
+uv run scripts/overlap.py proxy-centroids --nlist 2200
 ```
 
 Everything is seeded (seed 0) and deterministic given the same inputs, except
 that MPS fp16 embeddings can differ in the last bit between runs.
 
 `results/workloads/`: `drg_full_stats.json`, `drg_stats.json` (includes the
-bands), `drg_tasks.json`, `knn_summary.json`, `overlap.proxy.json`,
-`decompose_smoke.json`, `manifest.json`.
+bands), `drg_tasks.json`, `knn_summary.json`,
+`overlap.msmarco_n2200_s1.2_b6.json` (all sources, real index),
+`overlap.subq.<index>.json` (sub-query sets on five other indexes),
+`decompose_stats.json`, `decompose_smoke.json`, `manifest.json`.
 
 ## 10. Open points
 
-- **The full decomposition has not run.** Source 2 holds 5 questions. Until it
-  runs there is no width result that PLAN §4.1 allows to be claimed.
-- **Overlap is on proxy centroids** and must be redone on the built index, at
-  the nlist the B5 sweep picks.
+- **The T4 verdict depends on which statistic "overlap" means** (§6). The
+  pairwise Jaccard fails the 30% gate; the merged-visit share passes it. PLAN
+  should name one.
+- **BrowseComp-Plus is a 300-question sample**, not all 830. To add the
+  rest, delete `sample.ids` and rerun without `--sample` (about 2 more hours;
+  finished questions are skipped). The row order of the `subq` set then
+  changes, so the embedding and ground truth must be redone.
+- **Overlap is at n = 2,200.** If B5 picks another nlist, the sub-query
+  sensitivity files cover 880 and 8,800; rerun the suite for the rest.
 - **The specialization band is not reachable from the load pool** (§4).
 - **The load generator could not read an f16 query file or `think_ms`** when this was written; it can since stage 5a (§1).
 - **Only one BrowseComp-Plus trajectory run was fetched** (of four released:
   BM25 or Qwen3-Embedding-8B, with GPT-5 or o3). The others may batch calls
   differently.
-- **Tasks have no quality labels yet.** `load` rows get 256-d ground truth in
-  B5; `drg` and `subq` rows have none, so rows using them report latency and
-  work, not recall.
+- **Tasks have ground truth but no relevance labels.** `load`, `drg` and
+  `subq` rows have exact 256-d top-100 (docs/groundtruth.md), so recall can be
+  reported; none has qrels.

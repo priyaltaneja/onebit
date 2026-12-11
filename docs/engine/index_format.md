@@ -173,6 +173,8 @@ cargo run --release --bin build-index -- --rows data/msmarco/emb/base256.f16 \
 - The index is built with `store_rows = false`: rows are decoded one at a time from the mapping into per-thread buffers. The N × D f32 matrix (9 GB at 8.8M × 256) never exists.
 - After saving it loads the directory with full verification and compares the fingerprint with the one it built (`--no-verify` skips this), then loads once more shape-only to report that time.
 - `RAYON_NUM_THREADS` limits the threads.
+- `--tier2-bits` defaults to 6 (the B5 decision; the library's `CodeParams::default()` is still the 4-bit code of the B2–B4 experiments).
+- **`--reuse-partition DIR`** (B5) skips k-means and the assignment. It loads the index in DIR with full verification, keeps its lists, centroids and anchors, drops its codes, and runs `Codes::encode` again from `--rows` with the `--encoder` / `--tier2-bits` / `--tier2-kind` given. `--nlist`, `--slack`, `--seed`, `--iters`, `--train-per-list`, `--max-train` and `--limit` are refused next to it (they describe a new partition; the values recorded in DIR's manifest are carried over). The result has DIR's partition fingerprint and byte-identical `offsets`, `ids`, `tier1`, `alpha`, `centroids`, `anchors` and `list_of` (`tests/cli.rs` compares the files), so two tier-2 widths can be compared on the same lists, and the second index costs an encode pass: 8.6 s wall for 8.8M vectors, against 4.5 min for the build. The manifest's `build` block keeps the original train/score/assign/pack times with the new `encode_secs`, and `build_env.reused_partition` records DIR, its fingerprint and that note. DIR is only read.
 
 ### Memory, estimated before and measured after
 

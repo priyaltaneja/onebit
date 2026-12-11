@@ -26,13 +26,25 @@
 //!         --slack S [1.2]            capacity slack; `inf` = unconstrained
 //!         --seed N [0]   --iters N [10]   --train-per-list N [64]   --max-train N [1000000]
 //! codes   --encoder NAME [residual]  a preset of quant::Encoder::PRESETS
-//!         --tier2-bits 4|5|6|8 [4]   --tier2-kind residual|direct|none [residual]
+//!         --tier2-bits 4|5|6|8 [6]   --tier2-kind residual|direct|none [residual]
 //! output  --out DIR                  index directory (created; an index already there is replaced)
 //!         --dump-centroids F.fvecs   also write the unit centroids as fvecs (DIR/centroids.fvecs
 //!                                    is always written)
 //!         --no-verify                skip the reload-and-compare check after saving
+//!         --reuse-partition DIR      re-encode on the partition of the index in DIR (see below);
+//!                                    --nlist/--slack/--seed/--iters/... are then taken from it
 //! other   --estimate                 print the memory estimate and exit
 //! ```
+//!
+//! **`--reuse-partition DIR`** skips k-means and the assignment: the lists,
+//! centroids and anchors of the index in DIR are kept (its files are only
+//! read) and the codes are encoded again for them from `--rows`, with the
+//! `--encoder` / `--tier2-bits` / `--tier2-kind` given here. The result has
+//! the same partition fingerprint as DIR, so two tier-2 widths can be
+//! compared on *identical* lists and tier-1 codes, and the second one costs
+//! an encode pass (seconds) instead of a build (minutes). The manifest keeps
+//! DIR's build statistics (they describe the partition) with the new encode
+//! time, and records DIR and its fingerprint under `build_env`.
 //!
 //! Threads: rayon uses every core; set `RAYON_NUM_THREADS` to use fewer.
 //!
@@ -45,11 +57,14 @@ use onebit::io::{self, F16Matrix, Rows};
 use onebit::ivf::{self, Ivf, IvfParams};
 use onebit::mem::{self, gib};
 use onebit::quant::Encoder;
-use onebit::search::{CodeParams, Tier2Kind};
+use onebit::search::{CodeParams, Codes, Tier2Kind};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
+
+/// `--tier2-bits` when the flag is absent: the B5 decision.
+const DEFAULT_TIER2_BITS: u8 = 6;
 
 /// Flags that take no value.
 const SWITCHES: &[&str] = &["estimate", "no-verify", "help"];
@@ -103,9 +118,35 @@ fn main() {
 
     // ---- parameters ---------------------------------------------------------
     let rows_path = PathBuf::from(args.str("rows").unwrap_or_else(|| die("--rows FILE.f16 is required")));
-    let nlist: usize = args.get("nlist").unwrap_or_else(|| die("--nlist N is required"));
+    // `--reuse-partition DIR`: the partition (and the parameters that made
+    // it) come from a saved index; only the codes are computed here.
+    let reused = args.str("reuse-partition").map(|dir| {
+        for flag in ["nlist", "slack", "seed", "iters", "train-per-list", "max-train", "limit"] {
+            if args.has(flag) {
+                die(&format!("--{flag} describes a new partition; with --reuse-partition it is taken from {dir}"));
+            }
+        }
+        let loaded = index::load(dir, &LoadOptions { verify: Verify::Full })
+            .unwrap_or_else(|e| die(&format!("cannot load --reuse-partition {dir}: {e}")));
+        (dir.to_string(), loaded)
+    });
+    let from_manifest = |key: &str, sub: Option<&str>| -> Option<u64> {
+        let m = &reused.as_ref()?.1.manifest;
+        match sub {
+            Some(sub) => m[key][sub].as_u64(),
+            None => m[key].as_u64(),
+        }
+    };
+    let nlist: usize = match &reused {
+        Some((_, loaded)) => loaded.ivf.nlist,
+        None => args.get("nlist").unwrap_or_else(|| die("--nlist N is required")),
+    };
     // Parsed straight to f64 (never through f32); Rust accepts "inf".
-    let slack: f64 = args.or("slack", 1.2);
+    let slack: f64 = match &reused {
+        // The manifest stores unconstrained slack as null.
+        Some((_, loaded)) => loaded.manifest["slack"].as_f64().unwrap_or(f64::INFINITY),
+        None => args.or("slack", 1.2),
+    };
     let encoder_name = args.str("encoder").unwrap_or("residual");
     let encoder = Encoder::from_name(encoder_name).unwrap_or_else(|| {
         let known: Vec<&str> = Encoder::PRESETS.iter().map(|p| p.0).collect();
@@ -117,16 +158,20 @@ fn main() {
         "none" => None,
         other => die(&format!("--tier2-kind must be residual, direct or none, got '{other}'")),
     };
-    let tier2_bits: u8 = args.or("tier2-bits", CodeParams::default().tier2_bits);
+    // 6 bits: the smallest width that passes the tier-2 ceiling test on
+    // MS MARCO (B5, PLAN §2.2). `CodeParams::default()` is still the 4-bit
+    // code of the B2–B4 experiments, so their tables stay reproducible.
+    let tier2_bits: u8 = args.or("tier2-bits", DEFAULT_TIER2_BITS);
     if !onebit::quant::TIER2_BITS.contains(&tier2_bits) {
         die(&format!("--tier2-bits must be one of {:?}", onebit::quant::TIER2_BITS));
     }
     let code_params = CodeParams { encoder, tier2, tier2_bits, rotation_seed: 0 };
     let params = IvfParams {
-        seed: args.or("seed", 0),
-        iters: args.or("iters", 10),
-        train_sample_per_list: args.or("train-per-list", 64),
-        max_train: args.or("max-train", 1_000_000),
+        seed: from_manifest("seed", None).unwrap_or_else(|| args.or("seed", 0)),
+        iters: from_manifest("train", Some("iters")).map_or_else(|| args.or("iters", 10), |v| v as usize),
+        train_sample_per_list: from_manifest("train", Some("sample_per_list"))
+            .map_or_else(|| args.or("train-per-list", 64), |v| v as usize),
+        max_train: from_manifest("train", Some("max_train")).map_or_else(|| args.or("max-train", 1_000_000), |v| v as usize),
         // The coded path never reads f32 rows; at 8.8M x 256 they are 9 GB.
         store_rows: false,
         codes: Some(code_params),
@@ -181,13 +226,33 @@ fn main() {
 
     // ---- build ------------------------------------------------------------------
     let t_build = Instant::now();
-    let built = Ivf::build(&rows, &params).unwrap_or_else(|e| die(&format!("build failed: {e}")));
+    let reused_from = reused.as_ref().map(|(dir, loaded)| (dir.clone(), loaded.ivf.fingerprint, loaded.elapsed));
+    let built = match reused {
+        None => Ivf::build(&rows, &params).unwrap_or_else(|e| die(&format!("build failed: {e}"))),
+        Some((dir, loaded)) => {
+            let mut ivf: Ivf = loaded.ivf;
+            if (ivf.list_of.len(), ivf.dim) != (n, dim) {
+                die(&format!("{dir} holds {} x {} vectors, --rows has {n} x {dim}", ivf.list_of.len(), ivf.dim));
+            }
+            println!("partition reused from {dir} (fingerprint {:016x}); encoding only", ivf.fingerprint);
+            // Drop the old codes first: their mappings are not needed, and
+            // the new ones must not be confused with them.
+            ivf.codes = None;
+            let t = Instant::now();
+            let codes = Codes::encode(&ivf, &rows, &code_params);
+            ivf.stats.encode_time = t.elapsed();
+            ivf.codes = Some(codes);
+            ivf
+        }
+    };
     let build_time = t_build.elapsed();
     println!("{}", built.stats);
     let stats = built.stats.clone();
     let s = &stats;
     let phases = s.train_time + s.score_time + s.assign_time + s.pack_time + s.encode_time;
-    let check_time = build_time.saturating_sub(phases);
+    // With a reused partition the train/score/assign/pack times are those of
+    // the original build (kept in the manifest); nothing but the encode ran.
+    let check_time = if reused_from.is_some() { Default::default() } else { build_time.saturating_sub(phases) };
     let rss_built = mem::peak_rss_bytes();
     let footprint_built = mem::footprint();
 
@@ -203,6 +268,10 @@ fn main() {
         "peak_rss_bytes_after_build": rss_built,
         "peak_footprint_bytes_after_build": footprint_built.map(|f| f.1),
         "estimated_peak_anonymous_bytes": est.peak_anonymous(),
+        "reused_partition": reused_from.as_ref().map(|(dir, fp, load)| json!({
+            "from": dir, "fingerprint": format!("{fp:016x}"), "load_secs": load.as_secs_f64(),
+            "note": "train/score/assign/pack times under 'build' are those of the original build; only the encode ran",
+        })),
     });
     let provenance = Provenance { params: &params, source, git: index::git_sha(), extra };
     let saved = index::save(&built, &out, &provenance).unwrap_or_else(|e| die(&format!("save failed: {e}")));
@@ -229,6 +298,9 @@ fn main() {
 
     // ---- report ---------------------------------------------------------------------
     println!("\nphases:");
+    if let Some((dir, _, load)) = &reused_from {
+        println!("  (partition reused from {dir}, loaded and verified in {load:.2?}: train/score/assign/pack are the original build's)");
+    }
     println!("  open            {:>9.2?}", open_time);
     println!("  finite check    {:>9.2?}   (one pass over every row; includes first page-in of the source)", check_time);
     println!("  train           {:>9.2?}", s.train_time);

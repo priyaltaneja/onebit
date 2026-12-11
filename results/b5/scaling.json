@@ -1,0 +1,201 @@
+{
+ "index": "msmarco_n2200_s1.2_b6",
+ "queries": "dev (6,980), closed loop (load --saturate)",
+ "provisional": true,
+ "default_10s_two_passes": [
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 1,
+   "qps": 299,
+   "qps_per_worker": 299,
+   "mean_service_us": 3348.2
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 2,
+   "qps": 451,
+   "qps_per_worker": 225,
+   "mean_service_us": 4435.0
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 3,
+   "qps": 633,
+   "qps_per_worker": 211,
+   "mean_service_us": 4742.6
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 4,
+   "qps": 744,
+   "qps_per_worker": 186,
+   "mean_service_us": 5377.4
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 1,
+   "qps": 302,
+   "qps_per_worker": 302,
+   "mean_service_us": 3308.0
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 2,
+   "qps": 452,
+   "qps_per_worker": 226,
+   "mean_service_us": 4423.7
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 3,
+   "qps": 628,
+   "qps_per_worker": 209,
+   "mean_service_us": 4780.7
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 4,
+   "qps": 746,
+   "qps_per_worker": 186,
+   "mean_service_us": 5363.5
+  }
+ ],
+ "controls_6s": [
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 1,
+   "qps": 4835,
+   "qps_per_worker": 4835,
+   "mean_service_us": 206.8
+  },
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 2,
+   "qps": 7031,
+   "qps_per_worker": 3516,
+   "mean_service_us": 284.4
+  },
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 3,
+   "qps": 9518,
+   "qps_per_worker": 3173,
+   "mean_service_us": 315.2
+  },
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 4,
+   "qps": 12535,
+   "qps_per_worker": 3134,
+   "mean_service_us": 319.1
+  },
+  {
+   "nprobe": 64,
+   "kprime": 1000,
+   "workers": 1,
+   "qps": 973,
+   "qps_per_worker": 973,
+   "mean_service_us": 1028.0
+  },
+  {
+   "nprobe": 64,
+   "kprime": 1000,
+   "workers": 2,
+   "qps": 1518,
+   "qps_per_worker": 759,
+   "mean_service_us": 1317.5
+  },
+  {
+   "nprobe": 64,
+   "kprime": 1000,
+   "workers": 3,
+   "qps": 2070,
+   "qps_per_worker": 690,
+   "mean_service_us": 1449.2
+  },
+  {
+   "nprobe": 64,
+   "kprime": 1000,
+   "workers": 4,
+   "qps": 2561,
+   "qps_per_worker": 640,
+   "mean_service_us": 1561.8
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 1,
+   "qps": 289,
+   "qps_per_worker": 289,
+   "mean_service_us": 3458.3
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 2,
+   "qps": 464,
+   "qps_per_worker": 232,
+   "mean_service_us": 4307.9
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 3,
+   "qps": 630,
+   "qps_per_worker": 210,
+   "mean_service_us": 4764.2
+  },
+  {
+   "nprobe": 256,
+   "kprime": 2000,
+   "workers": 4,
+   "qps": 724,
+   "qps_per_worker": 181,
+   "mean_service_us": 5522.7
+  },
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 1,
+   "qps": 4848,
+   "qps_per_worker": 4848,
+   "mean_service_us": 206.3
+  },
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 2,
+   "qps": 7355,
+   "qps_per_worker": 3678,
+   "mean_service_us": 271.9
+  },
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 3,
+   "qps": 10137,
+   "qps_per_worker": 3379,
+   "mean_service_us": 295.9
+  },
+  {
+   "nprobe": 8,
+   "kprime": 200,
+   "workers": 4,
+   "qps": 12498,
+   "qps_per_worker": 3125,
+   "mean_service_us": 320.0
+  }
+ ]
+}

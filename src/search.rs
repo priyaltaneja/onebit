@@ -100,10 +100,13 @@ pub struct CodeParams {
 impl CodeParams {
     /// `encoder` with the default tier 2 and rotation seed 0.
     ///
-    /// The default tier 2 is the **4-bit residual** code (132 B at D = 256).
-    /// It fails the 0.97 ceiling test on dbpedia (0.930), so it is a
-    /// placeholder: the MS MARCO ceiling test (B5) picks the smallest bit
-    /// width that passes, and this default changes to that.
+    /// The default tier 2 is the **4-bit residual** code (132 B at D = 256),
+    /// the code of the B2–B4 experiments. It fails the 0.97 ceiling test
+    /// (0.930 on dbpedia, 0.938 on MS MARCO). B5 decided on **6 bits** (the
+    /// smallest width that passes on MS MARCO: 0.984): that is what
+    /// `build-index` writes by default and what a production index should
+    /// use. This library default was left at 4 so the recorded B2–B4 tables
+    /// stay reproducible; pass `tier2_bits: 6` explicitly.
     pub fn new(encoder: Encoder) -> Self {
         Self { encoder, tier2: Some(Tier2Kind::Residual), tier2_bits: 4, rotation_seed: 0 }
     }

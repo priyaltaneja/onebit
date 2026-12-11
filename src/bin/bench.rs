@@ -9,6 +9,8 @@
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfs <NLIST> [DIMS] [SLACK]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivft <NLIST> [DIMS] [SLACK]
 //!   cargo run --release --bin bench -- index --index <DIR> --queries <Q.f16> --truth <T.ivecs> [...]
+//!   cargo run --release --bin bench -- ceiling --index <DIR> --rows <BASE.f16> --queries <Q.f16> --cands <TOP500.ivecs> --cand-scores <TOP500.fvecs>
+//!   cargo run --release --bin bench -- budget --index <DIR> --fit-queries <FIT.f16> --queries <Q.f16> --truth <T.ivecs> [...]
 //!
 //! Every arm but `index` expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
 //!
@@ -45,7 +47,10 @@
 //! **The `index` arm (B5)** runs the same pipeline on a *saved* index
 //! (`build-index`, docs/engine/index_format.md) with f16 queries and a truth
 //! file, so a sweep over nprobe × k′ costs no rebuild; see `bench_index` for
-//! its flags and docs/eval.md for the result-file formats.
+//! its flags and docs/eval.md for the result-file formats. **`ceiling`** is
+//! the tier-2 ceiling test of `ivfq` on a saved partition and an f16 base
+//! (`bench_ceiling`); **`budget`** is the fixed-vs-ε comparison of `ivfs`
+//! with ε fitted on one query file and evaluated on another (`bench_budget`).
 //!
 //! **Same work for every index.** Both arms fetch the top `K` = 50 per query,
 //! so their QPS columns are comparable; recall@10 is read off the first 10 of
@@ -77,7 +82,7 @@
 
 use onebit::budget::Budget;
 use onebit::index::{self, LoadOptions, Verify};
-use onebit::io::{self, F16Matrix, Matrix};
+use onebit::io::{self, F16Matrix, Matrix, Rows};
 use onebit::ivf::{Ivf, IvfParams, QueryStats};
 use onebit::quant::{self, Encoder};
 use onebit::kernel::{Kernel, LutU8};
@@ -91,7 +96,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench index --index DIR --queries Q.f16 --truth T.ivecs [see the header of bench_index]\n       bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfs <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivft <NLIST> [DIMS] [SLACK]";
+const USAGE: &str = "usage: bench index --index DIR --queries Q.f16 --truth T.ivecs [see the header of bench_index]\n       bench ceiling ... | bench budget ...  [see the headers of bench_ceiling, bench_budget]\n       bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfs <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivft <NLIST> [DIMS] [SLACK]";
 
 /// Hits fetched per query by every index.
 const K: usize = 50;
@@ -1524,10 +1529,10 @@ fn recall_of_hits(hits: &[Hit], truth: &[Vec<u32>], k: usize) -> f64 {
 /// - `.ivecs`: row `i` = the `K` result ids of query row `i`, best first,
 ///   as little-endian i32 after the usual i32 dimension. A query with fewer
 ///   than `K` results is padded with −1.
-/// - anything else (`.tsv`): one line per hit, `qid <TAB> docid <TAB> rank
-///   <TAB> score`, rank from 1, no header: the MS MARCO run format with the
-///   score appended. `qid` is line `i` of `--qids` (e.g. `dev.ids`), or the
-///   query row index without it; `docid` is the vector id, which for the
+/// - anything else (`.tsv`): one line per hit, `qid <TAB> rank <TAB> pid
+///   <TAB> score`, rank from 1, no header. This is exactly the format
+///   `scripts/eval_run.py` reads. `qid` is line `i` of `--qids` (e.g. `dev.ids`),
+///   or the query row index without it; `pid` is the vector id, which for the
 ///   MS MARCO base files is the passage id.
 fn write_hits(path: &Path, hits: &[Hit], qids: Option<&[String]>) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -1541,8 +1546,8 @@ fn write_hits(path: &Path, hits: &[Hit], qids: Option<&[String]>) -> std::io::Re
     for (qi, row) in hits.chunks_exact(K).enumerate() {
         for (rank, h) in row.iter().take_while(|h| h.id != NO_HIT.id).enumerate() {
             match qids {
-                Some(qids) => writeln!(w, "{}\t{}\t{}\t{}", qids[qi], h.id, rank + 1, h.score)?,
-                None => writeln!(w, "{qi}\t{}\t{}\t{}", h.id, rank + 1, h.score)?,
+                Some(qids) => writeln!(w, "{}\t{}\t{}\t{}", qids[qi], rank + 1, h.id, h.score)?,
+                None => writeln!(w, "{qi}\t{}\t{}\t{}", rank + 1, h.id, h.score)?,
             }
         }
     }
@@ -1560,12 +1565,183 @@ fn hits_path(base: &Path, label: &str, single: bool) -> PathBuf {
     base.with_file_name(format!("{stem}.{label}{ext}"))
 }
 
+/// Tie tolerance τ of tolerant recall (docs/groundtruth.md): a retrieved id
+/// is a hit at depth `k` if its exact score is at least `s_k − τ`.
+const TAU: f32 = 1e-4;
+
+/// Exact scores parallel to a truth file, for tie-tolerant recall
+/// (`scripts/eval_run.py recall` is the reference implementation; the two
+/// agree to the last digit on the B5 run files).
+struct TruthScores {
+    scores: Matrix,
+}
+
+impl TruthScores {
+    fn read(path: &str, truth: &[Vec<u32>]) -> std::io::Result<Self> {
+        let scores = io::read_fvecs(path)?;
+        if scores.len() < truth.len() || scores.dim != truth[0].len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{path}: {} x {} scores do not match the truth ids ({} x {})", scores.len(), scores.dim, truth.len(), truth[0].len()),
+            ));
+        }
+        // Exact scores are finite and best first. This also catches a file
+        // of another kind (ids read as floats) or of another truth.
+        for qi in 0..truth.len() {
+            let row = scores.row(qi);
+            if row.iter().any(|x| !x.is_finite()) || row.windows(2).any(|w| w[0] < w[1]) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{path}: row {qi} is not a list of finite scores in descending order"),
+                ));
+            }
+        }
+        Ok(Self { scores })
+    }
+
+    /// Tolerant recall@k of one query: the share of `retrieved[..k]` whose
+    /// exact score is ≥ `s_k − TAU`. Ids outside the stored truth count as
+    /// misses, which is exact unless the tie group at rank `k` runs past
+    /// the end of the stored list; that case is counted in `ambiguous`.
+    fn recall(&self, qi: usize, retrieved: &[u32], truth: &[u32], k: usize, ambiguous: &mut usize) -> f64 {
+        let s = self.scores.row(qi);
+        let cut = s[k - 1] - TAU;
+        let accepted = s.iter().take_while(|&&x| x >= cut).count();
+        if accepted == s.len() {
+            *ambiguous += 1;
+        }
+        let top = &retrieved[..retrieved.len().min(k)];
+        top.iter().filter(|id| truth[..accepted].contains(id)).count() as f64 / k as f64
+    }
+
+    /// Tolerant recall@k of every query of row-major `hits` (`K` per query).
+    fn recalls(&self, hits: &[Hit], truth: &[Vec<u32>], k: usize) -> (Vec<f64>, usize) {
+        let mut ambiguous = 0;
+        let mut ids = [0u32; K];
+        let r = hits
+            .chunks_exact(K)
+            .zip(truth)
+            .enumerate()
+            .map(|(qi, (row, t))| {
+                let n = row.iter().take_while(|h| h.id != NO_HIT.id).count();
+                for (slot, h) in ids.iter_mut().zip(row) {
+                    *slot = h.id;
+                }
+                self.recall(qi, &ids[..n], t, k, &mut ambiguous)
+            })
+            .collect();
+        (r, ambiguous)
+    }
+}
+
+/// (mean, share ≥ `S_ROBUST`, mean of the worst 1%) of per-query recalls.
+fn recall_summary(r: &[f64]) -> (f64, f64, f64) {
+    let mut sorted = r.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let worst = sorted.len().div_ceil(100);
+    (mean(r), r.iter().filter(|&&x| x >= S_ROBUST).count() as f64 / r.len() as f64, mean(&sorted[..worst]))
+}
+
+/// `--name value` flags of the B5 arms (`index`, `ceiling`, `budget`).
+struct Flags {
+    arm: &'static str,
+    map: HashMap<String, String>,
+}
+
+impl Flags {
+    fn parse(arm: &'static str, args: &[String], switches: &[&str]) -> Self {
+        let mut flags = Self { arm, map: HashMap::new() };
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let Some(name) = a.strip_prefix("--") else { flags.die(&format!("unexpected argument '{a}'")) };
+            if switches.contains(&name) {
+                flags.map.insert(name.to_string(), "true".to_string());
+            } else {
+                let Some(v) = it.next() else { flags.die(&format!("--{name} needs a value")) };
+                flags.map.insert(name.to_string(), v.clone());
+            }
+        }
+        flags
+    }
+
+    fn die(&self, msg: &str) -> ! {
+        eprintln!("bench {}: {msg}\n(see the header of bench_{} in src/bin/bench.rs)", self.arm, self.arm);
+        std::process::exit(2)
+    }
+
+    fn get(&self, k: &str) -> Option<&String> {
+        self.map.get(k)
+    }
+
+    fn has(&self, k: &str) -> bool {
+        self.map.contains_key(k)
+    }
+
+    fn need(&self, k: &str) -> &String {
+        self.map.get(k).unwrap_or_else(|| self.die(&format!("--{k} is required")))
+    }
+
+    fn list(&self, k: &str, default: &[usize]) -> Vec<usize> {
+        match self.map.get(k) {
+            None => default.to_vec(),
+            Some(s) => s
+                .split(',')
+                .map(|x| x.trim().parse().unwrap_or_else(|_| self.die(&format!("--{k}: '{x}' is not an integer"))))
+                .collect(),
+        }
+    }
+
+    /// An f16 query file as f32 rows: `--<key>`, shape from `--<key>-meta`,
+    /// `--qdim`, or the `meta.json` next to the file; `--nq` keeps a prefix.
+    fn queries(&self, key: &str, dim: usize, nq: Option<usize>) -> Matrix {
+        let path = self.need(key);
+        let opened = match (self.get(&format!("{key}-meta")), self.get("qdim")) {
+            (Some(meta), _) => F16Matrix::open_with_meta_file(path, meta),
+            (None, Some(d)) => F16Matrix::open(path, d.parse().unwrap_or_else(|_| self.die("--qdim must be an integer"))),
+            (None, None) => F16Matrix::open_with_meta(path),
+        };
+        let mut queries = opened.unwrap_or_else(|e| self.die(&format!("cannot open --{key} {path}: {e}")));
+        if let Some(nq) = nq {
+            queries = queries.head(nq);
+        }
+        if queries.dim() != dim {
+            self.die(&format!("--{key} has dim {}, the index has dim {dim}", queries.dim()));
+        }
+        queries.to_matrix()
+    }
+
+    /// A truth file for `nq` queries over a collection of `n` vectors, at
+    /// least `depth` ids per row.
+    fn truth(&self, path: &str, nq: usize, n: usize, depth: usize) -> Vec<Vec<u32>> {
+        let mut t = io::read_ivecs(path).unwrap_or_else(|e| self.die(&format!("cannot read truth {path}: {e}")));
+        if t.len() < nq {
+            self.die(&format!("{path} has {} rows, but there are {nq} queries", t.len()));
+        }
+        t.truncate(nq);
+        if t[0].len() < depth {
+            self.die(&format!("{path} holds {} neighbours per query; at least {depth} are needed", t[0].len()));
+        }
+        // Ids outside the index mean the truth belongs to another collection
+        // (e.g. the full base against an index built on a subset).
+        if let Some(bad) = t.iter().flat_map(|row| &row[..depth]).find(|&&id| id as usize >= n) {
+            self.die(&format!("{path} names vector {bad}, but the index holds only {n} vectors: truth for another collection"));
+        }
+        t
+    }
+
+    fn truth_scores(&self, key: &str, truth: &[Vec<u32>]) -> Option<TruthScores> {
+        self.get(key).map(|p| TruthScores::read(p, truth).unwrap_or_else(|e| self.die(&format!("--{key}: {e}"))))
+    }
+}
+
 /// B5: sweep a saved index without rebuilding it.
 ///
 /// ```text
 /// bench index --index DIR --queries Q.f16 --truth T.ivecs
 ///     [--queries-meta META.json | --qdim D]   shape of Q [meta.json next to it]
 ///     [--truth-alt T2.ivecs]                  a second truth (e.g. 768-d): extra recall columns
+///     [--truth-scores T.fvecs]                exact scores parallel to --truth: adds tie-tolerant recall
+///     [--truth-alt-scores T2.fvecs]           the same for --truth-alt
 ///     [--nprobe 8,16,32,64]  [--kprime 200,500,1000]      the grid (comma-separated)
 ///     [--eps E [--p-min P] [--p-cap P]]       the ε-rule instead of the --nprobe list
 ///     [--nq N]                                first N queries only
@@ -1584,41 +1760,19 @@ fn hits_path(base: &Path, label: &str, single: bool) -> PathBuf {
 /// runs on a cold mapping and its latencies include page faults; run the
 /// same configuration twice to see cold against warm.
 fn bench_index(args: &[String]) -> std::io::Result<()> {
-    let die = |msg: &str| -> ! {
-        eprintln!("bench index: {msg}\n(see the header of bench_index in src/bin/bench.rs)");
-        std::process::exit(2)
-    };
-    const SWITCHES: [&str; 1] = ["no-verify"];
-    let mut flags: HashMap<String, String> = HashMap::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let Some(name) = a.strip_prefix("--") else { die(&format!("unexpected argument '{a}'")) };
-        if SWITCHES.contains(&name) {
-            flags.insert(name.to_string(), "true".to_string());
-        } else {
-            let Some(v) = it.next() else { die(&format!("--{name} needs a value")) };
-            flags.insert(name.to_string(), v.clone());
-        }
-    }
-    let need = |k: &str| flags.get(k).unwrap_or_else(|| die(&format!("--{k} is required")));
-    let list = |k: &str, default: &[usize]| -> Vec<usize> {
-        match flags.get(k) {
-            None => default.to_vec(),
-            Some(s) => s
-                .split(',')
-                .map(|x| x.trim().parse().unwrap_or_else(|_| die(&format!("--{k}: '{x}' is not an integer"))))
-                .collect(),
-        }
-    };
+    let flags = Flags::parse("index", args, &["no-verify"]);
+    let die = |msg: &str| -> ! { flags.die(msg) };
+    let need = |k: &str| flags.need(k);
+    let list = |k: &str, default: &[usize]| flags.list(k, default);
 
     // ---- inputs -------------------------------------------------------------
     let dir = need("index");
-    let verify = if flags.contains_key("no-verify") { Verify::Shape } else { Verify::Full };
+    let verify = if flags.has("no-verify") { Verify::Shape } else { Verify::Full };
     let loaded =
         index::load(dir, &LoadOptions { verify }).unwrap_or_else(|e| die(&format!("cannot load --index {dir}: {e}")));
     let ivf = &loaded.ivf;
     let codes = ivf.codes.as_ref().expect("a loaded index has codes");
-    let (n, nlist) = (ivf.ids.len(), ivf.nlist);
+    let (n, nlist) = (ivf.list_of.len(), ivf.nlist);
     println!(
         "index: {dir} loaded in {:.1?} ({}; {} mapped; footprint {})",
         loaded.elapsed,
@@ -1636,39 +1790,18 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
     };
 
     let qpath = need("queries");
-    let opened = match (flags.get("queries-meta"), flags.get("qdim")) {
-        (Some(meta), _) => F16Matrix::open_with_meta_file(qpath, meta),
-        (None, Some(d)) => F16Matrix::open(qpath, d.parse().unwrap_or_else(|_| die("--qdim must be an integer"))),
-        (None, None) => F16Matrix::open_with_meta(qpath),
-    };
-    let mut queries = opened.unwrap_or_else(|e| die(&format!("cannot open --queries {qpath}: {e}")));
-    if let Some(nq) = flags.get("nq") {
-        queries = queries.head(nq.parse().unwrap_or_else(|_| die("--nq must be a positive integer")));
-    }
-    let queries = queries.to_matrix();
+    let nq_flag = flags.get("nq").map(|s| s.parse().unwrap_or_else(|_| die("--nq must be a positive integer")));
+    let queries = flags.queries("queries", ivf.dim, nq_flag);
     let nq = queries.len();
-    if queries.dim != ivf.dim {
-        die(&format!("--queries has dim {}, the index has dim {}", queries.dim, ivf.dim));
-    }
 
-    let read_truth = |path: &str| -> Vec<Vec<u32>> {
-        let mut t = io::read_ivecs(path).unwrap_or_else(|e| die(&format!("cannot read truth {path}: {e}")));
-        if t.len() < nq {
-            die(&format!("{path} has {} rows, but there are {nq} queries", t.len()));
-        }
-        t.truncate(nq);
-        if t[0].len() < K {
-            die(&format!("{path} holds {} neighbours per query; recall@{K} needs at least {K}", t[0].len()));
-        }
-        // Ids outside the index mean the truth belongs to another collection
-        // (e.g. the full base against an index built on a subset).
-        if let Some(bad) = t.iter().flat_map(|row| &row[..K]).find(|&&id| id as usize >= n) {
-            die(&format!("{path} names vector {bad}, but the index holds only {n} vectors: truth for another collection"));
-        }
-        t
+    let truth = flags.truth(need("truth"), nq, n, K);
+    let truth_alt = flags.get("truth-alt").map(|p| flags.truth(p, nq, n, K));
+    // Exact scores parallel to the truth ids: adds tie-tolerant recall.
+    let tol = flags.truth_scores("truth-scores", &truth);
+    let tol_alt = match &truth_alt {
+        Some(t) => flags.truth_scores("truth-alt-scores", t),
+        None => None,
     };
-    let truth = read_truth(need("truth"));
-    let truth_alt = flags.get("truth-alt").map(|p| read_truth(p));
     let qids: Option<Vec<String>> = flags.get("qids").map(|p| {
         let text = std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read --qids {p}: {e}")));
         let ids: Vec<String> = text.lines().map(|l| l.trim().to_string()).collect();
@@ -1709,11 +1842,16 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
         need("truth"),
         codes.tier2_scorer.name()
     );
+    if tol.is_some() {
+        println!("t@10 / t@50 / trob.9 / tworst1%: the same four with the tie tolerance tau = {TAU:e} (docs/groundtruth.md); talt@50 likewise");
+    }
     println!(
-        "{:>8} {:>5} | {:>6} {:>6} {:>6} {:>7}{} | {:>7} {:>6} | {:>8} {:>7} {:>7} | {:>5} {:>4} {:>6} {:>6}",
+        "{:>8} {:>5} | {:>6} {:>6} {:>6} {:>7}{}{}{} | {:>7} {:>7} {:>6} | {:>8} {:>7} {:>7} | {:>5} {:>4} {:>6} {:>6}",
         "budget", "k'", "r@10", "r@50", "rob.9", "worst1%",
+        if tol.is_some() { "   t@10   t@50 trob.9 tworst1%" } else { "" },
         if truth_alt.is_some() { "  alt@10 alt@50" } else { "" },
-        "codes", "lists", "QPS/core", "p50 ms", "p99 ms", "cent", "lut", "scan", "rerank"
+        if tol_alt.is_some() { " talt@50" } else { "" },
+        "codes", "c.p99", "lists", "QPS/core", "p50 ms", "p99 ms", "cent", "lut", "scan", "rerank"
     );
     for (label, budget) in &budgets {
         for &kprime in &kprimes {
@@ -1721,13 +1859,26 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
             let IndexRun { run, hits } = run_index_pass(&searcher, &queries, &truth, &params, &mut scratch);
             let (r10, r50, rob, worst) = (run.mean_r10(), run.mean_r50(), run.robustness(), run.worst_1pct());
             let alt = truth_alt.as_ref().map(|t| (recall_of_hits(&hits, t, 10), recall_of_hits(&hits, t, K)));
+            // Tolerant variants: (r@10, r@50, robustness, worst 1%, ambiguous queries).
+            let tolerant = tol.as_ref().map(|ts| {
+                let (t10, _) = ts.recalls(&hits, &truth, 10);
+                let (t50, ambiguous) = ts.recalls(&hits, &truth, K);
+                let (m50, rob, worst) = recall_summary(&t50);
+                (mean(&t10), m50, rob, worst, ambiguous)
+            });
+            let tolerant_alt = tol_alt.as_ref().zip(truth_alt.as_ref()).map(|(ts, t)| {
+                let (t50, _) = ts.recalls(&hits, t, K);
+                recall_summary(&t50)
+            });
             let (codes_mean, codes_p50, codes_p99) = run.codes();
             let lists = run.mean_lists();
             let (qps, mean_ms, p50, p99) = run.latency();
             let [cent, lut, scan, rerank_us] = run.stages_us();
             println!(
-                "{label:>8} {kprime:>5} | {r10:>6.4} {r50:>6.4} {rob:>6.3} {worst:>7.3}{} | {codes_mean:>7.0} {lists:>6.1} | {qps:>8.0} {p50:>7.3} {p99:>7.3} | {cent:>5.1} {lut:>4.1} {scan:>6.1} {rerank_us:>6.1}",
+                "{label:>8} {kprime:>5} | {r10:>6.4} {r50:>6.4} {rob:>6.3} {worst:>7.3}{}{}{} | {codes_mean:>7.0} {codes_p99:>7} {lists:>6.1} | {qps:>8.0} {p50:>7.3} {p99:>7.3} | {cent:>5.1} {lut:>4.1} {scan:>6.1} {rerank_us:>6.1}",
+                tolerant.map_or(String::new(), |(t10, t50, trob, tworst, _)| format!(" {t10:>6.4} {t50:>6.4} {trob:>6.3} {tworst:>8.3}")),
                 alt.map_or(String::new(), |(a10, a50)| format!("  {a10:>6.4} {a50:>6.4}")),
+                tolerant_alt.map_or(String::new(), |(t50, _, _)| format!(" {t50:>7.4}")),
             );
             let hits_file = out_ids.as_ref().map(|base| hits_path(base, &format!("{label}.k{kprime}"), configs == 1));
             if let Some(path) = &hits_file {
@@ -1744,6 +1895,7 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
                     r#""queries_file":{},"truth_file":{},"n":{},"dim":{},"queries":{},"queries_timed":{},"k":{},"nlist":{},"slack":{},"#,
                     r#""budget":"{}","eps":{},"p_min":{},"p_cap":{},"kprime":{},"lists_probed_mean":{:.2},"#,
                     r#""recall_at_10":{:.5},"recall_at_50":{:.5},"robustness_0.9_at_50":{:.4},"worst_1pct_recall_at_50":{:.4},"alt_recall_at_10":{},"alt_recall_at_50":{},"#,
+                    r#""tolerant":{},"tolerant_alt":{},"#,
                     r#""codes_scanned_mean":{:.1},"codes_scanned_p50":{},"codes_scanned_p99":{},"qps_per_core":{:.1},"mean_ms":{:.4},"p50_ms":{:.4},"p99_ms":{:.4},"#,
                     r#""centroid_us_mean":{:.2},"lut_us_mean":{:.2},"scan_us_mean":{:.2},"rerank_us_mean":{:.2},"hits_file":{},"git":"{}"}}"#
                 ),
@@ -1753,6 +1905,12 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
                 r10, r50, rob, worst,
                 alt.map_or("null".to_string(), |a| format!("{:.5}", a.0)),
                 alt.map_or("null".to_string(), |a| format!("{:.5}", a.1)),
+                tolerant.map_or("null".to_string(), |(t10, t50, trob, tworst, amb)| format!(
+                    r#"{{"tau":{TAU:e},"recall_at_10":{t10:.5},"recall_at_50":{t50:.5},"robustness_0.9_at_50":{trob:.4},"worst_1pct_recall_at_50":{tworst:.4},"ambiguous_queries":{amb}}}"#
+                )),
+                tolerant_alt.map_or("null".to_string(), |(t50, trob, tworst)| format!(
+                    r#"{{"tau":{TAU:e},"recall_at_50":{t50:.5},"robustness_0.9_at_50":{trob:.4},"worst_1pct_recall_at_50":{tworst:.4}}}"#
+                )),
                 codes_mean, codes_p50, codes_p99, qps, mean_ms, p50, p99,
                 cent, lut, scan, rerank_us,
                 hits_file.as_ref().map_or("null".to_string(), |p| quote(&p.to_string_lossy())),
@@ -1770,10 +1928,240 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// The `ceiling` arm: the tier-2 ceiling test on a saved partition (B5)
+// ---------------------------------------------------------------------------
+
+/// B5 / PLAN §2.2 decision rule: rerank the *exact* top-N of every query
+/// with tier 2 alone, for every bit width and both variants, and report
+/// recall@50 against the exact truth. Routing and tier 1 are not involved.
+///
+/// ```text
+/// bench ceiling --index DIR --rows BASE.f16 --queries Q.f16
+///     --cands TOP500.ivecs --cand-scores TOP500.fvecs    exact top-N and its scores (N >= 500)
+///     [--rows-meta META.json] [--queries-meta META.json | --qdim D] [--nq N]
+///     [--bits 4,5,6,8] [--tag TEXT]
+/// ```
+///
+/// The partition of DIR supplies the anchors of the residual variant; its
+/// stored codes are not used. Each (variant, width) is encoded for the whole
+/// collection with [`Codes::encode`] and scored by [`Searcher::rerank`], i.e.
+/// the code the engine runs, then dropped: peak memory is one tier-2 array.
+/// The truth is the first 50 of `--cands`; tolerant recall uses
+/// `--cand-scores` (τ = [`TAU`]).
+fn bench_ceiling(args: &[String]) -> std::io::Result<()> {
+    use rayon::prelude::*;
+    let flags = Flags::parse("ceiling", args, &[]);
+    let dir = flags.need("index");
+    let loaded = index::load(dir, &LoadOptions { verify: Verify::Shape })
+        .unwrap_or_else(|e| flags.die(&format!("cannot load --index {dir}: {e}")));
+    let ivf = &loaded.ivf;
+    let n = ivf.list_of.len();
+    let rows_path = flags.need("rows");
+    let rows = match flags.get("rows-meta") {
+        Some(meta) => F16Matrix::open_with_meta_file(rows_path, meta),
+        None => F16Matrix::open_with_meta(rows_path),
+    }
+    .unwrap_or_else(|e| flags.die(&format!("cannot open --rows {rows_path}: {e}")));
+    let nq_flag = flags.get("nq").map(|s| s.parse().unwrap_or_else(|_| flags.die("--nq must be a positive integer")));
+    let queries = flags.queries("queries", ivf.dim, nq_flag);
+    let nq = queries.len();
+    let cands = flags.truth(flags.need("cands"), nq, n, CEILING_DEPTH);
+    let exact = TruthScores::read(flags.need("cand-scores"), &cands).unwrap_or_else(|e| flags.die(&format!("--cand-scores: {e}")));
+    let bits_list = flags.list("bits", &[4, 5, 6, 8]);
+    let tag = flags.get("tag").cloned().unwrap_or_default();
+    let sha = git_sha();
+    let depths = [100usize, 200, CEILING_DEPTH];
+
+    let gap = |a: usize, b: usize| mean(&(0..nq).map(|qi| (exact.scores.row(qi)[a] - exact.scores.row(qi)[b]) as f64).collect::<Vec<_>>());
+    println!(
+        "== tier-2 ceiling test: {nq} queries, exact top-{CEILING_DEPTH} reranked with tier 2 alone, recall@{K} vs the exact truth ==\n\
+         partition {dir} ({} lists, fingerprint {:016x}); exact scores: mean gap rank {K} -> {} = {:.5}, mean spread rank 1 -> {K} = {:.4}; target {CEILING_TARGET} at N = {CEILING_DEPTH}",
+        ivf.nlist, ivf.fingerprint, K + 1, gap(K - 1, K), gap(0, K - 1)
+    );
+    println!(
+        "{:>9} {:>4} {:>5} | {:>7} {:>7} {:>7} | {:>7} {:>6} {:>7} | {:>10} {:>7}",
+        "tier2", "bits", "bytes", "N=100", "N=200", "N=500", "tol@500", "rob.9", "worst1%", "score_rmse", "verdict"
+    );
+    for (kind, name) in [(Tier2Kind::Direct, "direct"), (Tier2Kind::Residual, "residual")] {
+        for &bits in &bits_list {
+            let bits = u8::try_from(bits).ok().filter(|b| quant::TIER2_BITS.contains(b)).unwrap_or_else(|| flags.die("--bits must be among 4,5,6,8"));
+            let params = CodeParams { tier2: Some(kind), tier2_bits: bits, ..CodeParams::default() };
+            let codes = Codes::encode(ivf, &rows, &params);
+            let searcher = Searcher::new(ivf, &codes);
+            // Per query: strict recall at each depth, tolerant recall at the
+            // full depth, squared score error over the full depth.
+            let per_query: Vec<([f64; 3], f64, f64)> = (0..nq)
+                .into_par_iter()
+                .map_init(
+                    || Scratch::with_capacity(&searcher, CEILING_DEPTH, CEILING_DEPTH),
+                    |scratch, qi| {
+                        let q = queries.row(qi);
+                        let (ids, scores) = (&cands[qi], exact.scores.row(qi));
+                        let pool: Vec<Hit> = ids[..CEILING_DEPTH].iter().zip(scores).map(|(&id, &score)| Hit { score, id }).collect();
+                        let mut strict = [0f64; 3];
+                        let mut tolerant = 0.0;
+                        for (slot, &depth) in strict.iter_mut().zip(&depths) {
+                            let p = SearchParams { rerank: Rerank::Tier2, ..SearchParams::new(Budget::Fixed(1), depth, K) };
+                            let top = ids_of(searcher.rerank(q, &pool[..depth], &p, scratch));
+                            *slot = metrics::recall_at_k(&top, ids, K);
+                            if depth == CEILING_DEPTH {
+                                tolerant = exact.recall(qi, &top, ids, K, &mut 0);
+                            }
+                        }
+                        // Tier-2 score of every candidate against its exact score.
+                        let p = SearchParams { rerank: Rerank::Tier2, ..SearchParams::new(Budget::Fixed(1), CEILING_DEPTH, CEILING_DEPTH) };
+                        let truth: HashMap<u32, f32> = pool.iter().map(|h| (h.id, h.score)).collect();
+                        let err: f64 = searcher.rerank(q, &pool, &p, scratch).iter().map(|h| ((h.score - truth[&h.id]) as f64).powi(2)).sum();
+                        (strict, tolerant, err)
+                    },
+                )
+                .collect();
+            let strict: Vec<f64> = (0..3).map(|d| mean(&per_query.iter().map(|x| x.0[d]).collect::<Vec<_>>())).collect();
+            let strict_500: Vec<f64> = per_query.iter().map(|x| x.0[2]).collect();
+            let (_, rob, worst) = recall_summary(&strict_500);
+            let (tol, tol_rob, tol_worst) = recall_summary(&per_query.iter().map(|x| x.1).collect::<Vec<_>>());
+            let rmse = (per_query.iter().map(|x| x.2).sum::<f64>() / (nq * CEILING_DEPTH) as f64).sqrt();
+            let pass = strict[2] >= CEILING_TARGET;
+            println!(
+                "{name:>9} {bits:>4} {:>5} | {:>7.4} {:>7.4} {:>7.4} | {tol:>7.4} {rob:>6.3} {worst:>7.3} | {rmse:>10.5} {:>7}",
+                codes.tier2_bytes, strict[0], strict[1], strict[2],
+                if pass { "PASS" } else { "FAIL" }
+            );
+            let quote = |s: &str| serde_json::Value::String(s.to_string()).to_string();
+            append_result(&format!(
+                concat!(
+                    r#"{{"index":"tier2_ceiling_saved","index_dir":{},"fingerprint":"{:016x}","tag":{},"tier2":"{}","bits":{},"record_bytes":{},"n":{},"dim":{},"queries":{},"k":{},"nlist":{},"#,
+                    r#""recall_at_50_top100":{:.5},"recall_at_50_top200":{:.5},"recall_at_50_top500":{:.5},"tolerant_recall_at_50_top500":{:.5},"#,
+                    r#""robustness_0.9_top500":{:.4},"worst_1pct_top500":{:.4},"tolerant_robustness_0.9_top500":{:.4},"tolerant_worst_1pct_top500":{:.4},"#,
+                    r#""score_rmse":{:.6},"gap_50_51":{:.6},"target":{},"pass":{},"git":"{}"}}"#
+                ),
+                quote(dir), ivf.fingerprint, quote(&tag), name, bits, codes.tier2_bytes, n, ivf.dim, nq, K, ivf.nlist,
+                strict[0], strict[1], strict[2], tol, rob, worst, tol_rob, tol_worst,
+                rmse, gap(K - 1, K), CEILING_TARGET, pass, sha
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The `budget` arm: fixed nprobe vs the ε-rule on a saved index (B5)
+// ---------------------------------------------------------------------------
+
+/// Every list of every query as (centroid score, list length), best first,
+/// plus the scores alone: the inputs of [`mean_codes`] and [`match_epsilon`].
+fn route_all(ivf: &Ivf, queries: &Matrix) -> (Vec<Vec<(f32, usize)>>, Vec<Vec<f32>>) {
+    use rayon::prelude::*;
+    let routed: Vec<Vec<(f32, usize)>> = (0..queries.len())
+        .into_par_iter()
+        .map(|qi| ivf.route(queries.row(qi), ivf.nlist).into_iter().map(|(s, l)| (s, ivf.list_len(l as usize))).collect())
+        .collect();
+    let scores = routed.iter().map(|lists| lists.iter().map(|&(s, _)| s).collect()).collect();
+    (routed, scores)
+}
+
+/// B5: fixed nprobe against the ε-rule at matched mean codes, out of sample.
+///
+/// ```text
+/// bench budget --index DIR --fit-queries FIT.f16 --queries EVAL.f16 --truth T.ivecs
+///     [--truth-scores T.fvecs] [--fit-queries-meta M.json] [--queries-meta M.json | --qdim D]
+///     [--nprobe 16,32,64] [--kprime 500] [--nq N] [--tag TEXT]
+/// ```
+///
+/// For each nprobe P: ε is fitted **on `--fit-queries`** (bisection on their
+/// routing alone) so that the rule scans as many codes on average as
+/// `Fixed(P)` does there, once "capped" (p_min P/2, p_cap 2P) and once
+/// "free" (p_min 1, p_cap nlist). All three rules are then **evaluated on
+/// `--queries`**, so the mean codes match only approximately.
+fn bench_budget(args: &[String]) -> std::io::Result<()> {
+    let flags = Flags::parse("budget", args, &["no-verify"]);
+    let dir = flags.need("index");
+    let verify = if flags.has("no-verify") { Verify::Shape } else { Verify::Full };
+    let loaded = index::load(dir, &LoadOptions { verify }).unwrap_or_else(|e| flags.die(&format!("cannot load --index {dir}: {e}")));
+    let ivf = &loaded.ivf;
+    let (n, nlist) = (ivf.list_of.len(), ivf.nlist);
+    let fit = flags.queries("fit-queries", ivf.dim, None);
+    let nq_flag = flags.get("nq").map(|s| s.parse().unwrap_or_else(|_| flags.die("--nq must be a positive integer")));
+    let queries = flags.queries("queries", ivf.dim, nq_flag);
+    let nq = queries.len();
+    let truth = flags.truth(flags.need("truth"), nq, n, K);
+    let tol = flags.truth_scores("truth-scores", &truth);
+    let kprime = flags.list("kprime", &[500])[0];
+    let tag = flags.get("tag").cloned().unwrap_or_default();
+    let sha = git_sha();
+    let m = &loaded.manifest;
+
+    let (routed, scores) = route_all(ivf, &fit);
+    let searcher = Searcher::of(ivf);
+    let mut scratch = Scratch::with_capacity(&searcher, kprime, K);
+    println!(
+        "== fixed nprobe vs the eps-rule on {dir}: eps fitted on {} queries ({}), evaluated on {nq} ({}); k' = {kprime} ==",
+        fit.len(), flags.need("fit-queries"), flags.need("queries")
+    );
+    println!(
+        "{:<24} {:>8} | {:>6} {:>8} {:>7} {:>7} {:>8} | {:>6} {:>6} {:>7}{} | {:>7} {:>7}",
+        "budget", "eps", "lists", "codes", "p50", "p99", "p99/p50", "r@50", "rob.9", "worst1%",
+        if tol.is_some() { "   t@50 trob.9 tworst1%" } else { "" },
+        "mean ms", "p99 ms"
+    );
+    for nprobe in flags.list("nprobe", &[16, 32, 64]).into_iter().filter(|&p| p < nlist) {
+        let fixed = Budget::Fixed(nprobe);
+        let target = mean_codes(&routed, &scores, fixed);
+        let mut rules: Vec<(String, Budget)> = vec![(format!("fixed nprobe {nprobe}"), fixed)];
+        for (label, p_min, p_cap) in [("capped", (nprobe / 2).max(1), (2 * nprobe).min(nlist)), ("free", 1, nlist)] {
+            match match_epsilon(&routed, &scores, p_min, p_cap, target) {
+                Some(eps) => rules.push((format!("eps {label} [{p_min},{p_cap}]"), Budget::Epsilon { eps, p_min, p_cap })),
+                None => println!("eps {label} [{p_min},{p_cap}]: cannot reach {target:.0} mean codes"),
+            }
+        }
+        for (label, budget) in rules {
+            let params = SearchParams::new(budget, kprime, K);
+            let IndexRun { run, hits } = run_index_pass(&searcher, &queries, &truth, &params, &mut scratch);
+            let (codes_mean, codes_p50, codes_p99) = run.codes();
+            let (r50, rob, worst) = (run.mean_r50(), run.robustness(), run.worst_1pct());
+            let tolerant = tol.as_ref().map(|ts| recall_summary(&ts.recalls(&hits, &truth, K).0));
+            let (_, mean_ms, _, p99_ms) = run.latency();
+            let (kind, eps, p_min, p_cap) = match budget {
+                Budget::Fixed(p) => ("fixed", None, p, p),
+                Budget::Epsilon { eps, p_min, p_cap } => ("epsilon", Some(eps), p_min, p_cap),
+            };
+            let ratio = codes_p99 as f64 / codes_p50 as f64;
+            println!(
+                "{label:<24} {:>8} | {:>6.2} {codes_mean:>8.0} {codes_p50:>7} {codes_p99:>7} {ratio:>8.2} | {r50:>6.4} {rob:>6.3} {worst:>7.3}{} | {mean_ms:>7.3} {p99_ms:>7.3}",
+                eps.map_or("-".to_string(), |e| format!("{e:.5}")),
+                run.mean_lists(),
+                tolerant.map_or(String::new(), |(t50, trob, tworst)| format!(" {t50:>6.4} {trob:>6.3} {tworst:>8.3}")),
+            );
+            let quote = |s: &str| serde_json::Value::String(s.to_string()).to_string();
+            append_result(&format!(
+                concat!(
+                    r#"{{"index":"saved","sweep":"budget","index_dir":{},"fingerprint":{},"tier2":{},"tag":{},"eps_fit":{},"evaluated_on":{},"fit_queries":{},"n":{},"dim":{},"queries":{},"k":{},"nlist":{},"slack":{},"kprime":{},"#,
+                    r#""budget":"{}","matched_nprobe":{},"fit_target_codes":{:.1},"eps":{},"p_min":{},"p_cap":{},"lists_probed_mean":{:.3},"#,
+                    r#""codes_scanned_mean":{:.1},"codes_scanned_p50":{},"codes_scanned_p99":{},"codes_p99_over_p50":{:.4},"#,
+                    r#""recall_at_50":{:.5},"robustness_0.9_at_50":{:.4},"worst_1pct_recall_at_50":{:.4},"tolerant":{},"mean_ms":{:.4},"p99_ms":{:.4},"git":"{}"}}"#
+                ),
+                quote(dir), m["fingerprint"], m["tier2"], quote(&tag), quote(flags.need("fit-queries")), quote(flags.need("queries")), fit.len(),
+                n, ivf.dim, nq, K, nlist, m["slack"], kprime,
+                kind, nprobe, target, eps.map_or("null".to_string(), |e| format!("{e}")), p_min, p_cap, run.mean_lists(),
+                codes_mean, codes_p50, codes_p99, ratio, r50, rob, worst,
+                tolerant.map_or("null".to_string(), |(t50, trob, tworst)| format!(
+                    r#"{{"tau":{TAU:e},"recall_at_50":{t50:.5},"robustness_0.9_at_50":{trob:.4},"worst_1pct_recall_at_50":{tworst:.4}}}"#
+                )),
+                mean_ms, p99_ms, sha
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("index") {
-        return bench_index(&args[2..]);
+    match args.get(1).map(String::as_str) {
+        Some("index") => return bench_index(&args[2..]),
+        Some("ceiling") => return bench_ceiling(&args[2..]),
+        Some("budget") => return bench_budget(&args[2..]),
+        _ => {}
     }
     if args.len() < 3 {
         eprintln!("{USAGE}");

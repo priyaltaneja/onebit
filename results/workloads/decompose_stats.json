@@ -1,0 +1,181 @@
+{
+  "model": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+  "prompt": "cc51dc0fce8e",
+  "decoding": "greedy, seed 0; up to 2 retries at temperature 0.7",
+  "sets": {
+    "trecrag.w4": {
+      "questions_in_dataset": 105,
+      "questions_run": 105,
+      "sampled": false,
+      "ok": 105,
+      "failed": 0,
+      "needed_retry": 0,
+      "retry_calls": 0,
+      "attempts_hist": {
+        "1": 105
+      },
+      "sub_queries": 420,
+      "distinct_sub_query_strings": 420,
+      "words_per_sub_query_mean": 6.29,
+      "within_round_cosine_256d": {
+        "mean_of_round_means": 0.5155,
+        "pair_p10": 0.3667,
+        "pair_p50": 0.5101,
+        "pair_p90": 0.6742
+      }
+    },
+    "trecrag.w8": {
+      "questions_in_dataset": 105,
+      "questions_run": 105,
+      "sampled": false,
+      "ok": 105,
+      "failed": 0,
+      "needed_retry": 0,
+      "retry_calls": 0,
+      "attempts_hist": {
+        "1": 105
+      },
+      "sub_queries": 840,
+      "distinct_sub_query_strings": 840,
+      "words_per_sub_query_mean": 5.78,
+      "within_round_cosine_256d": {
+        "mean_of_round_means": 0.5276,
+        "pair_p10": 0.3769,
+        "pair_p50": 0.5259,
+        "pair_p90": 0.6853
+      }
+    },
+    "trecrag.w16": {
+      "questions_in_dataset": 105,
+      "questions_run": 105,
+      "sampled": false,
+      "ok": 105,
+      "failed": 0,
+      "needed_retry": 0,
+      "retry_calls": 0,
+      "attempts_hist": {
+        "1": 105
+      },
+      "sub_queries": 1680,
+      "distinct_sub_query_strings": 1679,
+      "words_per_sub_query_mean": 5.2,
+      "within_round_cosine_256d": {
+        "mean_of_round_means": 0.5301,
+        "pair_p10": 0.3637,
+        "pair_p50": 0.5253,
+        "pair_p90": 0.702
+      }
+    },
+    "bcp.w4": {
+      "questions_in_dataset": 830,
+      "questions_run": 300,
+      "sampled": true,
+      "ok": 300,
+      "failed": 0,
+      "needed_retry": 0,
+      "retry_calls": 0,
+      "attempts_hist": {
+        "1": 300
+      },
+      "sub_queries": 1200,
+      "distinct_sub_query_strings": 1200,
+      "words_per_sub_query_mean": 6.79,
+      "within_round_cosine_256d": {
+        "mean_of_round_means": 0.414,
+        "pair_p10": 0.2061,
+        "pair_p50": 0.3964,
+        "pair_p90": 0.654
+      }
+    },
+    "bcp.w8": {
+      "questions_in_dataset": 830,
+      "questions_run": 300,
+      "sampled": true,
+      "ok": 300,
+      "failed": 0,
+      "needed_retry": 0,
+      "retry_calls": 0,
+      "attempts_hist": {
+        "1": 300
+      },
+      "sub_queries": 2400,
+      "distinct_sub_query_strings": 2400,
+      "words_per_sub_query_mean": 6.21,
+      "within_round_cosine_256d": {
+        "mean_of_round_means": 0.4404,
+        "pair_p10": 0.2114,
+        "pair_p50": 0.413,
+        "pair_p90": 0.7225
+      }
+    },
+    "bcp.w16": {
+      "questions_in_dataset": 830,
+      "questions_run": 300,
+      "sampled": true,
+      "ok": 300,
+      "failed": 0,
+      "needed_retry": 5,
+      "retry_calls": 6,
+      "attempts_hist": {
+        "1": 295,
+        "2": 4,
+        "3": 1
+      },
+      "sub_queries": 4800,
+      "distinct_sub_query_strings": 4799,
+      "words_per_sub_query_mean": 5.58,
+      "within_round_cosine_256d": {
+        "mean_of_round_means": 0.4514,
+        "pair_p10": 0.2067,
+        "pair_p50": 0.4218,
+        "pair_p90": 0.7527
+      }
+    }
+  },
+  "timing": {
+    "date": "2026-12-11",
+    "hardware": "Apple silicon, MLX on an idle GPU (base embedding finished); CPU shared with index builds",
+    "note": "seconds for the questions decomposed in the full run; 3 TREC topics and 1 sampled BrowseComp-Plus question were reused from the smoke test (same model, prompt, greedy decoding)",
+    "trecrag": {
+      "4": {
+        "new": 102,
+        "seconds": 133,
+        "s_per_question": 1.3
+      },
+      "8": {
+        "new": 102,
+        "seconds": 277,
+        "s_per_question": 2.7
+      },
+      "16": {
+        "new": 102,
+        "seconds": 437,
+        "s_per_question": 4.3
+      }
+    },
+    "bcp": {
+      "8": {
+        "new": 299,
+        "seconds": 1033,
+        "s_per_question": 3.5
+      },
+      "4": {
+        "new": 299,
+        "seconds": 638,
+        "s_per_question": 2.1
+      },
+      "16": {
+        "new": 299,
+        "seconds": 2022,
+        "s_per_question": 6.8
+      }
+    },
+    "total_seconds": {
+      "trecrag": 847,
+      "bcp": 3693
+    },
+    "embed_seconds_28273_queries": 25,
+    "gt_256d_seconds": 187
+  },
+  "sampling": "--sample N: uniform without replacement, numpy default_rng([seed, N]); ids in <dataset dir>/sample.ids (local)"
+}

@@ -11,6 +11,7 @@ into w search queries with a small local instruct model. $0, no API.
   run    decompose questions -> data/workloads/subq/<dataset>/decomp.w<w>.jsonl
          one line per question: {id, w, subqueries: [w strings], attempts, ok}
          Resumable: ids already in the output file are skipped.
+  stats  counts, retries and within-round cosine -> results/workloads/decompose_stats.json
   build  all decompositions -> one query list and tasks files
          data/workloads/subq/queries.txt              (line i = row i; then embed it)
          data/workloads/subq/<dataset>.w<w>.tasks.jsonl      source = subq-<dataset>
@@ -36,7 +37,7 @@ identical messages to any local OpenAI-compatible server.
 Run:
   uv run scripts/decompose.py run --dataset trecrag --widths 4,8,16 --limit 5   # smoke test
   uv run scripts/decompose.py run --dataset trecrag --widths 4,8,16
-  uv run scripts/decompose.py run --dataset bcp --widths 4,8,16
+  uv run scripts/decompose.py run --dataset bcp --sample 300 --widths 8,4,16
   uv run scripts/decompose.py build
   uv run scripts/embed_queries.py --in data/workloads/subq/queries.txt --out-dir data/workloads/subq
 """
@@ -134,9 +135,20 @@ class OpenAICompat:
             return json.loads(r.read())["choices"][0]["message"]["content"]
 
 
+def sample_file(ds: str) -> Path:
+    return OUT_DIR[ds] / "sample.ids"
+
+
 def cmd_run(args) -> None:
     path, idf, textf = DATASETS[args.dataset]
     questions = [json.loads(line) for line in path.open() if line.strip()]
+    if args.sample:
+        # Seeded uniform subset without replacement, kept in drawn order so that
+        # --limit N afterwards is the first N of the sample. The ids are written
+        # next to the outputs; `build` then keeps only those questions.
+        order = np.random.default_rng([args.seed, args.sample]).permutation(len(questions))[:args.sample]
+        questions = [questions[i] for i in order]
+        sample_file(args.dataset).write_text("".join(f"{qn[idf]}\n" for qn in questions))
     if args.limit:
         questions = questions[:args.limit]
     llm = Mlx(args.model) if args.backend == "mlx" else OpenAICompat(args.base_url, args.model)
@@ -176,9 +188,10 @@ def cmd_build(args) -> None:
         for path in sorted(OUT_DIR[ds].glob("decomp.w*.jsonl"), key=lambda p: int(p.stem.split("w")[-1])):
             w = int(path.stem.split("w")[-1])
             tasks = []
+            keep = set(sample_file(ds).read_text().split()) if sample_file(ds).exists() else None
             for line in path.open():
                 d = json.loads(line)
-                if not d["ok"]:
+                if not d["ok"] or (keep is not None and d["id"] not in keep):
                     continue
                 r = []
                 for s in d["subqueries"]:
@@ -230,19 +243,74 @@ def cmd_build(args) -> None:
     log("next: uv run scripts/embed_queries.py --in data/workloads/subq/queries.txt --out-dir data/workloads/subq")
 
 
+def cmd_stats(args) -> None:
+    """Counts and checks of the decomposition outputs, and (once queries.256.f16
+    exists) the cosine between members of a round. Counts and metrics only: no
+    question or sub-query text is written."""
+    out: dict = {"model": MODEL, "prompt": prompt_sha(), "decoding": "greedy, seed 0; up to 2 retries at temperature 0.7", "sets": {}}
+    qpath, rows = SUBQ / "queries.256.f16", None
+    if qpath.exists() and (SUBQ / "queries.txt").exists():
+        texts = (SUBQ / "queries.txt").read_text(encoding="utf-8").split("\n")[:-1]
+        q = np.fromfile(qpath, dtype="<f2").reshape(-1, 256).astype(np.float32)
+        if len(q) == len(texts):
+            rows = {t: i for i, t in enumerate(texts)}
+    for ds in DATASETS:
+        keep = set(sample_file(ds).read_text().split()) if sample_file(ds).exists() else None
+        n_questions = sum(1 for line in DATASETS[ds][0].open() if line.strip())
+        for path in sorted(OUT_DIR[ds].glob("decomp.w*.jsonl"), key=lambda p: int(p.stem.split("w")[-1])):
+            w = int(path.stem.split("w")[-1])
+            lines = [json.loads(line) for line in path.open()]
+            lines = [d for d in lines if keep is None or d["id"] in keep]
+            ok = [d for d in lines if d["ok"]]
+            for d in ok:
+                subs = [re.sub(r"\s+", " ", x).strip() for x in d["subqueries"]]
+                assert len(subs) == w and all(subs) and len({x.casefold() for x in subs}) == w, f"{path}: question {d['id']} is not {w} distinct non-empty strings"
+            assert len({d["id"] for d in lines}) == len(lines), f"{path}: duplicate question ids"
+            attempts = [d["attempts"] for d in lines]
+            words = [len(x.split()) for d in ok for x in d["subqueries"]]
+            st = {"questions_in_dataset": n_questions, "questions_run": len(lines), "sampled": keep is not None,
+                  "ok": len(ok), "failed": len(lines) - len(ok),
+                  "needed_retry": sum(a > 1 for a in attempts), "retry_calls": sum(a - 1 for a in attempts),
+                  "attempts_hist": {str(a): attempts.count(a) for a in sorted(set(attempts))},
+                  "sub_queries": len(words), "distinct_sub_query_strings": len({x for d in ok for x in d["subqueries"]}),
+                  "words_per_sub_query_mean": round(float(np.mean(words)), 2) if words else None}
+            if rows is not None and ok:
+                pair, lo = [], []
+                iu = np.triu_indices(w, 1)
+                for d in ok:
+                    v = q[[rows[re.sub(r"\s+", " ", x).strip()] for x in d["subqueries"]]]
+                    v /= np.linalg.norm(v, axis=1, keepdims=True)
+                    c = (v @ v.T)[iu]
+                    pair.append(float(c.mean()))
+                    lo.append(c)
+                allc = np.concatenate(lo)
+                st["within_round_cosine_256d"] = {"mean_of_round_means": round(float(np.mean(pair)), 4),
+                                                  **{f"pair_p{p}": round(float(np.percentile(allc, p)), 4) for p in (10, 50, 90)}}
+            out["sets"][f"{ds}.w{w}"] = st
+            log(f"{ds}.w{w}: {st}")
+    dst = REPO / "results" / "workloads" / "decompose_stats.json"
+    old = json.loads(dst.read_text()) if dst.exists() else {}
+    if "timing" in old:
+        out["timing"] = old["timing"]      # recorded by hand from the run log
+    out["sampling"] = "--sample N: uniform without replacement, numpy default_rng([seed, N]); ids in <dataset dir>/sample.ids (local)"
+    dst.write_text(json.dumps(out, indent=2) + "\n")
+    log(f"wrote {dst}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "build"])
+    ap.add_argument("cmd", choices=["run", "build", "stats"])
     ap.add_argument("--dataset", choices=list(DATASETS), default="trecrag")
     ap.add_argument("--widths", default="4,8,16")
-    ap.add_argument("--limit", type=int, default=None, help="only the first N questions")
+    ap.add_argument("--sample", type=int, default=None, help="seeded random subset of N questions (written to <dataset dir>/sample.ids)")
+    ap.add_argument("--limit", type=int, default=None, help="only the first N questions (of the sample, with --sample)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--retries", type=int, default=3)
     ap.add_argument("--model", default=MODEL)
     ap.add_argument("--backend", choices=["mlx", "openai"], default="mlx")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
     args = ap.parse_args()
-    {"run": cmd_run, "build": cmd_build}[args.cmd](args)
+    {"run": cmd_run, "build": cmd_build, "stats": cmd_stats}[args.cmd](args)
 
 
 if __name__ == "__main__":

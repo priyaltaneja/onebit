@@ -1,0 +1,98 @@
+{
+ "index": "data/index/msmarco_n880_s1.2_b6",
+ "fingerprint": "13eb8c597390e424",
+ "nlist": 880,
+ "slack": 1.2,
+ "set": "dev",
+ "queries": 6980,
+ "k": 50,
+ "rows": [
+  {
+   "nprobe": 1,
+   "routing_recall": 0.37901432664756446,
+   "robustness_0.9": 0.12851002865329514,
+   "worst_1pct": 0.0,
+   "codes_mean": 10248.998853868196,
+   "codes_p99": 12058
+  },
+  {
+   "nprobe": 2,
+   "routing_recall": 0.5109340974212034,
+   "robustness_0.9": 0.201432664756447,
+   "worst_1pct": 0.0,
+   "codes_mean": 20443.12564469914,
+   "codes_p99": 24116
+  },
+  {
+   "nprobe": 4,
+   "routing_recall": 0.6348853868194843,
+   "robustness_0.9": 0.2974212034383954,
+   "worst_1pct": 0.0,
+   "codes_mean": 40878.62134670487,
+   "codes_p99": 48232
+  },
+  {
+   "nprobe": 8,
+   "routing_recall": 0.736489971346705,
+   "robustness_0.9": 0.4098853868194842,
+   "worst_1pct": 0.01285714285714286,
+   "codes_mean": 81531.8041547278,
+   "codes_p99": 96464
+  },
+  {
+   "nprobe": 16,
+   "routing_recall": 0.8203209169054442,
+   "robustness_0.9": 0.5459885386819484,
+   "worst_1pct": 0.05685714285714287,
+   "codes_mean": 162840.81088825216,
+   "codes_p99": 192928
+  },
+  {
+   "nprobe": 32,
+   "routing_recall": 0.885753581661891,
+   "robustness_0.9": 0.6876790830945558,
+   "worst_1pct": 0.15457142857142858,
+   "codes_mean": 325777.16604584525,
+   "codes_p99": 381751
+  },
+  {
+   "nprobe": 64,
+   "routing_recall": 0.935243553008596,
+   "robustness_0.9": 0.8121776504297994,
+   "worst_1pct": 0.3094285714285716,
+   "codes_mean": 650345.4206303725,
+   "codes_p99": 736143
+  },
+  {
+   "nprobe": 128,
+   "routing_recall": 0.9681747851002865,
+   "robustness_0.9": 0.9067335243553009,
+   "worst_1pct": 0.5228571428571427,
+   "codes_mean": 1298791.5190544412,
+   "codes_p99": 1424361
+  },
+  {
+   "nprobe": 256,
+   "routing_recall": 0.9873810888252149,
+   "robustness_0.9": 0.9716332378223496,
+   "worst_1pct": 0.7114285714285712,
+   "codes_mean": 2601452.4438395416,
+   "codes_p99": 2778376
+  },
+  {
+   "nprobe": 512,
+   "routing_recall": 0.9974813753581662,
+   "robustness_0.9": 0.9975644699140401,
+   "worst_1pct": 0.9045714285714282,
+   "codes_mean": 5206448.974641833,
+   "codes_p99": 5405667
+  }
+ ],
+ "min_nprobe_for_95pct": {
+  "p50": 26,
+  "p90": 219,
+  "p99": 543,
+  "mean": 73.6269340974212,
+  "max": 858
+ }
+}

@@ -179,7 +179,7 @@ fn build_then_bench_then_load_from_the_saved_index() {
     assert!(r50 > 0.9 && r50 >= partial["recall_at_50"].as_f64().unwrap(), "recall@50 = {r50}");
     assert_eq!(exhaustive["alt_recall_at_50"], exhaustive["recall_at_50"]);
 
-    // TSV: qid, docid, rank, score; 50 lines per query, ranks 1..=50, scores falling.
+    // TSV: qid, rank, pid, score (eval_run.py's format); 50 lines per query, ranks 1..=50, scores falling.
     let tsv = std::fs::read_to_string(tmp.path("hits/run.p16.k3000.tsv")).unwrap();
     let rows: Vec<Vec<&str>> = tsv.lines().map(|l| l.split('\t').collect()).collect();
     assert_eq!(rows.len(), NQ * 50);
@@ -187,8 +187,8 @@ fn build_then_bench_then_load_from_the_saved_index() {
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.len(), 4);
         assert_eq!(row[0], (1000 + i / 50).to_string(), "qid comes from --qids");
-        assert!(row[1].parse::<usize>().unwrap() < N);
-        assert_eq!(row[2], (i % 50 + 1).to_string());
+        assert_eq!(row[1], (i % 50 + 1).to_string());
+        assert!(row[2].parse::<usize>().unwrap() < N);
         if i % 50 > 0 {
             assert!(row[3].parse::<f32>().unwrap() <= rows[i - 1][3].parse::<f32>().unwrap());
         }
@@ -207,7 +207,7 @@ fn build_then_bench_then_load_from_the_saved_index() {
     for (i, row) in rows.iter().enumerate() {
         let at = (i / 50) * 204 + 4 + (i % 50) * 4;
         let id = u32::from_le_bytes(ivecs[at..at + 4].try_into().unwrap());
-        assert_eq!(id.to_string(), row[1], "hit {i}");
+        assert_eq!(id.to_string(), row[2], "hit {i}");
     }
     // A truth file for another collection is refused, not scored.
     let ids: Vec<u8> = (0..NQ).flat_map(|_| std::iter::once(50u32).chain(5000..5050).flat_map(u32::to_le_bytes)).collect();
@@ -299,4 +299,107 @@ fn build_then_bench_then_load_from_the_saved_index() {
     assert!(err.contains("checksum"), "{err}");
     let err = run_refused(dir, bench, &["index", "--index", "idx", "--queries", "queries.64.f16", "--qdim", "64", "--truth", "gt.ivecs"]);
     assert!(err.contains("checksum"), "{err}");
+}
+
+/// B5 additions: `build-index --reuse-partition`, `bench index
+/// --truth-scores` (tie-tolerant recall), `bench ceiling` and `bench budget`.
+#[test]
+fn reuse_a_partition_then_ceiling_tolerant_recall_and_budgets() {
+    let tmp = TempDir::new("b5");
+    let dir = tmp.0.as_path();
+    let (build, gt, bench) = (env!("CARGO_BIN_EXE_build-index"), env!("CARGO_BIN_EXE_gt"), env!("CARGO_BIN_EXE_bench"));
+    const DEPTH: usize = 500;
+
+    let (base, queries) = (clustered(N, 1), clustered(NQ, 2));
+    write_f16(&tmp.path("base64.f16"), &base);
+    std::fs::write(tmp.path("meta.json"), format!(r#"{{"n": {N}, "dims": {{"base64.f16": {DIM}}}}}"#)).unwrap();
+    write_f16(&tmp.path("queries.64.f16"), &queries);
+
+    // ---- one partition, two tier-2 widths --------------------------------------
+    run(dir, build, &["--rows", "base64.f16", "--nlist", "16", "--tier2-bits", "6", "--out", "idx6"]);
+    let reused = run(dir, build, &["--rows", "base64.f16", "--reuse-partition", "idx6", "--tier2-bits", "8", "--out", "idx8"]);
+    assert!(reused.contains("partition reused from idx6"), "{reused}");
+    let (m6, m8) = (json(&tmp.path("idx6/manifest.json")), json(&tmp.path("idx8/manifest.json")));
+    assert_eq!(m6["fingerprint"], m8["fingerprint"]);
+    assert_eq!((m6["tier2"]["bits"].as_u64(), m8["tier2"]["bits"].as_u64()), (Some(6), Some(8)));
+    assert_eq!((&m8["nlist"], &m8["slack"], &m8["seed"], &m8["train"]), (&m6["nlist"], &m6["slack"], &m6["seed"], &m6["train"]));
+    assert_eq!(m8["build_env"]["reused_partition"]["fingerprint"], m6["fingerprint"]);
+    assert_eq!(m8["build"]["train_secs"], m6["build"]["train_secs"], "the partition's statistics are carried over");
+    // Everything but tier 2 is the same bytes.
+    for file in ["offsets.u64", "ids.u32", "tier1.u8", "alpha.f16", "centroids.f32", "anchors.f32", "list_of.u32"] {
+        assert_eq!(std::fs::read(tmp.path(&format!("idx6/{file}"))).unwrap(), std::fs::read(tmp.path(&format!("idx8/{file}"))).unwrap(), "{file}");
+    }
+    let record = |bits: usize| (64 + N * ((DIM * bits).div_ceil(8) + 4)) as u64;
+    assert_eq!(std::fs::metadata(tmp.path("idx6/tier2.u8")).unwrap().len(), record(6));
+    assert_eq!(std::fs::metadata(tmp.path("idx8/tier2.u8")).unwrap().len(), record(8));
+    // A new partition and a reused one cannot both be asked for.
+    let err = run_refused(dir, build, &["--rows", "base64.f16", "--reuse-partition", "idx6", "--nlist", "8", "--out", "idx9"]);
+    assert!(err.contains("--nlist describes a new partition"), "{err}");
+    assert!(!tmp.path("idx9").exists());
+
+    // ---- exact top-500 and its scores (on the f16-rounded values, as stored) ---
+    run(dir, gt, &["--rows", "base64.f16", "--dim", "64", "--queries", "queries.64.f16", "--qdim", "64", "--k", "500", "--out", "top500.ivecs"]);
+    let rounded = |v: &[f32]| -> Vec<f32> { v.iter().map(|&x| f16::from_f32(x).to_f32()).collect() };
+    let (base, queries) = (rounded(&base), rounded(&queries));
+    let ivecs = std::fs::read(tmp.path("top500.ivecs")).unwrap();
+    let mut fvecs = Vec::new();
+    for (qi, row) in ivecs.chunks_exact(4 + 4 * DEPTH).enumerate() {
+        fvecs.extend((DEPTH as u32).to_le_bytes());
+        let q = &queries[qi * DIM..(qi + 1) * DIM];
+        for id in row[4..].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) {
+            let dot: f32 = q.iter().zip(&base[id * DIM..(id + 1) * DIM]).map(|(a, b)| a * b).sum();
+            fvecs.extend(dot.to_le_bytes());
+        }
+    }
+    std::fs::write(tmp.path("top500.fvecs"), fvecs).unwrap();
+    let lines = |tmp: &TempDir| -> Vec<Value> {
+        std::fs::read_to_string(tmp.path("results/runs.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+
+    // ---- bench ceiling: 2 variants x 4 widths, wider is never worse -------------
+    let q = ["--queries", "queries.64.f16", "--qdim", "64"];
+    let out = run(dir, bench, &[&["ceiling", "--index", "idx6", "--rows", "base64.f16", "--cands", "top500.ivecs", "--cand-scores", "top500.fvecs"][..], &q[..]].concat());
+    assert!(out.contains("tier-2 ceiling test"), "{out}");
+    let rows = lines(&tmp);
+    assert_eq!(rows.len(), 8);
+    for variant in rows.chunks(4) {
+        let recall: Vec<f64> = variant.iter().map(|r| r["recall_at_50_top500"].as_f64().unwrap()).collect();
+        let rmse: Vec<f64> = variant.iter().map(|r| r["score_rmse"].as_f64().unwrap()).collect();
+        assert!(recall.windows(2).all(|w| w[0] <= w[1] + 0.02) && recall[3] > 0.9, "{recall:?}");
+        assert!(rmse.windows(2).all(|w| w[0] > w[1]), "{rmse:?}");
+        for r in variant {
+            assert_eq!(r["index"], "tier2_ceiling_saved");
+            assert!(r["tolerant_recall_at_50_top500"].as_f64() >= r["recall_at_50_top500"].as_f64());
+        }
+    }
+
+    // ---- bench index with scores: tolerant recall is never below strict ---------
+    let truth = ["--truth", "top500.ivecs", "--truth-scores", "top500.fvecs"];
+    run(dir, bench, &[&["index", "--index", "idx8", "--nprobe", "4,16", "--kprime", "3000"][..], &q[..], &truth[..]].concat());
+    let rows = lines(&tmp);
+    assert_eq!(rows.len(), 10);
+    for r in &rows[8..] {
+        let t = &r["tolerant"];
+        assert!(t["recall_at_50"].as_f64() >= r["recall_at_50"].as_f64() && t["recall_at_10"].as_f64() >= r["recall_at_10"].as_f64());
+        assert_eq!(t["ambiguous_queries"], 0);
+        assert_eq!(r["tier2"]["bits"], 8);
+    }
+    // Scores of another shape than the truth are refused.
+    let err = run_refused(dir, bench, &[&["index", "--index", "idx8", "--truth", "top500.ivecs", "--truth-scores", "top500.ivecs"][..], &q[..]].concat());
+    assert!(err.contains("--truth-scores"), "{err}");
+
+    // ---- bench budget: per nprobe a fixed row and two eps rows ------------------
+    let out = run(dir, bench, &[&["budget", "--index", "idx6", "--fit-queries", "queries.64.f16", "--nprobe", "2,4", "--kprime", "300"][..], &q[..], &truth[..]].concat());
+    assert!(out.contains("eps capped [1,4]") && out.contains("eps free [1,16]"), "{out}");
+    let rows = lines(&tmp);
+    assert_eq!(rows.len(), 16);
+    for group in rows[10..].chunks(3) {
+        assert_eq!((group[0]["budget"].as_str(), group[1]["budget"].as_str()), (Some("fixed"), Some("epsilon")));
+        let fixed = group[0]["codes_scanned_mean"].as_f64().unwrap();
+        for r in group {
+            assert_eq!(r["sweep"], "budget");
+            // Fitted and evaluated on the same queries here: at least the fixed budget's work.
+            assert!(r["codes_scanned_mean"].as_f64().unwrap() >= fixed, "{r}");
+        }
+    }
 }

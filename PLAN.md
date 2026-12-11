@@ -57,6 +57,8 @@ Evidence and sources: [docs/research.md](docs/research.md) (2025–26 sweep at t
 | Tier-2 rerank | 30–100 µs | k′ = 500–1000, 132 B records, prefetched |
 | **Total** | **~250–630 µs** | feasible only near nlist ≈ 2.2k with a fast kernel. The B5 sweep decides |
 
+**B5 result (2026-12-11): the scan estimate was wrong by about 8×.** On the dev queries recall@50 ≥ 0.95 needs nprobe 256 of 2,200, i.e. 1.04 M codes (11.7% of the corpus), not 90–180k: the scan is about 2.2 ms of a 2.3 ms query (≈ 400 QPS/core, provisional), and the centroid stage measures 55–70 µs. The rates in the table held (0.44–0.55 G codes/s; rerank 50 ns per record); the *amount of work* did not, because routing is the bottleneck (64 lists hold only 0.90 of the true top-50). The 1,500 QPS/core target is met only at nprobe ≈ 64 (recall@50 0.89, −0.030 nDCG@10). Closing that gap is T2's and T3's job. README, "B5: MS MARCO 8.8M".
+
 ### 1B extrapolation
 A per-stage roofline (bytes and time per query at 1B, including a ~113-shard scatter-gather row), plus a thread-scaling run to measure memory-bandwidth contention. Predicted vs measured must be within 2× at 8.8M. We never claim measured 1B.
 
@@ -108,6 +110,7 @@ B0: embed → 768-d f16 (13.6 GB, mmap, eval only)        q (precomputed embeddi
   - **Ceiling test (B2 exit):** take the exact 256-d top-500, re-rank it with tier 2, and require recall@50 ≥ 0.97. Rough estimate: tier-2 dot error σ ≈ 0.007 against a likely rank spacing near rank 50 of 0.0005–0.001, so this may fail.
   - **B2 result (dbpedia-100k, 256-d):** the 4-bit code fails, 0.915 for x and 0.930 for the residual. The bit width is now configurable, b ∈ {4, 5, 6, 8} (132 / 164 / 196 / 260 B), for both variants. On dbpedia 5 bits still fail (0.958 / 0.964) and 6 bits pass (0.978 / 0.982). Full table in the README.
   - **Decision rule (B5):** repeat the ceiling test on MS MARCO for every (b, variant) and take the **smallest b that reaches 0.97**. Until then the default stays the 4-bit residual code. dbpedia does not decide this: it is another model, and the verdict depends on the rank-50 score gap.
+  - **Decided (B5, 2026-12-11): 6-bit residual, 196 B.** MS MARCO dev, 6,980 queries, strict / tie-tolerant recall@50: residual 4-bit 0.938 / 0.939 (fail), 5-bit 0.9686 / 0.9702 (on the line: fails strict, passes tolerant by 0.0002), **6-bit 0.9836 / 0.9853**, 8-bit 0.9955 / 0.9969; direct is 0.3–3.9 points lower at every width. 5 bits was not taken: its verdict depends on the scoring convention and end to end it needs 50% more scan than 6 bits to reach recall@50 0.95. 8 bits also passes and reaches 0.95 with 25% less scan for +64 B/vector of warm memory; it is the documented alternative when that memory is free. `build-index` defaults to 6.
   - **Fallbacks, in order:**
     1. 4-bit code of the *residual* (about 23% less error);
     2. 8-bit (260 B);
@@ -294,7 +297,7 @@ B0: embed → 768-d f16 (13.6 GB, mmap, eval only)        q (precomputed embeddi
 | 3–4 | **B2** | `quant.rs`: anchor residual codes, α′, scalar estimator, tier-2 codes, ablation encoders | P | property tests; ablation rows 1–6 on dbpedia; **tier-2 ceiling test** |
 | 4–6 | **B3** | `kernel.rs`: u8 lookup-table kernel, scalar → NEON, float stage | P | ladder tests; ≥ 0.5 G codes/s/core in L2; recall within 0.5 pt of f32 |
 | 6–7 | **B4** | `search.rs`: full pipeline, `Scratch`, partial sort, **zero-allocation test** | P | recall@50 ≥ 0.95 vs 256-d truth on dbpedia; zero-alloc test passes |
-| 7–8 | **B5** | MS MARCO: ground truth, mmap store, build, sweeps (slack × list size × nprobe × k′), thread scaling, roofline | C + P | §1 targets reported with stage split, nDCG/MRR deltas, ceiling row |
+| 7–8 | **B5** | MS MARCO: ground truth, mmap store, build, sweeps (slack × list size × nprobe × k′), thread scaling, roofline | C + P | §1 targets reported with stage split, nDCG/MRR deltas, ceiling row. **Done 2026-12-11. Decided default: nlist 2,200, slack 1.2, 6-bit residual tier 2, nprobe 256, k′ 2,000** (the only list size inside the 15-min build target, 4.5 min; slack 1.2 bounds work at no recall cost; 6 bits by the ceiling rule; nprobe 256 / k′ 2,000 is the least work reaching recall@50 ≥ 0.95, strict 0.9547). dev nDCG@10 0.4063 = −0.0138 [−0.0170, −0.0106] vs exact 768-d. The 1,500 QPS/core target is **missed** at this quality (≈ 400, provisional) |
 | 6–8 | **E2** | Workloads (all 4 sources) | C | probed-list overlap per source and w |
 | 9 | **E3** | Baseline report + offline FAISS curve | C + P | full metrics table, CCDFs, attribution table |
 | | | **→ Base gate. Paid compute unlocks.** | | |
@@ -304,14 +307,34 @@ B0: embed → 768-d f16 (13.6 GB, mmap, eval only)        q (precomputed embeddi
 | 12–13 | **P2** | Linux bare-metal: AVX2 kernel, pinned p99.9, rounds at w ≤ 32, FAISS under the same load generator | C + P | Linux tables in README |
 | 13–14 | — | Write-up: README results, "what I got wrong", honest caveats | C + P | — |
 
-**If behind, cut in this order:** T1's admission control → T2's SOAR variant → T3's learned model (keep the ε-rule) → E2's kNN source.
+**T4 (gated, added 2026-12-11 at Priyal's request): burst-batched scan.** Scan each probed list once for all queries of one agent round that probe it (per-query lookup tables, shared block loads), instead of once per query. It's the only planned tail fix specific to fan-out.
+- **When:** only after B5 + E3 and T1–T3 are committed. It must not displace P2 or the write-up. Time-box: ~1 day of agent work, then stop and report. $0 compute.
+- **Go/no-go gate, measured before any T4 code:**
+  1. Overlap computed on the **real B5 index centroids**, at the **B5 operating nprobe**. Proxy centroids don't count.
+  2. Source: **decomposed sub-queries only** (E2 source 2). The kNN, drg and bcp-traj sources are context only; out-of-domain queries inflate overlap.
+  3. **Statistic:** shared-scan fraction (1 − distinct lists ÷ (w·nprobe)) **≥ 25% at w = 8**, AND clearly above the shuffled control at the same w and nprobe. (E2b also reported pairwise Jaccard, 0.19–0.28, which would fail a 30% bar. The gate uses the shared fraction because that's the share of list visits a batched scan merges.)
+  4. If the gate fails, don't build; write the negative result into the README with the numbers.
+  - First reading (E2b, nlist 2200, nprobe 16–64): trecrag w8 shared 0.49 / 0.52 / 0.55 vs shuffled 0.12 / 0.18 / 0.26; bcp w8 0.49 / 0.53 / 0.57 vs 0.16 / 0.23 / 0.33. This passes, but it must be re-measured at the operating nprobe (256).
+- **Design constraints (each one a test):**
+  - every query's batched result is bit-identical to running it alone (ids and score bits), property-tested across w and nprobe;
+  - zero allocations per round (extend tests/zero_alloc.rs);
+  - batch only queries that arrive together in one round, with no waiting window (a windowed variant would be a separate labelled row);
+  - the w = 1 path is unchanged, with overhead within the A/A spread;
+  - per-round work is bounded: cap the union of lists per round, or fall back to unbatched.
+- **Exit:**
+  - round p95/p99 drops beyond the A/A spread at equal recall@50, Robustness-0.9@50 and offered QPS, on the decomposed workload;
+  - list scans and codes saved per round, measured vs predicted from the overlap statistic;
+  - the shuffled control shows ~no gain;
+  - README caveat: no public trace shows parallel width, so w is constructed, and the claim is scoped to that.
+
+**If behind, cut in this order:** T4 → T1's admission control → T2's SOAR variant → T3's learned model (keep the ε-rule) → E2's kNN source.
 **Never cut:** the zero-allocation test, the tier-2 ceiling test, the quality-in-every-row rule, and P2.
 
 ## 6. After v1 (only if v1 is solid)
 - **P1: embedding-model bake-off.** Qwen3-Embedding-0.6B and voyage-4-nano vs arctic-m-v1.5 at equal bytes, measuring nDCG and recall. About $5.
 
 ## 7. v2 / not built (documented in the README as future work)
-- **T4: task-batched scan.** Gate it on probed-list overlap ≥ 30% in real parallel sub-query sets (CoWalk, CaGR-RAG). Nobody has published the in-memory CPU version.
+- **T4** moved into v1 as a gated milestone (§5).
 - **T5: near-duplicate query cache** (DeepResearchGym's 32% repetition; HaS, QVCache).
 - **T6: centroid stage at 1B scale.** 100k centroids, two-level or 1-bit, as a microbenchmark.
 - **Engine features:** auction-based assignment; a SAQ-style tier 2 on 768-d (unless the §1 decision rule pulls it into v1).

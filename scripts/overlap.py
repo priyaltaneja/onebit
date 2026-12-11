@@ -20,16 +20,16 @@ queries this script reports, per tasks file and nprobe:
                  unions of consecutive rounds (for the w = 1 drg source this
                  is the overlap between consecutive steps of a session)
 
-Centroid file: `.fvecs` (what `onebit::io::write_fvecs(path, &ivf.centroids)`
-writes), `.npy`, or raw little-endian f32 with --dim. The Rust side has no
-centroid dump yet (2026-12-10), so the numbers produced so far use
-`proxy-centroids`: a plain spherical k-means on a sample of the finished base
-shards. Those are PROVISIONAL PROXY centroids: not balanced, not the engine's,
-trained on a sample of the first part of the collection.
+Centroid file: `.fvecs` (every saved index directory has `centroids.fvecs`),
+`.npy`, or raw little-endian f32 with --dim. `proxy-centroids` is the stand-in
+used before an index existed: a plain spherical k-means on a sample of the
+base shards, not balanced and not the engine's. Its numbers are superseded by
+results/workloads/overlap.<index name>.json.
 
 Run:
   uv run scripts/overlap.py proxy-centroids --nlist 2200
   uv run scripts/overlap.py suite --centroids data/workloads/proxy_centroids.nlist2200.fvecs --label proxy
+  uv run scripts/overlap.py suite --centroids data/index/msmarco_n2200_s1.2_b6/centroids.fvecs --label msmarco_n2200_s1.2_b6
   uv run scripts/overlap.py compute --centroids C.fvecs --queries Q.256.f16 --tasks a.jsonl b.jsonl
 """
 
@@ -188,7 +188,9 @@ def overlap(tasks: list, q: np.ndarray, c: np.ndarray, nprobes: list[int], max_t
             if not v:
                 return None
             a = np.array(v)
-            return {"mean": float(a.mean()), "se": float(a.std(ddof=1) / np.sqrt(len(a))) if len(a) > 1 else None, "n": len(a)}
+            return {"mean": float(a.mean()), "se": float(a.std(ddof=1) / np.sqrt(len(a))) if len(a) > 1 else None, "n": len(a),
+                    "p10": float(np.percentile(a, 10)), "p50": float(np.percentile(a, 50)), "p90": float(np.percentile(a, 90)),
+                    "share_ge_0.3": float((a >= 0.3).mean())}
 
         res["nprobe"][str(p)] = {"jaccard": ms(jac), "distinct": ms(distinct), "next_jaccard": ms(nxt)}
     return res
