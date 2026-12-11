@@ -1,0 +1,7 @@
+{"index":"flat","n":99000,"dim":3072,"queries":1000,"recall_at_10":1.00000,"qps_per_core":37.57,"p50_ms":26.4121,"p95_ms":27.5580,"p99_ms":29.5825,"max_ms":43.5676}
+{"index":"flat","n":99000,"dim":1536,"queries":1000,"recall_at_10":0.89110,"qps_per_core":85.82,"p50_ms":11.4118,"p95_ms":12.5230,"p99_ms":13.4007,"max_ms":23.7469}
+{"index":"flat","n":99000,"dim":1024,"queries":1000,"recall_at_10":0.83350,"qps_per_core":134.24,"p50_ms":7.1743,"p95_ms":8.3831,"p99_ms":8.6569,"max_ms":10.3190}
+{"index":"flat","n":99000,"dim":512,"queries":1000,"recall_at_10":0.72100,"qps_per_core":304.93,"p50_ms":3.2318,"p95_ms":3.5126,"p99_ms":3.7777,"max_ms":5.7262}
+{"index":"flat","n":99000,"dim":256,"queries":1000,"recall_at_10":0.56690,"qps_per_core":678.14,"p50_ms":1.4603,"p95_ms":1.5928,"p99_ms":1.8112,"max_ms":2.1223}
+{"index":"flat","n":99000,"dim":128,"queries":1000,"recall_at_10":0.39410,"qps_per_core":1390.08,"p50_ms":0.7112,"p95_ms":0.8004,"p99_ms":0.8664,"max_ms":1.5309}
+{"index":"flat","n":99000,"dim":64,"queries":1000,"recall_at_10":0.21850,"qps_per_core":2752.99,"p50_ms":0.3584,"p95_ms":0.4071,"p99_ms":0.4515,"max_ms":0.6522}
