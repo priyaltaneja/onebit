@@ -84,21 +84,40 @@ One subtlety: the simulation reuses the *recorded* service times. If interferenc
 
 The simulator is tested against queueing theory in `scripts/test_analyze_load.py`: it reproduces the mean wait of M/M/1 (ρ/(μ−λ)), M/D/1 (ρ/(2μ(1−ρ)), exactly half of M/M/1 because constant service removes half the variability), and M/M/3 (Erlang C) to within a few percent on 600k-job traces.
 
-## 6. Bootstrap confidence intervals, resampled over rounds
+## 6. Bootstrap confidence intervals: blocks of time, never single queries
 
-A percentile from one run is an estimate. The bootstrap gives it an interval without assuming a distribution: resample the data with replacement many times (1,000 by default), recompute the percentile each time, and report the middle 95% of those values.
+A percentile from one run is an estimate. The bootstrap gives it an interval without assuming a distribution: resample the data with replacement many times (1,000 by default), recompute the percentile each time, and report the middle 95% of those values. What matters is the *unit* that is resampled, because the bootstrap treats units as independent.
 
-**The resampling unit is the round, not the query.** Sub-queries of one round share a burst and a queue state; they are strongly correlated. Treating 80,000 correlated sub-queries as 80,000 independent samples would make every interval far too narrow. So the script draws rounds with replacement and carries each round's sub-queries along with it (a cluster bootstrap). Task metrics resample tasks. The same resample feeds the measured and simulated percentiles, which is how the measured ÷ simulated ratio gets its own interval.
+**Not the query.** Sub-queries of one round share a burst and a queue state; they are strongly correlated. Treating 80,000 correlated sub-queries as 80,000 independent samples would make every interval far too narrow. A round's sub-queries always travel together (a cluster bootstrap), and task metrics resample tasks.
 
-**What the interval does not cover.** It captures sampling error *within* one run. It assumes rounds are independent of each other, which fails when one long stall hits thousands of consecutive rounds, and it knows nothing about the machine being in a different state on the next run. That is what the A/A check is for.
+**Not the round either: the default unit is a block of time** (`--bootstrap block`, E3). Rounds that are released close together wait in the same backlog, and one stall of the machine makes every round of that moment slow. So rounds are not independent of their neighbours. The block bootstrap cuts the run into 1-second blocks of round release time (`--block-secs`), draws whole blocks with replacement (as many as the run has), and takes every round of each drawn block. Dependence inside a second stays inside the unit; a 30 ms stall is resampled as one event instead of as its ~hundred victims. Task metrics do the same with the task's first release. The number of rounds in a resample varies a little, as it should: how many rounds a second holds is itself random.
+
+- `--bootstrap iid` is the older scheme (rounds drawn independently), kept for comparison. On independent data the two agree (tested: interval widths within 25%). On a synthetic trace with stalls, where a few random seconds make 60% of their units 50× slower, the i.i.d. interval for the share of slow units is more than 3× too narrow and covers the truth in under 60% of trials; the block interval covers it in over 80% (`test_block_bootstrap_is_wider_and_better_calibrated_under_stalls`). On the E3 runs the block interval of round p95 is 2 to 6× wider than the i.i.d. one for single-round tasks and 11 to 16× wider for DRG sessions, whose rounds chain on each other (README, E3).
+- **How long a block?** It must be longer than the dependence (queue busy periods and stalls: tens of milliseconds here, up to a few hundred at ρ = 0.9) and short enough to leave many blocks. One second gives 70 to 300 blocks per pooled E3 point (and only 12 for the 12-second null runs, whose block intervals are rough). A run shorter than about 20 blocks cannot support a block interval; the report prints the block count.
+- The same resample feeds the measured and simulated percentiles, which is how the measured ÷ simulated ratio gets its own interval.
+
+**What the interval still does not cover.** It captures sampling error *within* the runs given to it. It knows nothing about the machine being in a different state on another day. That is what pooling several runs and the A/A check are for.
+
+### Pooling the runs of one point (arrival seeds)
+
+PLAN §4.4 asks for ≥ 5 arrival seeds per key point. `analyze_load.py RUN --pool RUN2 RUN3 …` (and `scripts/e3_report.py`) analyse them as one point: `pool_runs` renumbers the tasks and shifts each run to start well after the previous one ended, so the simulation's queue is empty at every boundary (each run is in effect simulated alone) and no bootstrap block contains rounds of two runs. The report gives the pooled percentiles, their block-bootstrap intervals, and the per-run range of each percentile, which is the direct view of seed-to-seed (and minute-to-minute) variation.
 
 ## 7. The A/A noise floor
 
 Run the identical configuration twice and compare (`--aa`). The true difference is zero, so whatever difference appears is noise: thermal state, background processes, scheduler luck. The rule from PLAN §4.4: **no claimed improvement may be smaller than the A/A spread.**
 
-The script reports, for each percentile, B − A with a bootstrap interval on the difference, and whether that interval excludes zero. On a quiet machine it should not. If it does, as in the provisional runs taken on a loaded laptop, between-run variation is larger than within-run sampling error, the bootstrap intervals alone are too optimistic, and comparisons need several interleaved runs per configuration.
+The script reports, for each percentile, B − A with a bootstrap interval on the difference (block bootstrap by default), and whether that interval excludes zero. On a quiet machine it should not. If it does, between-run variation is larger than within-run sampling error, the intervals alone are too optimistic, and comparisons need several interleaved runs per configuration. `--aa-pool` pools further runs into the B side, so a whole multi-seed point can be compared with its repetition.
 
 Two runs count as an A/A pair when their `config_hash` matches. Pass `--sat-qps` to both so they offer exactly the same rate (otherwise each measures its own saturation and the rates differ slightly).
+
+## 7a. What else the analysis reports (E3)
+
+- **SLO attainment** is the share of rounds within a bound. The bounds are a flag (`--slo-ms 2,5,10,25,50,100`), because they only mean something relative to the service time: at 3.5 ms per query and w = 8 on three workers no round can finish under 10 ms. **Goodput at 99% attainment** is computed across the runs of a load sweep (`scripts/e3_report.py`): the largest tested offered load at which at least 99% of rounds meet the bound.
+- **Utilisation** is the share of worker time spent serving (Σ service ÷ (c × span)). It is what ρ turned out to be. The nominal ρ is a fraction of the *closed-loop* saturation throughput; if queries are served faster at partial load than at saturation (they are on the M5: 2.4 to 4.5 ms depending on load against 5.2 ms closed-loop, see the README), utilisation is below the nominal ρ.
+- **Tail attribution** (`attribute_tail`, PLAN §4.3). For the slowest 0.1% of sub-queries (`--tail-frac`): response = wait + service; service minus rerank time is regressed on codes scanned by least squares over all measured queries; the fit is what the work explains and the residual is everything else that happened while the query was on a worker (preemption, contention, cache and page effects). The excess of each tail query's response over the median response is split into queue wait, large work (slope × codes above the median), rerank, and service residual, and the query is classed by the largest part. "Unexplained" is the residual class. **Page faults are not recorded on macOS** (the `getrusage` per-thread counter PLAN names is Linux-only), so a fault during the scan lands in the residual. The report also gives the residual's own p99 and maximum, and the median service time by the number of other workers busy at dequeue (0 … c − 1), a direct view of interference between workers.
+- **Query p99.9** is still computed, but it is not a claim on the Mac (PLAN §4.4).
+
+`scripts/e3_runs.py` is the E3 measurement plan as code (phases `null`, `sat`, `grid`, `aa`, `dispersed`, `drg`; interleaved order; resumable), and `scripts/e3_report.py` pools, analyses, attaches quality from the offline `bench index --out-ids` runs of the same configuration, and writes `results/e3/report.md` and the plots.
 
 ## 8. How the generator is built
 
@@ -155,6 +174,13 @@ cargo run --release --bin load -- --engine null --null-us 100 --workers 3 --mode
 uv run scripts/analyze_load.py results/load/null_w8_a.json
 uv run scripts/analyze_load.py results/load/null_w8_a.json --aa results/load/null_w8_b.json
 uv run scripts/analyze_load.py results/load/null_w8_a.json --plot results/load/null_w8_a_ccdf.png
+#    Options: --bootstrap block|iid [block]  --block-secs 1.0  --slo-ms 2,5,10,25,50,100
+#             --pool RUN2.json RUN3.json (more seeds of the same point)  --tail-frac 0.001
+
+# 3a. The whole E3 baseline: runs, pooled analysis, tables, plots
+uv run scripts/e3_runs.py all        # or: null | sat | grid | aa | dispersed | drg
+uv run scripts/e3_report.py analyze && uv run scripts/e3_report.py tables && uv run scripts/e3_report.py plots
+uv run scripts/faiss_compare.py build && uv run scripts/faiss_compare.py sweep --passes 3
 
 # 4. A real index under the same load shape (saturation measured first, in-process)
 cargo run --release --bin load -- --engine ivf --data data/dbpedia100k --dims 256 \
@@ -201,6 +227,9 @@ Each load run writes `<out>.json` (config, config hash, git SHA with `-dirty` if
 - **Records are CSV, not Parquet.** PLAN §4.2 says Parquet; CSV avoids a heavy dependency for now and holds the same columns. At 10⁶ sub-queries the file is about 85 MB.
 - **The simulation replays recorded release times.** For multi-round burst tasks, later rounds' release times already contain the measured delay of earlier rounds. A stricter version would re-derive them inside the simulator. For single-round tasks the two are identical.
 - **Dispersed mode drops a whole round if any member is in the warm-up window.** With w = 8 and 10% warm-up that keeps about 43% of rounds. It is unbiased, because the permutation is random, but wasteful; use a short warm-up relative to the run.
-- **Bootstrap intervals assume independent rounds.** A block bootstrap over time would be more honest when stalls span many rounds. Until then the A/A spread is the number to trust.
+- **Block-bootstrap intervals assume independent seconds.** That holds for stalls and busy periods shorter than a block; it does not cover a machine that is in a different state for minutes (thermal state, a background job). Pooled seeds, interleaved runs and the A/A spread cover that.
+- **ρ is nominal.** It is a fraction of closed-loop saturation; the realised utilisation is reported next to it and is lower on the Mac.
 - **The Mac is not a latency instrument.** QoS is a hint, there is no pinning, and background work preempts the dispatcher (visible as generator lag). PLAN §4.4 limits Mac claims to work metrics, query p99 and round p95 at w ≤ 8; p99.9 comes from pinned bare-metal Linux.
 - **`--pin` is written but untested** (no Linux machine yet).
+- **`load --out` treats the text after the last dot as an extension.** `--out results/x_r0.5__s3` writes `results/x_r0.json`. Pass the full file name (`….json`), as `scripts/e3_runs.py` now does; the first E3 session lost its per-run summaries to this and rebuilt them from the CSVs (`scripts/e3_fix_summaries.py`).
+- **A laptop asleep is not a server.** With the lid closed macOS ran the E3 session in DarkWake and slept through parts of it. `e3_runs.py` repeats any run during which the wall clock ran ahead of the monotonic clock; keep the machine awake and the lid open for anything that is to be quoted.

@@ -1,0 +1,33 @@
+{
+  "engine": "coded(nlist=2200,dim=256,budget=Fixed(256),kprime=2000,rerank=6bit-residual)",
+  "git": "c7fefab-dirty",
+  "k": 50,
+  "kind": "saturation",
+  "loadavg_after": [
+    9.5517578125,
+    9.6328125,
+    12.15380859375
+  ],
+  "loadavg_before": [
+    10.37158203125,
+    9.79052734375,
+    12.23876953125
+  ],
+  "machine": {
+    "arch": "aarch64",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "os": "macos",
+    "performance_cores": 4
+  },
+  "provisional": true,
+  "qos_requested": true,
+  "saturation": {
+    "mean_service_us": 3486.8898043933054,
+    "measured": true,
+    "qps": 286.7885296346476,
+    "queries": 2868,
+    "secs": 10.000399959,
+    "workers": 1
+  }
+}

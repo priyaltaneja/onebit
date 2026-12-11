@@ -1,0 +1,74 @@
+{
+ "config": {
+  "deadline_ms": null,
+  "engine": "coded(nlist=2200,dim=256,budget=Fixed(256),kprime=2000,rerank=6bit-residual)",
+  "idle": "park",
+  "index": {
+   "encoder": "residual",
+   "fingerprint": "81b94cdba1d33680",
+   "git": "7e77f2f-dirty",
+   "n": 8841823,
+   "path": "data/index/msmarco_n2200_s1.2_b6",
+   "slack": 1.2,
+   "tier2": {
+    "bits": 6,
+    "kind": "residual",
+    "record_bytes": 196
+   },
+   "verified": false
+  },
+  "k": 50,
+  "mode": "burst",
+  "n_queries": 17424,
+  "n_tasks": 2178,
+  "pin_base": null,
+  "qos_requested": true,
+  "queries": {
+   "dim": 256,
+   "path": "data/workloads/subq/queries.256.f16",
+   "rows": 28273
+  },
+  "query_rate_qps": 462.32,
+  "rho": 0.8,
+  "seed": 5,
+  "think_dist": "fixed",
+  "think_ms": 0.0,
+  "warmup_secs": 1.0,
+  "workers": 3,
+  "workload": {
+   "distinct_tasks": 300,
+   "path": "data/workloads/shuffled/subq-bcp.w8.tasks.jsonl",
+   "source": "file"
+  }
+ },
+ "config_hash": "34109117284439a7",
+ "csv": "results/raw/e3/subq-bcp_shuffled_w8_burst_r0.8__s5.csv",
+ "git": "c7fefab-dirty",
+ "kind": "load",
+ "loadavg_after": [
+  7.9,
+  null,
+  null
+ ],
+ "loadavg_before": [
+  8.9,
+  null,
+  null
+ ],
+ "machine": {
+  "arch": "aarch64",
+  "cpu": "Apple M5",
+  "logical_cpus": 10,
+  "os": "macos",
+  "performance_cores": 4
+ },
+ "name": "subq-bcp_shuffled_w8_burst_r0.8__s5",
+ "placement_ok": true,
+ "provisional": true,
+ "saturation": {
+  "measured": false,
+  "qps": 577.9
+ },
+ "reconstructed": true,
+ "reconstruction_note": "summary rebuilt by scripts/e3_fix_summaries.py from the CSV, the run name and the driver log; loadavg_before is the 1-minute load average printed after the previous run"
+}

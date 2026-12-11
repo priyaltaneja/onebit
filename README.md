@@ -2,7 +2,7 @@
 
 A CPU vector search engine in Rust (balanced IVF + 32-byte residual sign codes + SIMD lookup-table scan + 4-bit rerank), built to answer one question: **what sets tail latency when AI agents fire many searches per task, and what cuts it without losing quality?**
 
-> Status (2026-12-11): **B0–B5 done.** The engine (balanced IVF, 32-byte residual sign codes, NEON lookup-table scan, 6-bit rerank, allocation-free query path, mmap'd index) runs on the full MS MARCO passage collection (8.8M). Default configuration: 2,200 lists, slack 1.2, 6-bit residual tier 2, nprobe 256, k′ 2,000 → recall@50 0.955 vs exact 256-d search, **nDCG@10 0.4063 on dev-small, −0.0138 [−0.0170, −0.0106] vs exact 768-d float search**, 38 B/vector hot, 4.5 min build. It costs a scan of 11.7% of the corpus per query (about 400 QPS/core on a shared laptop, provisional), so the 1,500 QPS/core target is missed at that quality: routing, not the codes, is the bottleneck ([B5](#b5-ms-marco-88m)). Also done: the open-loop fan-out load harness (E1), agent workloads (E2a), ground truth and relevance evaluation. Next: E3 (baseline report, FAISS curve), then T2/T3 (replication, probe budgets), which is where the routing cost gets attacked. The design comes from 2025–26 research against the targets Exa cares about; the focus is **tail latency under agent fan-out**. See [PLAN.md](PLAN.md).
+> Status (2026-12-11): **B0–B5 and E1–E3 done; base gate passed with caveats** ([E3](#e3-baseline-tail-latency-under-agent-fan-out-mac-provisional-where-noted)). The engine (balanced IVF, 32-byte residual sign codes, NEON lookup-table scan, 6-bit rerank, allocation-free query path, mmap'd index) runs on the full MS MARCO passage collection (8.8M). Default configuration: 2,200 lists, slack 1.2, 6-bit residual tier 2, nprobe 256, k′ 2,000 → recall@50 0.955 vs exact 256-d search, **nDCG@10 0.4063 on dev-small, −0.0138 [−0.0170, −0.0106] vs exact 768-d float search**, 38 B/vector hot, 4.5 min build. It costs a scan of 11.7% of the corpus per query (about 400 QPS/core on a shared laptop, provisional), so the 1,500 QPS/core target is missed at that quality: routing, not the codes, is the bottleneck ([B5](#b5-ms-marco-88m)). Also done: the open-loop fan-out load harness (E1), agent workloads (E2a), ground truth and relevance evaluation. E3 baseline: at half load a w = 8 burst round on three workers has p95 20 ms for a 3 ms query; the tail is queueing plus load-dependent service time, not heavy queries; onebit is 1.1 to 2× faster than FAISS IVF-PQ fast-scan at equal bytes (Mac, lid closed: provisional in absolute terms). Next: T1–T3 (admission, replication, probe budgets), which is where the routing cost gets attacked. The design comes from 2025–26 research against the targets Exa cares about; the focus is **tail latency under agent fan-out**. See [PLAN.md](PLAN.md).
 
 ## Quickstart
 
@@ -139,7 +139,7 @@ What these provisional runs do and do not show:
 - **The A/A spread is enormous here.** Two identical null runs differed by 38% at round p50 and 57–62% at round p95/p99, and the bootstrap intervals of the difference exclude zero. So on this loaded machine, between-run drift dwarfs within-run sampling error, and no comparison between configurations would be valid. Saturation throughput itself moved between 18.5k and 28.6k QPS within five minutes (the ideal is 30k).
 - **The IVF row has only 564 rounds**, far below the 10,000 per point that PLAN §4.4 requires, and the B1 index still allocates per query.
 
-Summaries, analyses and CCDF plots are in `results/load/`; the raw per-query CSVs are in `results/raw/` (gitignored). The E1 exit criterion, "harness tail characterised; A/A spread known", needs these runs repeated on an idle machine.
+Summaries, analyses and CCDF plots are in `results/load/`; the raw per-query CSVs are in `results/raw/` (gitignored). The E1 exit criterion, "harness tail characterised; A/A spread known", needs these runs repeated on an idle machine. **Done in [E3](#e3-baseline-tail-latency-under-agent-fan-out-mac-provisional-where-noted)**: the null engine is within 2 to 9% of an ideal queue and the A/A spread is about 1% at round p50 and p95 on quiet runs.
 
 ### B2: 32-byte codes and the 4-bit rerank tier (dbpedia-100k)
 
@@ -849,3 +849,415 @@ Default configuration, one query. "Predicted" multiplies the work by rates measu
 - **Build times mix two machine states** (see the load-average column); only the main build ran on a mostly idle machine.
 - **1B is arithmetic on measured per-shard numbers**: independent shards, no network, no merge cost, no replication, uniform shard difficulty.
 - The first pass of the sweeps ran while indexes were still building and was discarded for timing (kept as `results/raw/b5/runs_first_pass_under_build_load.jsonl`); its recall and work values are identical to the rerun's.
+
+### E3: baseline tail latency under agent fan-out (Mac, provisional where noted)
+
+The baseline the T milestones will be measured against: the B5 default engine (nlist 2,200, slack 1.2, 6-bit residual tier 2, nprobe 256, k′ 2,000) under open-loop agent-shaped load, with the harness characterised first and FAISS measured next to it. Everything was run on 2026-12-11 on one 16 GB Apple M5 (4 performance + 6 efficiency cores), c = 3 workers plus the generator.
+
+```sh
+uv run scripts/e3_runs.py all                    # null, sat, grid, aa, dispersed, drg: 366 load runs, interleaved, resumable (~5 h)
+uv run scripts/e3_report.py analyze              # pool the seeds of each point, block-bootstrap CIs, simulation, attribution, quality
+uv run scripts/e3_report.py tables && uv run scripts/e3_report.py counterfactual && uv run scripts/e3_report.py plots
+uv run scripts/faiss_compare.py build            # FAISS 1.16.1: IVF-RaBitQ, IVF-RaBitQ fast-scan, IVF-PQ64x4 fast-scan, SQ6/SQ8 refine stores
+uv run scripts/faiss_compare.py sweep --passes 3 && uv run scripts/faiss_compare.py report
+uv run scripts/test_analyze_load.py              # 21 tests
+```
+
+Per-run summaries: `results/e3/runs/`; pooled analyses: `results/e3/points/`; every table below in full: `results/e3/report.md`, `faiss_report.md`, `counterfactual.md`; raw per-query CSVs: `results/raw/e3/` (not committed).
+
+**Read this first: the state of the machine.** These were meant to be the first clean Mac-grade latencies. They are not clean, and the reasons are specific:
+
+- **The laptop's lid was closed for the whole load session** (05:12 to 12:10). macOS held it in DarkWake, ran its maintenance work there (`mediaanalysisd` at about 2 cores, Spotlight indexing, a stuck `BTLEServer` at 1 core: load average 6 to 11 with nothing of ours running), and **put it to sleep six times** (07:47, three times around 08:56, 08:59 to 09:14, 10:19 to 10:35). I did not stop those daemons and could not open the lid.
+- **Eight runs overlapped a sleep.** They were set aside (`results/raw/e3/sleep_contaminated/`) and repeated in the afternoon; the driver now detects a sleep itself (wall clock ahead of the monotonic clock) and repeats the run. The repeats ran in a faster machine state than their neighbours, which widens the per-seed range of those eight points slightly.
+- **The machine's speed is not one number.** The same closed-loop saturation run gave 288 QPS on one worker and 564 on three in the morning, and 500 and 815 at 14:05 with the lid open; `bench` measured the default configuration at 375 to 733 QPS/core within two hours. Inside the load runs, median service time rises from 2.4–2.9 ms at ρ = 0.3 to 4.2–4.5 ms at ρ = 0.9 (below).
+- **So:** ratios taken minutes apart (real vs shuffled, measured ÷ simulated, onebit vs FAISS within a pass) and work metrics are the result. Absolute milliseconds describe this laptop in this state. Per PLAN §4.4 nothing beyond query p99 is claimed, and round p95 only at w ≤ 8; w = 16 is a labelled stress row. No p99.9.
+- **Run summaries were rebuilt.** The first version of the driver passed `load --out` a name containing a dot (`…_r0.5__s3`), `load` cut it at the dot, and every run of a family overwrote one summary file. The per-query CSVs, which are the measurement, were written to explicit paths and are complete. `scripts/e3_fix_summaries.py` rebuilt each summary from its CSV, its name and the driver log (rebuilt files say `"reconstructed": true`; their load average is the value the driver printed after each run). The driver is fixed.
+
+#### Harness: null engine and the A/A noise floor
+
+A null engine that spins for exactly 100 µs, burst mode, c = 3, 12 s per run (≥ 20k rounds), each point run four times with the identical schedule (A to D), interleaved. Times in ms.
+
+| w | ρ | run | rounds | service p50 / p99 | query p99 | round p50 | round p95 [block CI] | round p99 | measured ÷ simulated p50 / p95 / p99 | generator lag p99 / max | load avg |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 0.5 | A | 164548 | 0.100 / 0.100 | 0.207 | 0.108 | 0.167 [0.166–0.168] | 0.207 | 1.08 / 1.05 / 1.05 | 0.001 / 0.09 | 8.2 |
+| 1 | 0.5 | B | 164548 | 0.100 / 0.100 | 0.207 | 0.109 | 0.167 [0.167–0.168] | 0.207 | 1.09 / 1.06 / 1.05 | 0.001 / 0.08 | 8.7 |
+| 1 | 0.5 | C | 164548 | 0.100 / 0.100 | 0.211 | 0.109 | 0.168 [0.167–0.170] | 0.211 | 1.09 / 1.06 / 1.07 | 0.001 / 0.23 | 8.0 |
+| 1 | 0.5 | D | 164548 | 0.100 / 0.100 | 0.210 | 0.108 | 0.168 [0.166–0.170] | 0.210 | 1.08 / 1.06 / 1.06 | 0.001 / 0.18 | 8.7 |
+| 1 | 0.8 | A | 263269 | 0.100 / 0.100 | 0.498 | 0.138 | 0.329 [0.316–0.346] | 0.498 | 1.08 / 1.05 / 1.05 | 0.001 / 0.53 | 8.1 |
+| 1 | 0.8 | B | 263269 | 0.100 / 0.100 | 0.474 | 0.137 | 0.325 [0.315–0.336] | 0.474 | 1.07 / 1.05 / 1.06 | 0.000 / 0.36 | 8.2 |
+| 1 | 0.8 | C | 263269 | 0.100 / 0.100 | 0.473 | 0.138 | 0.323 [0.314–0.333] | 0.473 | 1.08 / 1.05 / 1.07 | 0.001 / 0.43 | 7.8 |
+| 1 | 0.8 | D | 263269 | 0.100 / 0.100 | 0.464 | 0.137 | 0.321 [0.312–0.331] | 0.464 | 1.07 / 1.04 / 1.04 | 0.001 / 0.25 | 8.7 |
+| 8 | 0.5 | A | 20570 | 0.100 / 0.100 | 1.109 | 0.329 | 0.875 [0.836–0.911] | 1.218 | 1.04 / 1.02 / 1.02 | 0.000 / 0.17 | 8.2 |
+| 8 | 0.5 | B | 20570 | 0.100 / 0.100 | 1.085 | 0.326 | 0.862 [0.836–0.885] | 1.187 | 1.04 / 1.02 / 1.02 | 0.000 / 0.03 | 8.3 |
+| 8 | 0.5 | C | 20570 | 0.100 / 0.100 | 1.087 | 0.326 | 0.863 [0.835–0.883] | 1.190 | 1.04 / 1.02 / 1.02 | 0.000 / 0.53 | 7.9 |
+| 8 | 0.5 | D | 20570 | 0.100 / 0.100 | 1.142 | 0.329 | 0.880 [0.855–0.906] | 1.258 | 1.05 / 1.03 / 1.06 | 0.000 / 0.23 | 9.3 |
+| 8 | 0.8 | A | 32926 | 0.100 / 0.100 | 2.878 | 0.648 | 2.039 [1.854–2.192] | 3.008 | 1.03 / 1.03 / 1.03 | 0.000 / 0.08 | 8.3 |
+| 8 | 0.8 | B | 32926 | 0.100 / 0.104 | 72.663 | 0.699 | 9.655 [1.896–65.985] | 72.878 | 1.04 / 1.74 / 1.04 | 0.068 / 7.91 | 8.1 |
+| 8 | 0.8 | C | 32926 | 0.100 / 0.100 | 2.860 | 0.648 | 2.038 [1.854–2.191] | 2.976 | 1.03 / 1.03 / 1.02 | 0.000 / 0.06 | 8.3 |
+| 8 | 0.8 | D | 32926 | 0.100 / 0.100 | 2.886 | 0.649 | 2.055 [1.860–2.214] | 3.010 | 1.03 / 1.03 / 1.02 | 0.000 / 0.17 | 9.7 |
+
+- **The harness is close to an ideal queue.** Measured ÷ simulated is 1.02 to 1.09 at every percentile: 8 µs of wake-up and dispatch on a 100 µs service at w = 1, 12 to 20 µs on a 0.33 to 0.65 ms round at w = 8. Service time is 100 µs at p50 and p99; generator lag p99 is 1 µs. This is the E1 exit criterion ("harness tail characterised"), which the loaded machine of 2026-12-10 could not give.
+- **One run in sixteen caught a stall** (w = 8, ρ = 0.8, run B): query p99 73 ms instead of 2.9, generator 7.9 ms late. The other fifteen agree within a few percent.
+
+A/A pairs (B − A, same configuration and schedule):
+
+| point | metric | A (ms) | B (ms) | B − A | relative | 95% CI of the difference (block bootstrap) | excludes 0? | range over all repeats (ms) |
+|---|---|---:|---:|---:|---:|---|---|---:|
+| null_w1_burst_r0.5 | query p99 | 0.207 | 0.207 | +0.000 | +0.1% | -0.002 – +0.002 | no | 0.207–0.211 (4 runs) |
+| null_w1_burst_r0.5 | round p50 | 0.108 | 0.109 | +0.001 | +0.8% | +0.000 – +0.001 | yes | 0.108–0.109 (4 runs) |
+| null_w1_burst_r0.5 | round p95 | 0.167 | 0.167 | +0.001 | +0.4% | -0.000 – +0.001 | no | 0.167–0.168 (4 runs) |
+| null_w1_burst_r0.8 | query p99 | 0.498 | 0.474 | -0.023 | -4.7% | -0.196 – +0.036 | no | 0.464–0.498 (4 runs) |
+| null_w1_burst_r0.8 | round p50 | 0.138 | 0.137 | -0.001 | -0.6% | -0.002 – +0.000 | no | 0.137–0.138 (4 runs) |
+| null_w1_burst_r0.8 | round p95 | 0.329 | 0.325 | -0.005 | -1.4% | -0.022 – +0.009 | no | 0.321–0.329 (4 runs) |
+| null_w8_burst_r0.5 | query p99 | 1.109 | 1.085 | -0.024 | -2.2% | -0.046 – -0.002 | yes | 1.085–1.142 (4 runs) |
+| null_w8_burst_r0.5 | round p50 | 0.329 | 0.326 | -0.003 | -0.9% | -0.009 – +0.001 | no | 0.326–0.329 (4 runs) |
+| null_w8_burst_r0.5 | round p95 | 0.875 | 0.862 | -0.013 | -1.5% | -0.038 – +0.004 | no | 0.862–0.880 (4 runs) |
+| null_w8_burst_r0.8 | query p99 | 2.878 | 72.663 | +69.785 | +2424.6% | -0.027 – +72.255 | no | 2.860–72.663 (4 runs) |
+| null_w8_burst_r0.8 | round p50 | 0.648 | 0.699 | +0.050 | +7.8% | -0.001 – +0.172 | no | 0.648–0.699 (4 runs) |
+| null_w8_burst_r0.8 | round p95 | 2.039 | 9.655 | +7.616 | +373.6% | +0.001 – +63.977 | yes | 2.038–9.655 (4 runs) |
+
+- **Null-engine noise floor: under 1% at round p50, 0.4 to 1.5% at round p95, up to 5% at p99, on quiet runs; one stall moves p95 by 370%.** The stalled pair is the case the block bootstrap exists for: its interval for the difference is [+0.001, +64] ms.
+
+The same check on the real engine, at the level every point below is reported at (five seeds pooled, 10.6k rounds; the second copy of each seed ran 0.5 to 3.5 h after the first):
+
+| point | metric | A (ms) | B (ms) | B − A | relative | 95% CI of the difference (block bootstrap) | excludes 0? |
+|---|---|---:|---:|---:|---:|---|---|
+| subq-trecrag_real_w8_burst_r0.5 | query p99 | 28.521 | 25.979 | -2.541 | -8.9% | -11.928 – +0.849 | no |
+| subq-trecrag_real_w8_burst_r0.5 | round p50 | 9.632 | 9.130 | -0.502 | -5.2% | -0.727 – -0.258 | yes |
+| subq-trecrag_real_w8_burst_r0.5 | round p95 | 20.858 | 20.954 | +0.096 | +0.5% | -1.220 – +1.329 | no |
+| subq-trecrag_real_w8_burst_r0.5 | round p99 | 32.151 | 29.977 | -2.173 | -6.8% | -12.305 – +1.476 | no |
+| subq-trecrag_real_w8_burst_r0.8 | query p99 | 182.064 | 135.618 | -46.446 | -25.5% | -151.818 – +100.240 | no |
+| subq-trecrag_real_w8_burst_r0.8 | round p50 | 20.026 | 16.546 | -3.480 | -17.4% | -4.351 – -2.630 | yes |
+| subq-trecrag_real_w8_burst_r0.8 | round p95 | 76.206 | 54.378 | -21.829 | -28.6% | -46.257 – -3.009 | yes |
+| subq-trecrag_real_w8_burst_r0.8 | round p99 | 189.119 | 142.116 | -47.004 | -24.9% | -151.215 – +98.192 | no |
+
+- **Coded-engine noise floor between sessions: 0.5% at round p95 for ρ = 0.5 but 29% for ρ = 0.8 (17% at round p50).** At high load a pooled point moves by a quarter between morning and mid-morning on this machine. No later claim about a ρ ≥ 0.7 row may be smaller than that unless it comes from runs interleaved minutes apart, and the per-seed ranges in the tables are the honest width.
+
+**Block bootstrap** (new in `analyze_load.py`; docs/eval.md §6). E1 noted that resampling rounds independently is too narrow when a stall slows a run of consecutive rounds. Intervals are now resampled in 1-second blocks of time; the old scheme is `--bootstrap iid`. Width of the 95% interval of round p95 under both:
+
+| point | round p95 | i.i.d. CI | block CI (1 s) | block ÷ i.i.d. width | blocks | per-seed range |
+|---|---:|---|---|---:|---:|---|
+| drg-samesec_real_native_burst_r0.8 | 17.406 | 16.976–17.783 | 12.907–22.015 | 11.3 | 72 | 11.538–23.263 |
+| drg_real_native_burst_r0.8 | 13.975 | 13.643–14.282 | 10.892–21.101 | 16.0 | 72 | 10.437–26.134 |
+| null_w1_burst_r0.5@a | 0.167 | 0.166–0.167 | 0.166–0.168 | 1.8 | 12 | – |
+| null_w1_burst_r0.8@a | 0.329 | 0.328–0.331 | 0.316–0.346 | 11.7 | 12 | – |
+| null_w8_burst_r0.5@a | 0.875 | 0.860–0.888 | 0.836–0.911 | 2.7 | 12 | – |
+| null_w8_burst_r0.8@a | 2.039 | 2.007–2.064 | 1.854–2.192 | 6.0 | 12 | – |
+| subq-bcp_real_w8_burst_r0.5 | 19.708 | 19.206–19.987 | 18.679–20.400 | 2.2 | 297 | 16.564–22.814 |
+| subq-bcp_real_w8_burst_r0.8 | 48.201 | 46.964–49.620 | 42.928–54.669 | 4.4 | 191 | 37.062–70.435 |
+| subq-bcp_shuffled_w8_burst_r0.5 | 18.232 | 17.801–18.691 | 17.359–19.052 | 1.9 | 297 | 16.657–21.137 |
+| subq-bcp_shuffled_w8_burst_r0.8 | 47.307 | 46.083–48.288 | 42.726–55.125 | 5.6 | 191 | 39.912–84.049 |
+| subq-trecrag_real_w8_burst_r0.5 | 20.858 | 20.428–21.380 | 19.861–22.287 | 2.5 | 297 | 18.108–23.662 |
+| subq-trecrag_real_w8_burst_r0.8 | 76.206 | 73.169–80.119 | 60.149–103.148 | 6.2 | 191 | 47.218–184.342 |
+| subq-trecrag_shuffled_w8_burst_r0.5 | 21.574 | 21.147–22.167 | 20.360–22.977 | 2.6 | 297 | 17.711–25.882 |
+| subq-trecrag_shuffled_w8_burst_r0.8 | 75.228 | 72.381–78.102 | 62.763–93.181 | 5.3 | 191 | 49.337–122.637 |
+
+- The block interval is 2 to 6 times wider on the sub-query points and 11 to 16 times wider on DRG sessions (whose rounds chain on each other), which is closer to the per-seed range, though still narrower than it (a block interval describes the pooled runs, not a different hour). Every interval below is a block interval. The null runs last 12 s, so theirs rest on 12 blocks: read them as rough.
+
+#### Saturation
+
+Closed loop (`load --saturate`), 10 s, three interleaved passes, morning state. "default" is nprobe 256, k′ 2,000; "cheap" is nprobe 64, k′ 1,000 (recall@50 0.887 instead of 0.955 on dev, −0.030 nDCG@10: B5).
+
+| configuration | queries | workers | QPS median (passes) | QPS per worker | mean service (ms) | load avg at start |
+|---|---|---:|---:|---:|---:|---:|
+| default | subq | 3 | 578 (582, 578, 564) | 193 | 5.19 | 9.1–10.8 |
+| default | subq | 1 | 303 (303, 307, 287) | 303 | 3.30 | 9.4–10.5 |
+| cheap | subq | 3 | 2161 (2162, 2114, 2161) | 720 | 1.39 | 9.2–9.8 |
+| cheap | subq | 1 | 1124 (1124, 1117, 1135) | 1124 | 0.89 | 9.7–10.2 |
+| default | drg | 3 | 626 (585, 626, 645) | 209 | 4.79 | 8.9–10.0 |
+| default | drg | 1 | 314 (304, 314, 322) | 314 | 3.18 | 9.4–10.8 |
+| default | dev | 3 | 564 (555, 564, 585) | 188 | 5.32 | 9.1–9.8 |
+| default | dev | 1 | 288 (285, 301, 288) | 288 | 3.47 | 9.2–10.2 |
+| cheap | dev | 3 | 2086 (2068, 2116, 2086) | 695 | 1.44 | 8.9–9.8 |
+| cheap | dev | 1 | 1041 (1041, 1056, 997) | 1041 | 0.96 | 9.8–10.3 |
+| default | subq | 2 | 449 (449, 454, 448) | 224 | 4.46 | 9.5–9.9 |
+| default | subq | 4 | 722 (722, 662, 747) | 181 | 5.54 | 8.8–9.4 |
+
+- **ρ in every table below is a fraction of 578 QPS** (default, c = 3, sub-query set; 626 for DRG queries).
+- **Three workers deliver 1.9× one** (193 against 303 QPS per worker), and the cheap configuration loses the same share (720 against 1,124), as in B5. It is still there with the lid open and the daemons quiet (14:05: 500 QPS on one worker, 815 on three, 1.63×; the QoS class makes no difference, 497 vs 498 and 815 vs 827). Per-query service at saturation is 5.2 ms against 3.3 ms alone.
+- The cheap point has 3.7× the capacity (2,161 QPS) for 6.8 points of recall@50.
+
+#### Main table: decomposed sub-query rounds, burst, default configuration
+
+TREC RAG 2025 narratives (105 tasks) and BrowseComp-Plus questions (300 tasks) decomposed into w sub-queries (E2b). The sets are far below 10k rounds, so **the task list is cycled** and each point pools **five arrival seeds × 2,100 rounds** (w = 16: 5 × 1,000). Same tasks, different Poisson arrivals. Times in ms; brackets are 95% block-bootstrap intervals; "per-seed range" is the lowest and highest of the five single-seed p95s. Quality is recall@50 against the exact 256-d truth (tie-tolerant) and Robustness-0.9@50, over the sub-queries the run served, from an offline pass of the same index and parameters; there are no deadlines, so it does not move with load.
+
+| source | w | ρ nominal (utilisation) | rounds | service p50 | query p50 / p99 | round p50 [95% CI] | round p95 [95% CI] | round p95, per-seed range | SLO attainment %: 25 / 50 / 100 ms | measured ÷ simulated: p50 / p95 | recall@50 / Robustness-0.9@50 | load avg |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| trecrag | 4 | 0.3 (0.17) | 10608 | 2.9 | 3.2 / 11.7 | 5.8 [5.8–5.9] | 9.2 [8.8–9.7] | 6.4–11.4 | 99.9 / 99.9 / 100.0 | 1.00 / 1.00 | 0.973 / 0.973 | 9.3–13.5 |
+| trecrag | 4 | 0.5 (0.32) | 10631 | 3.1 | 4.4 / 15.6 | 6.6 [6.3–6.8] | 12.1 [11.4–12.6] | 8.9–15.4 | 99.9 / 100.0 / 100.0 | 1.00 / 1.00 | 0.973 / 0.974 | 4.4–7.5 |
+| trecrag | 4 | 0.7 (0.56) | 10642 | 4.2 | 7.3 / 928.2 | 9.0 [8.8–9.4] | 68.2 [25.0–714.8] | 15.0–932.6 | 90.9 / 94.4 / 95.2 | 1.00 / 1.01 | 0.973 / 0.974 | 4.8–8.5 |
+| trecrag | 4 | 0.8 (0.69) | 10629 | 4.4 | 9.8 / 156.1 | 11.8 [11.1–12.6] | 65.6 [35.6–125.6] | 25.5–157.9 | 84.3 / 93.9 / 96.9 | 1.00 / 1.00 | 0.973 / 0.974 | 5.1–13.3 |
+| trecrag | 4 | 0.9 (0.80) | 10648 | 4.5 | 14.1 / 351.8 | 16.3 [14.7–17.9] | 133.3 [57.4–264.6] | 33.9–353.1 | 69.2 / 87.9 / 93.7 | 1.00 / 1.02 | 0.973 / 0.974 | 8.5–13.3 |
+| trecrag | 8 | 0.3 (0.15) | 10614 | 2.6 | 5.0 / 17.0 | 8.3 [7.9–8.6] | 14.6 [14.1–15.4] | 9.6–17.6 | 99.6 / 100.0 / 100.0 | 1.00 / 1.00 | 0.972 / 0.975 | 3.2–8.6 |
+| trecrag | 8 | 0.5 (0.31) | 10606 | 3.0 | 6.7 / 28.5 | 9.6 [9.4–9.9] | 20.9 [19.9–22.3] | 18.1–23.7 | 97.6 / 99.7 / 99.9 | 1.00 / 1.00 | 0.972 / 0.975 | 4.2–8.6 |
+| trecrag | 8 | 0.7 (0.54) | 10604 | 4.1 | 10.9 / 97.1 | 14.7 [14.0–15.5] | 48.7 [42.3–60.3] | 28.7–103.7 | 78.6 / 95.3 / 98.9 | 1.00 / 1.00 | 0.972 / 0.975 | 7.1–8.7 |
+| trecrag | 8 | 0.8 (0.66) | 10612 | 4.3 | 14.9 / 182.1 | 20.0 [18.9–21.2] | 76.2 [60.1–103.1] | 47.2–184.3 | 63.2 / 88.8 / 97.1 | 1.00 / 1.00 | 0.972 / 0.975 | 7.8–11.6 |
+| trecrag | 8 | 0.9 (0.76) | 10629 | 4.4 | 20.5 / 309.9 | 25.2 [23.9–27.1] | 109.2 [82.0–205.6] | 66.0–316.4 | 49.3 / 79.8 / 94.4 | 1.00 / 1.00 | 0.972 / 0.975 | 8.4–13.9 |
+| trecrag | 16 † | 0.3 (0.16) | 5108 | 2.6 | 9.3 / 31.5 | 16.4 [15.9–16.7] | 27.1 [26.0–28.4] | 22.6–31.4 | 92.7 / 99.7 / 100.0 | 1.00 / 1.00 | 0.971 / 0.976 | 4.1–8.2 |
+| trecrag | 16 † | 0.5 (0.30) | 5114 | 2.9 | 11.6 / 56.7 | 17.9 [17.7–18.6] | 44.8 [42.1–47.5] | 22.2–58.5 | 72.4 / 96.8 / 99.9 | 1.00 / 1.00 | 0.971 / 0.975 | 4.7–9.0 |
+| trecrag | 16 † | 0.7 (0.61) | 5113 | 4.3 | 24.8 / 338.1 | 34.5 [31.9–37.6] | 215.3 [147.5–273.4] | 79.5–280.2 | 22.7 / 67.5 / 86.7 | 1.00 / 1.00 | 0.971 / 0.975 | 7.2–9.8 |
+| trecrag | 16 † | 0.8 (0.63) | 5105 | 4.2 | 23.3 / 168.3 | 32.1 [30.0–34.7] | 111.7 [98.7–138.8] | 94.7–154.8 | 28.5 / 71.9 / 92.9 | 1.00 / 1.00 | 0.971 / 0.975 | 7.9–9.8 |
+| trecrag | 16 † | 0.9 (0.75) | 5105 | 4.3 | 38.2 / 315.2 | 48.0 [44.4–54.1] | 212.6 [174.6–264.9] | 151.3–307.7 | 13.3 / 51.7 / 78.8 | 1.00 / 1.00 | 0.971 / 0.975 | 7.8–16.1 |
+| bcp | 4 | 0.3 (0.17) | 10608 | 2.9 | 3.3 / 10.3 | 5.8 [5.7–5.8] | 8.5 [8.3–8.6] | 7.0–9.0 | 100.0 / 100.0 / 100.0 | 1.00 / 1.00 | 0.933 / 0.833 | 7.0–8.7 |
+| bcp | 4 | 0.5 (0.29) | 10631 | 2.9 | 3.5 / 12.6 | 5.8 [5.8–5.9] | 9.8 [9.4–10.5] | 8.5–11.4 | 100.0 / 100.0 / 100.0 | 1.00 / 1.00 | 0.933 / 0.833 | 4.3–8.3 |
+| bcp | 4 | 0.7 (0.51) | 10642 | 3.9 | 6.1 / 28.0 | 8.3 [8.1–8.5] | 19.9 [18.2–22.1] | 13.2–23.4 | 97.8 / 99.9 / 100.0 | 1.00 / 1.00 | 0.933 / 0.833 | 6.5–9.1 |
+| bcp | 4 | 0.8 (0.64) | 10629 | 4.2 | 8.4 / 45.4 | 9.9 [9.4–10.4] | 28.6 [25.3–33.6] | 22.8–31.7 | 92.6 / 99.1 / 100.0 | 1.00 / 1.00 | 0.933 / 0.833 | 6.9–13.2 |
+| bcp | 4 | 0.9 (0.75) | 10648 | 4.3 | 10.9 / 66.8 | 12.7 [12.1–13.5] | 41.7 [36.4–49.7] | 30.9–53.9 | 82.0 / 97.2 / 99.8 | 1.00 / 1.00 | 0.933 / 0.833 | 8.1–15.3 |
+| bcp | 8 | 0.3 (0.15) | 10614 | 2.4 | 5.0 / 15.2 | 7.6 [7.5–7.8] | 13.3 [13.0–13.8] | 12.0–15.8 | 99.9 / 100.0 / 100.0 | 1.00 / 1.00 | 0.932 / 0.827 | 5.7–7.7 |
+| bcp | 8 | 0.5 (0.29) | 10606 | 2.9 | 6.3 / 24.8 | 9.1 [9.0–9.3] | 19.7 [18.7–20.4] | 16.6–22.8 | 98.3 / 100.0 / 100.0 | 1.00 / 1.00 | 0.932 / 0.828 | 4.2–9.2 |
+| bcp | 8 | 0.7 (0.44) | 10604 | 3.4 | 8.2 / 52.1 | 12.2 [11.0–12.6] | 35.0 [31.9–39.7] | 9.2–49.2 | 88.2 / 98.3 / 100.0 | 1.00 / 1.00 | 0.932 / 0.827 | 3.5–9.1 |
+| bcp | 8 | 0.8 (0.60) | 10612 | 4.0 | 12.0 / 75.8 | 15.6 [14.9–16.4] | 48.2 [42.9–54.7] | 37.1–70.4 | 76.4 / 95.5 / 99.5 | 1.00 / 1.00 | 0.932 / 0.827 | 8.1–12.0 |
+| bcp | 8 | 0.9 (0.72) | 10629 | 4.2 | 16.8 / 126.8 | 21.9 [20.7–23.0] | 72.9 [63.2–91.3] | 57.0–114.3 | 58.8 / 87.1 / 97.8 | 1.00 / 1.00 | 0.932 / 0.827 | 8.2–16.8 |
+| bcp | 16 † | 0.3 (0.15) | 5108 | 2.5 | 9.0 / 28.9 | 15.3 [15.1–15.6] | 25.1 [24.2–26.2] | 22.5–28.7 | 94.9 / 99.9 / 100.0 | 1.00 / 1.00 | 0.931 / 0.827 | 4.3–8.1 |
+| bcp | 16 † | 0.5 (0.29) | 5114 | 2.8 | 11.0 / 54.7 | 17.3 [17.1–17.6] | 41.4 [38.8–43.7] | 20.4–55.7 | 78.2 / 97.4 / 99.9 | 1.00 / 1.00 | 0.931 / 0.826 | 4.3–12.1 |
+| bcp | 16 † | 0.7 (0.56) | 5113 | 4.1 | 21.0 / 150.8 | 28.4 [27.0–30.3] | 95.1 [82.1–109.6] | 64.8–138.9 | 32.9 / 79.1 / 95.8 | 1.00 / 1.00 | 0.931 / 0.826 | 7.1–9.9 |
+| bcp | 16 † | 0.8 (0.61) | 5105 | 4.0 | 21.5 / 148.1 | 29.2 [27.5–31.2] | 100.5 [89.6–112.3] | 70.2–141.1 | 34.4 / 75.6 / 95.0 | 1.00 / 1.00 | 0.932 / 0.826 | 6.9–12.3 |
+| bcp | 16 † | 0.9 (0.74) | 5105 | 4.2 | 33.9 / 218.7 | 43.7 [40.9–47.8] | 150.8 [133.6–172.6] | 140.4–173.6 | 17.3 / 56.3 / 83.9 | 1.00 / 1.00 | 0.932 / 0.826 | 9.1–13.8 |
+
+† w = 16 is a stress row: half the rounds, and beyond what the Mac may claim for round p95 (PLAN §4.4).
+
+SLO attainment in full for w = 8 (share of rounds within the bound). The bounds PLAN names (2, 5, 10, 25 ms) are scaled to the service time: at about 3 ms per query, a w = 8 round on three workers cannot finish under three service times, so 50 and 100 ms are added.
+
+| source | rounds | w | ρ | offered QPS | 2 ms | 5 ms | 10 ms | 25 ms | 50 ms | 100 ms | round p99 | task p50 | task p95 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| trecrag | real | 8 | 0.3 | 173 | 0.0 | 7.7 | 81.8 | 99.6 | 100.0 | 100.0 | 20.2 | 8.3 | 14.6 |
+| trecrag | real | 8 | 0.5 | 289 | 0.0 | 0.0 | 54.8 | 97.6 | 99.7 | 99.9 | 32.2 | 9.6 | 20.9 |
+| trecrag | real | 8 | 0.7 | 405 | 0.0 | 0.0 | 12.2 | 78.6 | 95.3 | 98.9 | 103.7 | 14.7 | 48.7 |
+| trecrag | real | 8 | 0.8 | 462 | 0.0 | 0.0 | 3.4 | 63.2 | 88.8 | 97.1 | 189.1 | 20.0 | 76.2 |
+| trecrag | real | 8 | 0.9 | 520 | 0.0 | 0.0 | 0.8 | 49.3 | 79.8 | 94.4 | 316.3 | 25.2 | 109.2 |
+| bcp | real | 8 | 0.3 | 173 | 0.0 | 0.4 | 85.5 | 99.9 | 100.0 | 100.0 | 18.0 | 7.6 | 13.3 |
+| bcp | real | 8 | 0.5 | 289 | 0.0 | 0.0 | 60.7 | 98.3 | 100.0 | 100.0 | 28.6 | 9.1 | 19.7 |
+| bcp | real | 8 | 0.7 | 405 | 0.0 | 10.8 | 36.2 | 88.2 | 98.3 | 100.0 | 57.7 | 12.2 | 35.0 |
+| bcp | real | 8 | 0.8 | 462 | 0.0 | 0.0 | 10.3 | 76.4 | 95.5 | 99.5 | 80.2 | 15.6 | 48.2 |
+| bcp | real | 8 | 0.9 | 520 | 0.0 | 0.0 | 2.1 | 58.8 | 87.1 | 97.8 | 132.8 | 21.9 | 72.9 |
+
+Goodput at 99% attainment: the largest tested load at which at least 99% of rounds meet the bound (the grid is coarse: 173, 289, 405, 462, 520 QPS).
+
+| source | rounds | w | 25 ms | 50 ms | 100 ms |
+|---|---|---:|---|---|---|
+| trecrag | real | 4 | 289 QPS (ρ 0.5) | 289 QPS (ρ 0.5) | 289 QPS (ρ 0.5) |
+| trecrag | shuffled | 4 | 289 QPS (ρ 0.5) | 405 QPS (ρ 0.7) | 520 QPS (ρ 0.9) |
+| trecrag | real | 8 | 173 QPS (ρ 0.3) | 289 QPS (ρ 0.5) | 289 QPS (ρ 0.5) |
+| trecrag | shuffled | 8 | 173 QPS (ρ 0.3) | 289 QPS (ρ 0.5) | 405 QPS (ρ 0.7) |
+| trecrag | real | 16 | none (< 99% at ρ 0.3) | 173 QPS (ρ 0.3) | 289 QPS (ρ 0.5) |
+| trecrag | shuffled | 16 | none (< 99% at ρ 0.3) | none (< 99% at ρ 0.3) | none (< 99% at ρ 0.3) |
+| bcp | real | 4 | 289 QPS (ρ 0.5) | 462 QPS (ρ 0.8) | 520 QPS (ρ 0.9) |
+| bcp | shuffled | 4 | 289 QPS (ρ 0.5) | 405 QPS (ρ 0.7) | 405 QPS (ρ 0.7) |
+| bcp | real | 8 | 173 QPS (ρ 0.3) | 289 QPS (ρ 0.5) | 462 QPS (ρ 0.8) |
+| bcp | shuffled | 8 | 173 QPS (ρ 0.3) | 289 QPS (ρ 0.5) | 462 QPS (ρ 0.8) |
+| bcp | real | 16 | none (< 99% at ρ 0.3) | 173 QPS (ρ 0.3) | 289 QPS (ρ 0.5) |
+| bcp | shuffled | 16 | none (< 99% at ρ 0.3) | none (< 99% at ρ 0.3) | none (< 99% at ρ 0.3) |
+
+![Round p95 vs load](results/e3/round_p95_vs_rho.png)
+
+- **The round, not the query, is what degrades.** At ρ = 0.5 and w = 8 a query takes 3.0 ms on a worker, the median round takes 9 to 10 ms (the ⌈8/3⌉ = 3 service-time floor), and round p95 is 20 to 21 ms. At ρ = 0.8 round p95 is 48 to 76 ms and at ρ = 0.9 it is 73 to 109 ms, 17 to 25 service times.
+- **A 25 ms round SLO holds for 99% of w = 8 rounds only at ρ = 0.3** (173 QPS on three cores); 50 ms holds to ρ = 0.5; 100 ms to ρ = 0.5 (TREC RAG) or 0.8 (BrowseComp-Plus). At w = 16 no tested load meets 25 ms.
+- **Measured ÷ simulated is 1.00 to 1.02 everywhere.** Given the service times the workers recorded, an ideal three-server queue reproduces the round latencies. The harness adds nothing measurable at these service times; whatever is wrong is inside the service times (attribution, below).
+- **Nominal ρ overstates utilisation**: ρ = 0.9 is 0.72 to 0.80 of worker time, because queries are served faster under partial load (2.4–2.9 ms at ρ = 0.3, 4.2–4.5 ms at ρ = 0.9) than in the closed-loop run that defines saturation (5.2 ms).
+- **The two rows that stand out are machine stalls, not the workload**: TREC RAG at w = 4, ρ = 0.7 (query p99 928 ms, p95 interval [25, 715]) is one seed of five (round p95 933 ms), the first run after a three-minute pause of the driver, with 79 services over 20 ms and one of 256 ms; the other four seeds have round p95 15 to 33 ms. The ρ = 0.8 and 0.9 rows beside it each contain one slow seed too (158 and 353 ms against 26 to 51 and 34 to 86). They are left in, since nothing but the outcome identifies them, and they are why the goodput rows for TREC RAG w = 4 stop at ρ = 0.5.
+- **Quality differs by source, not by load**: recall@50 0.972 on the TREC RAG sub-queries, 0.932 on BrowseComp-Plus (Robustness-0.9 0.975 and 0.827), against 0.957 on dev. The second set is further from MS MARCO.
+
+![Round-latency CCDFs](results/e3/ccdf_w8.png)
+
+#### Real rounds vs shuffled controls
+
+The control keeps the same sub-queries and randomises which round each belongs to. In E2b real rounds share 49 to 57% of their probed lists at w = 8 against 12 to 33% for the controls (nprobe 16 to 64). The baseline engine does nothing with that overlap, so this table asks whether overlap changes latency by itself (cache reuse between sibling scans). Each real run and its control ran back to back; "per-seed Δ%" is shuffled ÷ real − 1 for round p95 over those five adjacent pairs.
+
+| source | w | ρ | service p50 real / shuffled | round p50 real | shuffled | Δ% | round p95 real [CI] | shuffled [CI] | Δ% | per-seed Δ% of p95 (5 adjacent pairs): median, range | seeds with shuffled slower | query p99 real | shuffled | recall@50 real / shuffled |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| trecrag | 4 | 0.3 | 2.92 / 2.93 | 5.8 | 5.9 | +0.1 | 9.2 [8.8–9.7] | 9.0 [8.7–9.2] | -2.3 | -2, -18 to +10 | 2 / 5 | 11.7 | 10.9 | 0.973 / 0.973 |
+| trecrag | 4 | 0.5 | 3.11 / 3.02 | 6.6 | 6.0 | -7.9 | 12.1 [11.4–12.6] | 10.2 [9.6–10.6] | -16.1 | -1, -41 to +3 | 2 / 5 | 15.6 | 13.2 | 0.973 / 0.973 |
+| trecrag | 4 | 0.7 | 4.18 / 4.13 | 9.0 | 8.8 | -2.7 | 68.2 [25.0–714.8] | 23.1 [20.9–26.5] | -66.1 | -7, -97 to +1 | 2 / 5 | 928.2 | 37.8 | 0.973 / 0.973 |
+| trecrag | 4 | 0.8 | 4.39 / 4.35 | 11.8 | 10.5 | -11.3 | 65.6 [35.6–125.6] | 41.3 [33.2–53.0] | -37.1 | -21, -82 to +65 | 1 / 5 | 156.1 | 71.5 | 0.973 / 0.973 |
+| trecrag | 4 | 0.9 | 4.49 / 4.48 | 16.3 | 15.5 | -4.6 | 133.3 [57.4–264.6] | 55.3 [46.4–65.1] | -58.5 | -3, -86 to +25 | 2 / 5 | 351.8 | 90.9 | 0.973 / 0.973 |
+| trecrag | 8 | 0.3 | 2.58 / 2.68 | 8.3 | 8.8 | +5.6 | 14.6 [14.1–15.4] | 14.7 [14.1–15.2] | +0.1 | +5, -19 to +34 | 4 / 5 | 17.0 | 16.7 | 0.972 / 0.972 |
+| trecrag | 8 | 0.5 | 3.02 / 3.04 | 9.6 | 9.8 | +1.6 | 20.9 [19.9–22.3] | 21.6 [20.4–23.0] | +3.4 | +9, -24 to +19 | 4 / 5 | 28.5 | 28.6 | 0.972 / 0.972 |
+| trecrag | 8 | 0.7 | 4.11 / 4.13 | 14.7 | 14.8 | +0.8 | 48.7 [42.3–60.3] | 45.1 [40.9–51.8] | -7.4 | +2, -38 to +7 | 3 / 5 | 97.1 | 71.0 | 0.972 / 0.972 |
+| trecrag | 8 | 0.8 | 4.30 / 4.35 | 20.0 | 20.5 | +2.4 | 76.2 [60.1–103.1] | 75.2 [62.8–93.2] | -1.3 | +3, -33 to +39 | 4 / 5 | 182.1 | 130.7 | 0.972 / 0.972 |
+| trecrag | 8 | 0.9 | 4.35 / 4.41 | 25.2 | 27.6 | +9.3 | 109.2 [82.0–205.6] | 266.5 [134.7–360.6] | +144.1 | +5, -5 to +55 | 4 / 5 | 309.9 | 445.2 | 0.972 / 0.972 |
+| trecrag | 16 | 0.5 | 2.93 / 3.00 | 17.9 | 18.7 | +4.3 | 44.8 [42.1–47.5] | 50.6 [46.1–55.8] | +12.9 | +4, -1 to +30 | 4 / 5 | 56.7 | 70.8 | 0.971 / 0.971 |
+| trecrag | 16 | 0.8 | 4.16 / 4.27 | 32.1 | 34.8 | +8.6 | 111.7 [98.7–138.8] | 126.1 [107.4–145.0] | +12.9 | +4, -10 to +13 | 3 / 5 | 168.3 | 186.0 | 0.971 / 0.971 |
+| bcp | 4 | 0.3 | 2.89 / 2.77 | 5.8 | 5.6 | -3.0 | 8.5 [8.3–8.6] | 7.9 [7.5–8.2] | -6.9 | -6, -26 to +0 | 1 / 5 | 10.3 | 9.2 | 0.933 / 0.933 |
+| bcp | 4 | 0.5 | 2.90 / 2.96 | 5.8 | 6.0 | +3.4 | 9.8 [9.4–10.5] | 11.3 [10.4–11.9] | +14.7 | +3, -1 to +28 | 3 / 5 | 12.6 | 14.5 | 0.933 / 0.933 |
+| bcp | 4 | 0.7 | 3.89 / 3.81 | 8.3 | 8.3 | -0.2 | 19.9 [18.2–22.1] | 21.4 [18.9–26.0] | +7.7 | +2, -3 to +99 | 3 / 5 | 28.0 | 46.5 | 0.933 / 0.933 |
+| bcp | 4 | 0.8 | 4.17 / 4.20 | 9.9 | 10.4 | +6.0 | 28.6 [25.3–33.6] | 43.3 [31.4–73.5] | +51.5 | +0, -35 to +233 | 3 / 5 | 45.4 | 102.0 | 0.933 / 0.933 |
+| bcp | 4 | 0.9 | 4.25 / 4.26 | 12.7 | 12.9 | +2.1 | 41.7 [36.4–49.7] | 43.1 [36.8–54.9] | +3.2 | +9, -17 to +16 | 4 / 5 | 66.8 | 75.3 | 0.933 / 0.933 |
+| bcp | 8 | 0.3 | 2.41 / 2.57 | 7.6 | 8.3 | +9.0 | 13.3 [13.0–13.8] | 13.6 [13.2–14.0] | +2.0 | +1, -17 to +22 | 3 / 5 | 15.2 | 15.5 | 0.932 / 0.932 |
+| bcp | 8 | 0.5 | 2.91 / 2.89 | 9.1 | 8.9 | -2.7 | 19.7 [18.7–20.4] | 18.2 [17.4–19.1] | -7.5 | -1, -27 to +6 | 2 / 5 | 24.8 | 23.3 | 0.932 / 0.932 |
+| bcp | 8 | 0.7 | 3.37 / 3.76 | 12.2 | 12.8 | +4.4 | 35.0 [31.9–39.7] | 38.2 [34.5–42.1] | +9.4 | +6, -6 to +23 | 3 / 5 | 52.1 | 53.6 | 0.932 / 0.932 |
+| bcp | 8 | 0.8 | 4.00 / 3.96 | 15.6 | 15.1 | -2.9 | 48.2 [42.9–54.7] | 47.3 [42.7–55.1] | -1.9 | +4, +0 to +19 | 5 / 5 | 75.8 | 88.7 | 0.932 / 0.932 |
+| bcp | 8 | 0.9 | 4.16 / 4.18 | 21.9 | 21.8 | -0.3 | 72.9 [63.2–91.3] | 76.2 [66.1–94.5] | +4.4 | +7, -19 to +18 | 4 / 5 | 126.8 | 137.2 | 0.932 / 0.932 |
+| bcp | 16 | 0.5 | 2.83 / 3.08 | 17.3 | 20.3 | +17.2 | 41.4 [38.8–43.7] | 46.4 [43.6–50.2] | +12.1 | +4, -4 to +60 | 4 / 5 | 54.7 | 63.0 | 0.931 / 0.931 |
+| bcp | 16 | 0.8 | 4.04 / 4.17 | 29.2 | 33.1 | +13.3 | 100.5 [89.6–112.3] | 113.5 [99.7–136.0] | +12.9 | +9, +1 to +64 | 5 / 5 | 148.1 | 186.6 | 0.932 / 0.931 |
+
+- **At w ≤ 8 there is no detectable difference.** The pooled Δ of round p95 changes sign from row to row, the paired medians run from −21% to +9%, and the control is slower in 59 of 100 pairs. The large pooled gaps (TREC RAG w = 4 at ρ ≥ 0.7, w = 8 at ρ = 0.9, BrowseComp-Plus w = 4 at ρ = 0.8) are single stalled seeds, visible as a per-seed range that reaches +65 to +233% or −97%.
+- **At w = 16 the control is slower in all four cells** (pooled round p95 +12 to +13%, round p50 +4 to +17%, 16 of 20 pairs, median service time 2 to 9% higher). That is what sixteen siblings re-reading each other's lists would look like, but it is a stress row on the Mac, the effect is half the high-load A/A spread, and it is not claimed.
+- **Consequence for T4 (burst-batched scan):** the baseline gains nothing from overlap at w ≤ 8, so any T4 gain will have to come from the batching itself, and the shuffled control is a valid no-gain reference at this noise level.
+
+#### DeepResearchGym sessions at native width
+
+Real sessions (w = 1 per step; `drg-samesec` merges steps logged in the same second, width 1 to 9), each round released when the previous one completes plus the recorded think time. **Think times are scaled by 0.001** (`--think-scale 0.001`): the recorded gaps have a median of 7 s and a mean of 25 s (whole seconds, up to 10 minutes), which become 7 ms and 25 ms, so a run finishes and the semi-open chaining is still exercised. Five seeds × the first 2,000 sessions of the file (6,640 rounds per seed); every seed replays the same sessions with different arrivals. Task latency is therefore mostly scaled think time and is not a claim about real agents.
+
+| source | ρ | sessions | rounds | widths | query p50 | query p99 | round p50 [CI] | round p95 [CI] | round p99 | task p50 | task p95 | SLO % at 5 / 10 / 25 / 50 ms | measured ÷ simulated p50 / p95 | recall@50 / Robustness-0.9 | load avg |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| drg | 0.3 | 9726 | 32175 | 1–1 | 2.5 | 4.5 | 2.5 [2.5–2.6] | 3.6 [3.4–3.9] | 4.5 | 6.6 | 311.7 | 99.5 / 100.0 / 100.0 / 100.0 | 1.00 / 1.00 | 0.934 / 0.820 | 7.3–8.5 |
+| drg | 0.5 | 9568 | 31735 | 1–1 | 3.0 | 6.9 | 3.0 [2.9–3.0] | 4.8 [4.5–5.2] | 6.9 | 7.7 | 323.1 | 95.9 / 99.9 / 100.0 / 100.0 | 1.00 / 1.00 | 0.934 / 0.819 | 6.3–7.3 |
+| drg | 0.7 | 9385 | 31263 | 1–1 | 3.9 | 13.1 | 3.9 [3.5–4.2] | 8.7 [7.6–10.2] | 13.1 | 10.8 | 331.7 | 78.4 / 96.9 / 100.0 / 100.0 | 1.00 / 1.01 | 0.934 / 0.818 | 5.8–8.3 |
+| drg | 0.8 | 9276 | 30985 | 1–1 | 4.3 | 28.5 | 4.3 [4.1–4.5] | 14.0 [10.9–21.1] | 28.5 | 14.2 | 343.9 | 65.2 / 89.5 / 98.4 / 100.0 | 1.00 / 1.01 | 0.934 / 0.818 | 6.4–7.7 |
+| drg | 0.9 | 9180 | 30712 | 1–1 | 5.7 | 48.9 | 5.7 [5.0–6.7] | 33.7 [19.3–43.9] | 48.9 | 23.3 | 381.0 | 43.5 / 73.4 / 92.6 / 99.2 | 1.00 / 1.00 | 0.934 / 0.818 | 6.4–7.6 |
+| drg-samesec | 0.3 | 9726 | 28369 | 1–9 | 2.4 | 6.1 | 2.4 [2.4–2.5] | 3.5 [3.3–4.0] | 5.7 | 5.8 | 308.9 | 98.4 / 99.9 / 100.0 / 100.0 | 1.00 / 1.00 | 0.934 / 0.820 | 6.6–7.0 |
+| drg-samesec | 0.5 | 9568 | 27964 | 1–9 | 3.0 | 9.5 | 3.0 [2.9–3.0] | 5.9 [5.3–6.6] | 9.2 | 7.5 | 321.8 | 91.9 / 99.3 / 100.0 / 100.0 | 1.00 / 1.00 | 0.934 / 0.819 | 6.0–7.7 |
+| drg-samesec | 0.7 | 9385 | 27516 | 1–9 | 3.7 | 16.8 | 3.7 [3.5–4.0] | 10.4 [8.5–12.3] | 16.5 | 10.5 | 325.4 | 77.7 / 94.6 / 100.0 / 100.0 | 1.00 / 1.00 | 0.934 / 0.818 | 6.0–8.0 |
+| drg-samesec | 0.8 | 9276 | 27269 | 1–9 | 4.4 | 29.9 | 4.3 [4.2–4.6] | 17.4 [12.9–22.0] | 29.2 | 14.4 | 342.1 | 61.9 / 86.0 / 98.3 / 100.0 | 1.00 / 1.01 | 0.934 / 0.818 | 6.3–7.5 |
+| drg-samesec | 0.9 | 9180 | 27022 | 1–9 | 6.8 | 53.5 | 6.6 [5.7–7.9] | 39.1 [27.3–47.1] | 53.5 | 26.6 | 389.9 | 37.4 / 65.7 / 87.8 / 98.3 | 1.00 / 1.00 | 0.934 / 0.818 | 5.9–8.4 |
+
+- At w = 1 a round is a query: round p95 is 3.6 ms at ρ = 0.3 and 14 ms at ρ = 0.8, about a quarter of the w = 8 burst rounds at the same load.
+- Same-second merging (mean width 1.16) raises round p95 by 16 to 24% from ρ = 0.5 up and not at all at ρ = 0.3.
+- recall@50 is 0.934 with Robustness-0.9 0.82: the DRG queries (another corpus) route as badly as BrowseComp-Plus.
+
+#### Dispersed mode and the order-statistics check
+
+The same w = 8 rounds, but every sub-query arrives on its own Poisson clock (the round's siblings land on other nodes); rounds are reassembled afterwards. If the eight responses are independent, the round's quantile q is the query's quantile q^(1/8).
+
+| source | ρ | rounds | query p50 | query p99 | round p50 | round p95 [CI] | burst round p50 / p95 (same ρ) | round quantile | = query quantile | predicted q^(1/w) | measured | measured ÷ predicted | measured ÷ simulated p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|
+| trecrag | 0.5 | 11905 | 3.0 | 5.2 | 3.6 | 5.7 [5.4–6.1] | 9.6 / 20.9 | p50 | p91.70 | 3.6 | 3.6 | 0.99 | 1.02 |
+| trecrag | 0.5 | 11905 | 3.0 | 5.2 | 3.6 | 5.7 [5.4–6.1] | 9.6 / 20.9 | p95 | p99.36 | 5.7 | 5.7 | 0.99 | 1.02 |
+| trecrag | 0.5 | 11905 | 3.0 | 5.2 | 3.6 | 5.7 [5.4–6.1] | 9.6 / 20.9 | p99 | p99.87 | 112.6 | 105.8 | 0.94 | 1.02 |
+| trecrag | 0.8 | 11157 | 4.3 | 11.2 | 7.3 | 12.0 [11.7–12.1] | 20.0 / 76.2 | p50 | p91.70 | 7.3 | 7.3 | 0.99 | 1.00 |
+| trecrag | 0.8 | 11157 | 4.3 | 11.2 | 7.3 | 12.0 [11.7–12.1] | 20.0 / 76.2 | p95 | p99.36 | 12.0 | 12.0 | 1.00 | 1.00 |
+| trecrag | 0.8 | 11157 | 4.3 | 11.2 | 7.3 | 12.0 [11.7–12.1] | 20.0 / 76.2 | p99 | p99.87 | 14.6 | 14.6 | 1.00 | 1.00 |
+| bcp | 0.5 | 11905 | 2.9 | 4.5 | 3.1 | 4.7 [4.7–4.8] | 9.1 / 19.7 | p50 | p91.70 | 3.2 | 3.1 | 0.99 | 1.00 |
+| bcp | 0.5 | 11905 | 2.9 | 4.5 | 3.1 | 4.7 [4.7–4.8] | 9.1 / 19.7 | p95 | p99.36 | 4.7 | 4.7 | 1.00 | 1.00 |
+| bcp | 0.5 | 11905 | 2.9 | 4.5 | 3.1 | 4.7 [4.7–4.8] | 9.1 / 19.7 | p99 | p99.87 | 5.7 | 5.7 | 1.00 | 1.00 |
+| bcp | 0.8 | 11157 | 4.1 | 10.6 | 6.7 | 11.5 [11.1–12.1] | 15.6 / 48.2 | p50 | p91.70 | 6.7 | 6.7 | 1.00 | 1.01 |
+| bcp | 0.8 | 11157 | 4.1 | 10.6 | 6.7 | 11.5 [11.1–12.1] | 15.6 / 48.2 | p95 | p99.36 | 11.6 | 11.5 | 1.00 | 1.01 |
+| bcp | 0.8 | 11157 | 4.1 | 10.6 | 6.7 | 11.5 [11.1–12.1] | 15.6 / 48.2 | p99 | p99.87 | 93.9 | 91.5 | 0.97 | 1.01 |
+
+- **The order-statistics rule holds: measured ÷ predicted is 0.94 to 1.01** at p50, p95 and p99 (the two p99 cells near 100 ms come from one stalled seed each, and the rule tracks them too).
+- **Bursting costs 3.6 to 6.4× at round p95** at equal offered load: 20.9 against 5.7 ms and 76 against 12.0 ms (TREC RAG), 19.7 against 4.7 and 48 against 11.5 (BrowseComp-Plus). In dispersed mode the round p95 is the query p99.36, which is why PLAN treats the shard-level p99.9 as the number that matters at scale.
+
+#### Tail attribution
+
+For the slowest 0.1% of sub-queries of each pooled point: the excess of the response over the median response is split into queue wait, large work (the fitted cost of the codes it scanned above the median), rerank, and the residual of the service time after the fit; the query is classed by its largest part. **Page faults are not recorded on macOS** (PLAN's per-thread `getrusage` counter is Linux-only); a fault lands in the residual.
+
+| run | sub-queries | tail (n) | tail threshold (ms) | queue wait | large work | rerank | unexplained | tail mean wait / service (ms) | all: mean wait / service | service fit: µs + ns/code (R²) | service residual p99 / max (ms) | service p50 with 0 / 1 / 2 other workers busy |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
+| subq-trecrag_real_w8_burst_r0.3 | 84912 | 85 | 28.3 | 96% | 0% | 4% | 0% | 33.0 / 7.0 | 3.0 / 2.6 | 333 + 2.06 (0.02) | 1.7 / 9.9 | 2.66 / 2.64 / 2.56 |
+| subq-trecrag_real_w8_burst_r0.5 | 84848 | 85 | 94.4 | 98% | 0% | 1% | 1% | 112.0 / 10.7 | 5.0 / 3.2 | 377 + 2.55 (0.03) | 1.3 / 48.2 | 3.06 / 3.06 / 3.01 |
+| subq-trecrag_real_w8_burst_r0.8 | 84896 | 85 | 276.8 | 100% | 0% | 0% | 0% | 284.8 / 5.4 | 19.7 / 4.3 | 533 + 3.42 (0.02) | 2.5 / 64.1 | 4.34 / 4.28 / 4.30 |
+| subq-trecrag_real_w8_burst_r0.9 | 85032 | 86 | 452.8 | 100% | 0% | 0% | 0% | 464.3 / 5.8 | 31.2 / 4.4 | 757 + 3.27 (0.04) | 1.9 / 19.8 | 4.42 / 4.37 / 4.35 |
+| subq-bcp_real_w8_burst_r0.3 | 84912 | 85 | 22.5 | 100% | 0% | 0% | 0% | 23.2 / 3.3 | 2.9 / 2.5 | 450 + 2.00 (0.04) | 1.5 / 9.8 | 2.51 / 2.53 / 2.39 |
+| subq-bcp_real_w8_burst_r0.5 | 84848 | 85 | 39.3 | 100% | 0% | 0% | 0% | 41.8 / 4.2 | 4.4 / 3.0 | 512 + 2.42 (0.05) | 1.3 / 6.5 | 2.93 / 2.95 / 2.90 |
+| subq-bcp_real_w8_burst_r0.8 | 84896 | 85 | 126.8 | 100% | 0% | 0% | 0% | 129.7 / 4.7 | 12.3 / 3.9 | 575 + 3.15 (0.05) | 1.4 / 19.8 | 3.86 / 3.71 / 4.01 |
+| subq-bcp_real_w8_burst_r0.9 | 85032 | 86 | 218.7 | 100% | 0% | 0% | 0% | 225.2 / 4.8 | 20.3 / 4.1 | 668 + 3.31 (0.07) | 1.5 / 12.5 | 4.19 / 4.18 / 4.16 |
+| subq-trecrag_real_w8_dispersed_r0.5 | 95240 | 96 | 141.0 | 100% | 0% | 0% | 0% | 216.1 / 11.4 | 0.3 / 3.0 | 597 + 2.21 (0.01) | 1.3 / 90.3 | 2.96 / 2.96 / 2.97 |
+| subq-trecrag_real_w8_dispersed_r0.8 | 89256 | 90 | 14.8 | 100% | 0% | 0% | 0% | 12.1 / 4.4 | 0.8 / 4.0 | 545 + 3.14 (0.05) | 0.5 / 6.1 | 4.11 / 4.18 / 4.20 |
+| drg_real_native_burst_r0.3 | 32175 | 33 | 6.3 | 73% | 0% | 0% | 27% | 2.4 / 5.0 | 0.0 / 2.6 | 140 + 2.38 (0.07) | 1.5 / 6.9 | 2.47 / 2.60 / 2.77 |
+| drg_real_native_burst_r0.5 | 31735 | 32 | 9.4 | 97% | 0% | 0% | 3% | 5.9 / 4.3 | 0.1 / 3.2 | 100 + 2.94 (0.07) | 1.4 / 4.3 | 2.89 / 2.93 / 3.09 |
+| drg_real_native_burst_r0.8 | 30985 | 31 | 40.4 | 100% | 0% | 0% | 0% | 37.9 / 5.6 | 2.0 / 3.9 | 200 + 3.55 (0.08) | 1.5 / 15.5 | 3.51 / 3.67 / 4.10 |
+| null_w8_burst_r0.5@a | 164560 | 165 | 1.6 | 98% | 0% | 0% | 2% | 1.6 / 0.1 | 0.2 / 0.1 | – | 0.0 / 3.2 | 0.10 / 0.10 / 0.10 |
+| null_w8_burst_r0.8@a | 263408 | 264 | 3.7 | 100% | 0% | 0% | 0% | 3.7 / 0.1 | 0.6 / 0.1 | – | 0.0 / 3.9 | 0.10 / 0.10 / 0.10 |
+
+- **Queue wait is the largest part for 96 to 100% of the tail queries in burst mode.** The slowest 0.1% waited 23 to 464 ms and were then served in 3 to 11 ms.
+- **Large work explains nothing, by construction.** With fixed nprobe on capped lists the codes scanned vary by 7% (p99 ÷ p50), and service time regressed on codes scanned has R² of 0.01 to 0.08. No tail query is classed as large work, and rerank appears in two rows (4% and 1%). The one row with a real share of unexplained service time is DRG at ρ = 0.3 (27%), where there is almost no queue to wait in.
+- **What a worker's time depends on is the load level, not its neighbours.** Median service time is the same whether 0, 1 or 2 other workers are busy at dequeue (3.06 / 3.06 / 3.01 ms at ρ = 0.5), but it rises with ρ: 2.6 → 3.0 → 4.1 → 4.3 → 4.4 ms from ρ = 0.3 to 0.9, and 5.2 ms closed-loop. That points at how the machine paces its performance cores under sustained duty (frequency or thermal management, lid closed), not at memory-bandwidth contention between scans; B5 reached the same conclusion from the thread-scaling controls. Linux with pinned cores has to confirm it.
+- **The service residual itself is small at p99 (0.5 to 2.5 ms) with rare large outliers (4 to 90 ms)**: preemption or stalls, a handful per 85k queries.
+
+"Queue wait" is the mechanism, not the cause, so the same arrivals were replayed through the ideal queue with the service times altered (w = 8, single-round tasks, so arrivals do not depend on the server):
+
+| source | ρ | measured round p50 / p95 / query p99 | replay, recorded service | replay, work-only service (fit on codes scanned) | replay, service scaled to its ρ = 0.3 median |
+|---|---:|---:|---:|---:|---:|
+| trecrag | 0.5 | 9.6 / 20.9 / 28.5 | 9.6 / 20.8 / 28.5 | 9.7 / 19.0 / 24.1 | 8.0 / 16.8 / 21.7 |
+| trecrag | 0.7 | 14.7 / 48.7 / 97.1 | 14.6 / 48.6 / 96.7 | 14.5 / 37.9 / 47.3 | 8.2 / 18.2 / 24.2 |
+| trecrag | 0.8 | 20.0 / 76.2 / 182.1 | 20.0 / 76.2 / 181.9 | 20.5 / 56.0 / 78.2 | 8.3 / 19.6 / 25.8 |
+| trecrag | 0.9 | 25.2 / 109.2 / 309.9 | 25.2 / 108.9 / 309.7 | 25.2 / 81.0 / 123.8 | 8.7 / 21.0 / 27.4 |
+| bcp | 0.5 | 9.1 / 19.7 / 24.8 | 9.1 / 19.7 / 24.8 | 9.3 / 17.9 / 21.9 | 7.4 / 15.1 / 18.4 |
+| bcp | 0.7 | 12.2 / 35.0 / 52.1 | 12.2 / 34.8 / 51.8 | 10.3 / 25.1 / 31.0 | 8.0 / 18.4 / 24.5 |
+| bcp | 0.8 | 15.6 / 48.2 / 75.8 | 15.6 / 48.2 / 75.6 | 16.0 / 42.2 / 55.2 | 7.7 / 16.3 / 20.6 |
+| bcp | 0.9 | 21.9 / 72.9 / 126.8 | 21.8 / 72.9 / 126.7 | 22.0 / 64.6 / 95.7 | 7.9 / 18.0 / 22.7 |
+
+- **Removing the load-dependent slowdown removes most of the tail.** If queries at ρ = 0.8 were served as fast as at ρ = 0.3 (same shape, median scaled), round p95 would be 16 to 20 ms instead of 48 to 76 and query p99 21 to 26 ms instead of 76 to 182.
+- **Removing service-time variation alone** (every query costs what its codes predict at that load) takes 9 to 28% off round p95 and 12 to 60% off query p99.
+- So the baseline tail on this machine is, in order: bursts queueing on three workers; service time that grows by half as load grows; rare stalls. Not the work per query, which is flat.
+
+![Null engine and DRG CCDFs](results/e3/ccdf_null_drg.png)
+
+#### Offline FAISS comparison
+
+FAISS 1.16.1 (`faiss-cpu` wheel, NEON), same 8,841,823 256-d vectors (inner product on unit vectors, streamed from the f16 file), **same list count (2,200; spherical k-means on 563,200 sampled rows, 20 iterations, one set of centroids for all three indexes), same queries (dev-small, 6,980), same truth, one thread** (`faiss.omp_set_num_threads(1)`), swept over nprobe and the refine factor k′/50, with onebit's `bench index` run right after FAISS at each nprobe. Three passes over the main grid, two over the extra points (nprobe 192, 384; k′ 4,000).
+
+| | tier-1 bytes per vector | refine store | build (8.8M) |
+|---|---|---|---|
+| onebit | 32 B code + 2 B α′ + 4 B id = 38 B | 6-bit residual, 196 B | 270 s, 10 threads (B5); balanced lists, largest 4,823 |
+| FAISS IVF-RaBitQ, and its fast-scan variant | 40 B (32 B code + 8 B factors) + 8 B id | `IndexRefine` over SQ6, 192 B | k-means 42 s + add 38–41 s, 8 threads; unbalanced lists, largest 13,741 |
+| FAISS IVF-PQ64x4 fast-scan | 32 B + 8 B id | SQ6, 192 B (and one row with SQ8, 256 B) | add 46 s |
+
+Recall@50 against the exact 256-d truth (strict) @ QPS per core. The machine changed speed by about 2× between passes (onebit's median and best differ by that much below), so each cell shows the **best pass**; FAISS cells show one query per call / all queries in batched calls of 2,000.
+
+| nprobe | k′ | onebit: recall@50 @ QPS/core (best pass) | onebit median of passes | onebit in B5 | FAISS IVF-PQ64x4 fast-scan + SQ6: recall @ QPS one-per-call / batched | FAISS IVF-RaBitQ fast-scan + SQ6 | FAISS IVF-RaBitQ fast-scan + SQ8 (more bytes) | FAISS IVF-RaBitQ (no fast-scan) + SQ6 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | 1000 | 0.7749 @ 5853 | 3211 | 3732 | 0.7732 @ 1438 / 1838 | 0.7814 @ 880 / 921 | 0.7919 @ 878 / 971 | 0.7814 @ 399 / 412 |
+| 32 | 1000 | 0.8376 @ 4018 | 2129 | 2356 | 0.8240 @ 2249 / 2909 | 0.8345 @ 1265 / 1347 | 0.8467 @ 1309 / 1310 | 0.8344 @ 390 / 404 |
+| 64 | 1000 | 0.8872 @ 2464 | 1273 | 1737 | 0.8644 @ 1603 / 2069 | 0.8760 @ 860 / 899 | 0.8901 @ 878 / 882 | 0.8759 @ 207 / 214 |
+| 64 | 2000 | 0.8909 @ 2212 | 1144 | – | 0.8778 @ 1202 / 1429 | 0.8831 @ 625 / 650 | 0.8981 @ 646 / 674 | 0.8831 @ 196 / 202 |
+| 128 | 1000 | 0.9240 @ 1388 | 730 | 890 | 0.8935 @ 1035 / 1344 | 0.9061 @ 539 / 545 | 0.9220 @ 536 / 535 | 0.9061 @ 108 / 110 |
+| 128 | 2000 | 0.9284 @ 1246 | 673 | – | 0.9086 @ 831 / 1022 | 0.9143 @ 430 / 432 | 0.9315 @ 432 / 432 | 0.9143 @ 105 / 107 |
+| 192 | 2000 | 0.9452 @ 843 | 777 | 551 | 0.9222 @ 636 / 813 | 0.9280 @ 307 / 327 | 0.9462 @ 309 / 338 | – |
+| 256 | 1000 | 0.9499 @ 680 | 637 | 471 | 0.9138 @ 626 / 824 | 0.9266 @ 284 / 301 | 0.9440 @ 287 / 303 | – |
+| 256 | 2000 | 0.9547 @ 642 | 602 | 392 | 0.9299 @ 549 / 694 | 0.9358 @ 253 / 267 | 0.9548 @ 245 / 270 | – |
+| 256 | 4000 | 0.9566 @ 608 | 550 | – | 0.9380 @ 438 / 528 | 0.9405 @ 205 / 204 | 0.9604 @ 221 / 218 | – |
+| 384 | 2000 | 0.9647 @ 440 | 387 | 279 | 0.9382 @ 411 / 517 | 0.9442 @ 178 / 197 | 0.9639 @ 187 / 200 | – |
+| 384 | 4000 | 0.9667 @ 405 | 361 | – | 0.9466 @ 287 / 410 | 0.9489 @ 170 / 161 | 0.9698 @ 157 / 160 | – |
+| 512 | 2000 | 0.9700 @ 372 | 350 | 230 | 0.9421 @ 333 / 424 | 0.9480 @ 160 / 158 | 0.9683 @ 162 / 158 | – |
+| 512 | 4000 | 0.9720 @ 340 | 322 | – | 0.9506 @ 285 / 351 | 0.9529 @ 138 / 134 | 0.9744 @ 137 / 131 | – |
+
+Fastest configuration of each engine reaching a recall level (best pass; FAISS is given the better of its two call modes). The last column is the same-pass ratio: in each pass that measured onebit's pick, that measurement over the fastest equal-bytes FAISS measurement of the same pass that reaches the level.
+
+| recall@50 ≥ | onebit | ivf_pq_fs | ivf_rabitq_fs | ivf_rabitq_fs+sq8 | ivf_rabitq | onebit ÷ best FAISS at equal bytes, same pass |
+|---:|---|---|---|---|---|---|
+| 0.75 | **6599** (nprobe 16, k′ 500; recall 0.7691) | **4042** (nprobe 32, k′ 500; recall 0.8004) | **1702** (nprobe 32, k′ 500; recall 0.8229) | **1310** (nprobe 32, k′ 1000; recall 0.8467) | **412** (nprobe 16, k′ 1000; recall 0.7814) | 1.4× (1.1–1.6; 3 passes) |
+| 0.80 | **4287** (nprobe 32, k′ 500; recall 0.8298) | **4042** (nprobe 32, k′ 500; recall 0.8004) | **1702** (nprobe 32, k′ 500; recall 0.8229) | **1310** (nprobe 32, k′ 1000; recall 0.8467) | **404** (nprobe 32, k′ 1000; recall 0.8344) | 1.1× (1.1–1.1; 3 passes) |
+| 0.85 | **2611** (nprobe 64, k′ 500; recall 0.8777) | **2069** (nprobe 64, k′ 1000; recall 0.8644) | **1070** (nprobe 64, k′ 500; recall 0.8619) | **934** (nprobe 32, k′ 2000; recall 0.8528) | **214** (nprobe 64, k′ 1000; recall 0.8759) | 1.3× (1.2–1.3; 3 passes) |
+| 0.90 | **1451** (nprobe 128, k′ 500; recall 0.9133) | **1023** (nprobe 192, k′ 1000; recall 0.9064) | **545** (nprobe 128, k′ 1000; recall 0.9061) | **536** (nprobe 128, k′ 1000; recall 0.9220) | **110** (nprobe 128, k′ 1000; recall 0.9061) | 1.4× (1.3–1.5; 3 passes) |
+| 0.92 | **1388** (nprobe 128, k′ 1000; recall 0.9240) | **813** (nprobe 192, k′ 2000; recall 0.9222) | **327** (nprobe 192, k′ 2000; recall 0.9280) | **536** (nprobe 128, k′ 1000; recall 0.9220) | not reached | – |
+| 0.93 | **932** (nprobe 192, k′ 1000; recall 0.9406) | **528** (nprobe 256, k′ 4000; recall 0.9380) | **267** (nprobe 256, k′ 2000; recall 0.9358) | **432** (nprobe 128, k′ 2000; recall 0.9315) | not reached | 1.7× (1.7–1.8; 2 passes) |
+| 0.94 | **932** (nprobe 192, k′ 1000; recall 0.9406) | **424** (nprobe 512, k′ 2000; recall 0.9421) | **205** (nprobe 256, k′ 4000; recall 0.9405) | **338** (nprobe 192, k′ 2000; recall 0.9462) | not reached | 2.2× (2.1–2.3; 2 passes) |
+| 0.95 | **642** (nprobe 256, k′ 2000; recall 0.9547) | **351** (nprobe 512, k′ 4000; recall 0.9506) | **138** (nprobe 512, k′ 4000; recall 0.9529) | **270** (nprobe 256, k′ 2000; recall 0.9548) | not reached | – |
+
+![onebit vs FAISS](results/e3/faiss_vs_onebit.png)
+
+- **At equal bytes onebit is ahead at every recall level measured, by a margin that grows with recall**: 1.1 to 1.4× over the best FAISS variant (IVF-PQ fast-scan with SQ6 refine, batched calls) from recall 0.75 to 0.90, 1.7 to 2.2× at 0.93 to 0.94, and 1.8× at 0.95 (642 against 351 QPS; best pass against best pass, since no pass measured both points).
+- **Against the like-for-like method, FAISS IVF-RaBitQ fast-scan, onebit is 2.4 to 4.7× faster** (0.95: 642 against 138 QPS). Two reasons show in the table: FAISS needs nprobe 512 and k′ 4,000 to reach 0.95 with a 6-bit refine store where onebit needs 256 and 2,000, and going from no refine to k′ = 2,000 costs FAISS 0.25 to 0.45 µs per candidate (a larger result heap in the scan plus `IndexRefine`) against 0.05 µs for onebit's rerank.
+- **Where FAISS wins:**
+  - **Build time**: under 2 minutes for one index and its refine store on 8 threads (sample 12 s, k-means 42 s, add about 45 s) against 4.5 minutes on 10 (onebit's scoring pass and capacity-constrained assignment).
+  - **Recall per probe at small nprobe**: at nprobe 16 FAISS IVF-RaBitQ + SQ6 has 0.781 against onebit's 0.775 (unbalanced lists route slightly better there, as B5's slack sweep found); from nprobe 32 up onebit is ahead (0.887 vs 0.876 at 64; 0.955 vs 0.936 at 256).
+  - **Batched calls**: FAISS IVF-PQ fast-scan gains 20 to 30% when handed 2,000 queries at once (1,603 → 2,069 QPS at nprobe 64; IVF-RaBitQ fast-scan about 5%); onebit has no batched path. The ratios above already give FAISS this.
+  - **With 64 more bytes per vector** (SQ8 refine, 256 B) FAISS IVF-RaBitQ matches onebit's recall at equal nprobe and k′ (0.9548 vs 0.9547 at 256 / 2,000), at about 0.4 of onebit's speed.
+- **A FAISS defect found on the way:** `IndexIVFRaBitQFastScan.search` returns wrong neighbours for the queries beyond nq × nprobe = 2²¹ in one call (6,980 queries at nprobe 512: recall@50 0.37 instead of 0.60 without refine). Batches are cut to 2,000 queries, and the nprobe 512 rows were measured again that way.
+- **Caveats on fairness.** FAISS was tuned over nprobe, k′, two refine widths and both call modes, not over `qb`, PQ training or its many implementation switches; its fast-scan kernels are written for AVX2/AVX-512 and run here through a NEON translation layer, so the x86 comparison (P2) may differ; `IndexRefine` with a 6-bit scalar quantiser is a generic path, not FAISS's best foot. onebit's numbers are 1.4 to 1.6× higher than in B5 at the same recall (642 against 392 QPS at the default) because the machine was in a faster state, which is the same reason only same-pass or best-pass comparisons are quoted.
+
+#### Findings
+
+1. **The harness is not the tail.** A 100 µs null engine comes within 2 to 9% of an ideal queue with an A/A spread of about 1% at round p50 and p95, and with the real engine measured ÷ simulated is 1.00 to 1.02 at every point. One null run in sixteen and a few of the coded seeds caught a machine stall; the block bootstrap now shows those as wide intervals instead of hiding them.
+2. **Fan-out on one node is expensive before any tail effect**: w = 8 bursts on three workers put the median round at three service times and round p95 at 20 ms for a 3 ms query at half load; the same rounds dispersed have round p95 of 5 to 6 ms, and the q^(1/w) rule predicts those within 6%. A 25 ms round SLO at 99% holds only up to ρ = 0.3.
+3. **The baseline tail is queueing plus a service time that grows with load, not heavy queries.** Work per query is flat (R² ≤ 0.08 against codes scanned); 96 to 100% of the slowest 0.1% are queue wait; service time grows 1.5× from ρ = 0.3 to 0.9 on this machine and that growth accounts for most of round p95 at high load. T1 (admission) and T2/T3 (less work per query) attack the first two; pinned Linux has to say how much of the third is the laptop.
+4. **Probed-list overlap does not help or hurt the baseline at w ≤ 8**: real rounds and shuffled controls are indistinguishable within the noise. At w = 16 real rounds are about 12% faster at p95 in all four cells, which is suggestive and unclaimed.
+5. **onebit beats FAISS at equal bytes on this machine**, 1.1 to 1.4× over IVF-PQ fast-scan below recall 0.90 and about 2× from 0.93, 2.4 to 4.7× over IVF-RaBitQ fast-scan; FAISS builds faster, batches, and routes slightly better at very small nprobe.
+6. **The Mac was not a clean instrument today, and the write-up says how.** Lid closed, DarkWake, maintenance daemons, six sleeps, a 1.4 to 2× swing in speed across the day, and a 29% session-to-session spread at ρ = 0.8. The tables are a baseline for *interleaved* comparisons on this laptop and a rehearsal of the Linux protocol; they are not publishable absolute latencies.
+
+#### Base gate (PLAN §5)
+
+The gate is "B1–B5 and E1–E3 done". **Passed, with caveats.**
+
+- **Done:** B0–B5 (B5 decided the default and reported the missed throughput target); E1 (harness built, and now characterised: tail within 2–9% of ideal, A/A spread known); E2 (four workload sources, overlap on the real index); E3 (this section: full metrics table with quality in every row, CCDFs, attribution table, offline FAISS curve).
+- **Caveat 1, machine state:** the E3 latencies were taken with the lid closed and are provisional in absolute terms. Repeating `scripts/e3_runs.py all` once with the machine awake (about 5 hours, $0) would replace them; nothing downstream depends on their absolute values, since T1–T3 exits are relative and P2 produces the published numbers.
+- **Caveat 2, noise floor:** T-milestone gains measured on the Mac at ρ ≥ 0.7 must be interleaved with their baseline and exceed the per-seed spread; a gain under about 30% at ρ = 0.8 from separate sessions is not a result.
+- **Caveat 3, carried from B5:** the binding throughput target (1,500 QPS/core at recall@50 ≥ 0.95) is missed (about 300 to 700 depending on machine state). The gate does not require it; T2/T3 exist for it.
+- **Caveat 4:** per-run summaries of this session were reconstructed from the CSVs (above).
+
+#### What changed in the code
+
+- `scripts/analyze_load.py`: block bootstrap over time (`--bootstrap block|iid`, `--block-secs`), pooling of seeds (`--pool`, `--aa-pool`), configurable SLOs (`--slo-ms`), worker utilisation, tail attribution with the service-time regression and service time by concurrency (`--tail-frac`). 21 tests in `scripts/test_analyze_load.py` (9 new: block grouping, agreement with the i.i.d. bootstrap on independent data, calibration under stalls, pooled runs, attribution with injected causes).
+- New: `scripts/e3_runs.py` (the measurement plan; interleaved, resumable, repeats a run the machine slept through), `scripts/e3_report.py` (pooling, quality join, tables, counterfactual replays, plots), `scripts/faiss_compare.py` (build, interleaved sweep, report), `scripts/e3_fix_summaries.py` (the one-off repair described above).
+- No Rust changes. docs/eval.md §6, §7 and §7a describe the analysis.

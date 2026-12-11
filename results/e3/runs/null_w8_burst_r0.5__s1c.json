@@ -1,0 +1,55 @@
+{
+ "config": {
+  "deadline_ms": null,
+  "engine": "null(service_us=100)",
+  "idle": "park",
+  "k": 50,
+  "mode": "burst",
+  "n_queries": 179488,
+  "n_tasks": 22436,
+  "pin_base": null,
+  "qos_requested": true,
+  "query_rate_qps": 14957.65,
+  "rho": 0.5,
+  "seed": 1,
+  "think_dist": "fixed",
+  "think_ms": 0.0,
+  "warmup_secs": 1.0,
+  "workers": 3,
+  "workload": {
+   "rounds": 1,
+   "source": "synthetic",
+   "width": 8
+  }
+ },
+ "config_hash": "b1336b94fa74feb5",
+ "csv": "results/raw/e3/null_w8_burst_r0.5__s1c.csv",
+ "git": "c7fefab-dirty",
+ "kind": "load",
+ "loadavg_after": [
+  8.3,
+  null,
+  null
+ ],
+ "loadavg_before": [
+  7.9,
+  null,
+  null
+ ],
+ "machine": {
+  "arch": "aarch64",
+  "cpu": "Apple M5",
+  "logical_cpus": 10,
+  "os": "macos",
+  "performance_cores": 4
+ },
+ "name": "null_w8_burst_r0.5__s1c",
+ "placement_ok": true,
+ "provisional": true,
+ "saturation": {
+  "measured": false,
+  "qps": 29915.3
+ },
+ "reconstructed": true,
+ "reconstruction_note": "summary rebuilt by scripts/e3_fix_summaries.py from the CSV, the run name and the driver log; loadavg_before is the 1-minute load average printed after the previous run"
+}

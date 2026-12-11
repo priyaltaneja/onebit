@@ -1,0 +1,28 @@
+{
+ "kmeans_s": 41.83870812499663,
+ "train_ivf_rabitq_s": 2.3448151670163497,
+ "train_ivf_rabitq_fs_s": 1.8295050839951728,
+ "train_ivf_pq_fs_s": 0.1295502500142902,
+ "train_sq6_s": 0.23938283300958574,
+ "add_ivf_rabitq_s": 37.685084083117545,
+ "bytes_ivf_rabitq": 426678073,
+ "code_size_ivf_rabitq": 40,
+ "add_ivf_rabitq_fs_s": 40.68067337694811,
+ "bytes_ivf_rabitq_fs": 428021830,
+ "code_size_ivf_rabitq_fs": 40,
+ "add_ivf_pq_fs_s": 46.23666316506569,
+ "bytes_ivf_pq_fs": 357038408,
+ "code_size_ivf_pq_fs": 32,
+ "add_sq6_s": 5.423127250978723,
+ "bytes_sq6": 1697632145,
+ "code_size_sq6": 192,
+ "list_size": {
+  "median": 3896.0,
+  "max": 13741,
+  "min": 2,
+  "mean": 4019.0104545454546
+ },
+ "faiss": "1.16.1",
+ "threads": 8,
+ "train_rows": 563200
+}

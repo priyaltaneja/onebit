@@ -28,10 +28,18 @@ Statistics:
 
 - Percentiles are nearest-rank (numpy `inverted_cdf`), the same rule as
   `metrics::percentile` in Rust.
-- Confidence intervals are bootstrap percentile intervals. The resampling unit
-  is the **round** (the **task** for task metrics): sub-queries of one round
-  share a burst and a queue state, so they are not independent samples, and
-  resampling single queries would make the intervals too narrow.
+- Confidence intervals are bootstrap percentile intervals. Sub-queries of one
+  round share a burst and a queue state, so the round (the task, for task
+  metrics) is the smallest unit that is ever resampled. By default the unit is
+  larger still: a **block of time** (`--bootstrap block`, 1-second blocks of
+  round release times, `--block-secs`). Rounds that are close in time share a
+  queue backlog and any machine stall, so they are not independent either;
+  resampling whole seconds keeps that dependence inside the unit. `--bootstrap
+  iid` is the older scheme (rounds drawn independently), kept for comparison:
+  it is too narrow whenever a stall spans many rounds.
+- Several runs of one point (arrival seeds) can be pooled (`--pool`): each run
+  is simulated on its own, blocks never span runs, and the per-run values are
+  reported next to the pooled one.
 - Warm-up rows (flagged by the generator) are dropped before any statistic,
   but they are kept for the simulation, because the queue they left behind is
   real.
@@ -151,6 +159,170 @@ def bootstrap_ci(values, stat, n_boot: int, rng: np.random.Generator, level: flo
     return stat(values), lo, hi, reps
 
 
+def time_blocks(t_ns, block_ns: float) -> list[np.ndarray]:
+    """Group unit indices by the block of time their timestamp falls in.
+
+    Returns one index array per non-empty block, in time order. Block edges
+    are multiples of `block_ns` from the earliest timestamp."""
+    t = np.asarray(t_ns, dtype=np.float64)
+    if len(t) == 0:
+        return []
+    bid = np.floor((t - t.min()) / block_ns).astype(np.int64)
+    order = np.argsort(bid, kind="stable")
+    cuts = np.flatnonzero(np.diff(bid[order])) + 1
+    return np.split(order, cuts)
+
+
+def block_resample(blocks: list[np.ndarray], rng: np.random.Generator) -> np.ndarray:
+    """One block-bootstrap resample: draw as many blocks as there are, with
+    replacement, and return the unit indices they contain (so the resample
+    size varies a little when blocks differ in size, as it should: the number
+    of rounds in a second is itself random)."""
+    draw = rng.integers(0, len(blocks), len(blocks))
+    return np.concatenate([blocks[i] for i in draw])
+
+
+def block_bootstrap_ci(values, t_ns, stat, n_boot: int, rng: np.random.Generator, block_ns: float = 1e9,
+                       level: float = 0.95):
+    """Percentile-bootstrap interval for `stat(values)` when units close in
+    time are dependent: resample blocks of time, not units.
+
+    With i.i.d. units this agrees with `bootstrap_ci`; with a stall that makes
+    a run of consecutive units slow it is wider, because a resample now
+    contains the whole stall zero, one or several times instead of an almost
+    constant share of it. Returns (point, lo, hi, replicates)."""
+    values = np.asarray(values)
+    blocks = time_blocks(t_ns, block_ns)
+    reps = np.array([stat(values[block_resample(blocks, rng)]) for _ in range(n_boot)])
+    lo, hi = np.percentile(reps, [(1 - level) / 2 * 100, (1 + level) / 2 * 100], axis=0)
+    return stat(values), lo, hi, reps
+
+
+def pool_runs(runs: list[tuple[dict, pd.DataFrame]], gap_ns: int = 10_000_000_000) -> tuple[dict, pd.DataFrame]:
+    """Concatenate several runs of one point (e.g. arrival seeds) into one
+    trace: task numbers are made unique and each run is shifted to start
+    `gap_ns` after the previous one ended, so that the simulation's queue is
+    empty at every run boundary (each run is in effect simulated alone) and
+    no 1-second bootstrap block contains rounds of two runs. A `run` column
+    records where each row came from."""
+    frames, t0, task0 = [], 0, 0
+    time_cols = ["t_intended_ns", "t_enqueue_ns", "t_dequeue_ns", "t_done_ns"]
+    for i, (_, df) in enumerate(runs):
+        df = df.copy()
+        df["run"] = i
+        df["task"] += task0
+        for col in time_cols:
+            df[col] += t0
+        task0 = int(df["task"].max()) + 1
+        t0 = (int(df[time_cols].to_numpy().max()) // gap_ns + 2) * gap_ns
+        frames.append(df)
+    meta = json.loads(json.dumps(runs[0][0]))
+    meta["pooled_runs"] = [m.get("name", "") for m, _ in runs]
+    meta["pooled_seeds"] = [m["config"].get("seed") for m, _ in runs]
+    meta["loadavg_before_runs"] = [m.get("loadavg_before", [None])[0] for m, _ in runs]
+    meta["loadavg_after_runs"] = [m.get("loadavg_after", [None])[0] for m, _ in runs]
+    if len(runs) > 1:
+        meta["name"] = meta.get("name", "") + f"+{len(runs) - 1}"
+    return meta, pd.concat(frames, ignore_index=True)
+
+
+def concurrency_at_dequeue(t_dequeue, t_done) -> np.ndarray:
+    """For each query, how many *other* queries were in service at the moment
+    it was dequeued (0 … c−1)."""
+    t_dequeue = np.asarray(t_dequeue)
+    done_sorted = np.sort(np.asarray(t_done))
+    deq_sorted = np.sort(t_dequeue)
+    started = np.searchsorted(deq_sorted, t_dequeue, side="right")  # dequeued at or before, itself included
+    finished = np.searchsorted(done_sorted, t_dequeue, side="right")  # already done
+    return started - finished - 1
+
+
+def attribute_tail(q: pd.DataFrame, c: int, frac: float = 0.001) -> dict:
+    """Why were the slowest `frac` of sub-queries slow? (PLAN §4.3)
+
+    response = wait + service. Service time is regressed on the work done
+    (codes scanned), fitted by least squares on all measured queries:
+
+        service ≈ a + b · codes_scanned         residual = service − fit
+
+    The fit is what the work explains; the residual is everything else that
+    happened while the query was on a worker (preemption, memory-bandwidth
+    contention from the other workers, cache and page effects). For each tail
+    query the excess of its response over the median response is split into
+
+        wait     queue wait minus the median wait
+        work     b · (codes − median codes): it scanned more than usual
+        rerank   rerank time minus the median rerank time
+        residual what is left of the service time
+
+    and the query is classed by its largest part. "unexplained" is the
+    residual class. Page faults are not recorded on macOS; a fault during the
+    scan lands in the residual.
+    """
+    resp = q["response"].to_numpy(np.float64)
+    wait = q["wait"].to_numpy(np.float64)
+    service = q["service"].to_numpy(np.float64)
+    codes = q["codes_scanned"].to_numpy(np.float64) if "codes_scanned" in q else np.zeros(len(q))
+    rerank = q["rerank_ns"].to_numpy(np.float64) if "rerank_ns" in q else np.zeros(len(q))
+    largest = q["largest_list"].to_numpy(np.float64) if "largest_list" in q else np.zeros(len(q))
+    n = len(q)
+    has_work = bool(codes.std() > 0)
+    if has_work:
+        b, a = np.polyfit(codes, service - rerank, 1)
+        fit = a + b * codes
+        ss_res = float(np.sum((service - rerank - fit) ** 2))
+        ss_tot = float(np.sum((service - rerank - (service - rerank).mean()) ** 2))
+        r2 = 1 - ss_res / ss_tot if ss_tot > 0 else math.nan
+    else:
+        a, b, r2 = float(np.median(service - rerank)), 0.0, math.nan
+        fit = np.full(n, a)
+    resid = service - rerank - fit
+    k = max(1, int(math.ceil(n * frac)))
+    idx = np.argsort(resp)[-k:]
+    med = {name: float(np.median(v)) for name, v in
+           (("wait", wait), ("codes", codes), ("rerank", rerank), ("resid", resid), ("resp", resp), ("service", service))}
+    parts = np.stack([
+        wait[idx] - med["wait"],
+        b * (codes[idx] - med["codes"]),
+        rerank[idx] - med["rerank"],
+        resid[idx] - med["resid"],
+    ], axis=1)
+    names = ["queue wait", "large work", "rerank", "unexplained (service residual)"]
+    cls = parts.argmax(axis=1)
+    excess = resp[idx] - med["resp"]
+    conc = concurrency_at_dequeue(q["t_dequeue_ns"].to_numpy(), q["t_done_ns"].to_numpy())
+    by_conc = []
+    for level in range(c):
+        m = conc == level
+        if m.sum() >= 20:
+            by_conc.append({"others_in_service": level, "n": int(m.sum()), "service_p50": float(pct(service[m], 50)),
+                            "service_mean": float(service[m].mean()), "service_p99": float(pct(service[m], 99))})
+    # How far the slowest services are from their fit: the interference tail.
+    k_s = max(1, int(math.ceil(n * 0.01)))
+    return {
+        "frac": frac, "n_tail": int(k), "n": int(n),
+        "threshold_ns": float(resp[idx].min()), "tail_mean_response_ns": float(resp[idx].mean()),
+        "median_response_ns": med["resp"],
+        "fit": {"intercept_ns": float(a), "ns_per_code": float(b), "r2": float(r2), "has_work": has_work,
+                "codes_p50": med["codes"], "codes_p99": float(pct(codes, 99)), "codes_max": float(codes.max())},
+        "classes": [
+            {"cause": nm, "count": int((cls == i).sum()), "share": float((cls == i).mean()),
+             "mean_part_of_excess": float(np.mean(parts[:, i] / np.maximum(excess, 1.0)))}
+            for i, nm in enumerate(names)
+        ],
+        "tail_means_ns": {"wait": float(wait[idx].mean()), "service": float(service[idx].mean()),
+                          "rerank": float(rerank[idx].mean()), "residual": float(resid[idx].mean()),
+                          "codes": float(codes[idx].mean()), "largest_list": float(largest[idx].mean())},
+        "all_means_ns": {"wait": float(wait.mean()), "service": float(service.mean()), "rerank": float(rerank.mean()),
+                         "codes": float(codes.mean()), "largest_list": float(largest.mean())},
+        "service_residual_ns": {"p50": float(pct(resid, 50)), "p99": float(pct(resid, 99)),
+                                "p99_9": float(pct(resid, 99.9)), "max": float(resid.max()),
+                                "std": float(resid.std()),
+                                "slowest_1pct_service_mean_residual": float(resid[np.argsort(service)[-k_s:]].mean())},
+        "service_by_concurrency": by_conc,
+    }
+
+
 def erlang_c_mean_wait(lam: float, mu: float, c: int) -> float:
     """Mean queueing delay of M/M/c (Erlang C). For c = 1 this is rho/(mu-lam)."""
     a = lam / mu
@@ -195,9 +367,16 @@ def _gather(starts: np.ndarray, lens: np.ndarray, pick: np.ndarray) -> np.ndarra
     return np.repeat(s - (ends - n), n) + np.arange(ends[-1])
 
 
-def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0) -> dict:
-    """Compute every reported number for one run. The returned dict has a
-    private `_reps` entry (bootstrap replicates) used by the A/A comparison."""
+def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, bootstrap: str = "block",
+            block_secs: float = 1.0, slo_ms: tuple[float, ...] = SLO_MS, tail_frac: float = 0.001) -> dict:
+    """Compute every reported number for one run (or a pooled set of runs,
+    see `pool_runs`). The returned dict has a private `_reps` entry (bootstrap
+    replicates) used by the A/A comparison.
+
+    `bootstrap` is "block" (resample `block_secs`-second blocks of time; the
+    default) or "iid" (resample rounds and tasks independently)."""
+    if bootstrap not in ("block", "iid"):
+        raise ValueError("bootstrap must be 'block' or 'iid'")
     cfg = meta["config"]
     c, mode = int(cfg["workers"]), cfg["mode"]
     rng = np.random.default_rng(seed)
@@ -208,8 +387,11 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0) -> 
     df["response"] = df["t_done_ns"] - df["t_intended_ns"]
 
     # Simulate on the full trace (warm-up included: its backlog is real).
+    # Pooled runs are separated by an idle gap, so one pass simulates each alone.
     _, sim_done = simulate_fifo(df["t_intended_ns"].to_numpy(), df["service"].to_numpy(), c)
     df["sim_response"] = sim_done - df["t_intended_ns"].to_numpy()
+    if "run" not in df:
+        df["run"] = 0
 
     # A round is dropped if any member is warm-up; a task if any round is.
     rounds_all = aggregate_rounds(df)
@@ -227,6 +409,12 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0) -> 
     r_sim = np.maximum.reduceat(sim, starts)
     tasks = tasks_all[tasks_all["warmup"] == 0]
     t_lat = tasks["latency"].to_numpy(dtype=np.float64)
+    # Bootstrap units. Rounds are in (task, round) order, the order of `starts`.
+    r_release = q["t_intended_ns"].to_numpy(dtype=np.float64)
+    r_release = np.minimum.reduceat(r_release, starts)
+    block_ns = block_secs * 1e9
+    r_blocks = time_blocks(r_release, block_ns) if bootstrap == "block" else []
+    t_blocks = time_blocks(tasks["first_release"].to_numpy(), block_ns) if bootstrap == "block" else []
 
     def round_stats(pick: np.ndarray | None) -> dict[str, float]:
         """All round-resampled statistics for one (re)sample of rounds."""
@@ -242,19 +430,23 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0) -> 
             out[f"round_p{p:g}"] = vm
             out[f"sim_round_p{p:g}"] = vs
             out[f"ratio_round_p{p:g}"] = vm / vs if vs > 0 else math.nan
-        for ms in SLO_MS:
-            out[f"slo_{ms}ms"] = float(np.mean(rm <= ms * 1e6))
+        for ms in slo_ms:
+            out[f"slo_{ms:g}ms"] = float(np.mean(rm <= ms * 1e6))
         return out
 
     point = round_stats(None)
     reps: dict[str, list[float]] = {k: [] for k in point}
     for _ in range(n_boot):
-        for k, v in round_stats(rng.integers(0, n_rounds, n_rounds)).items():
+        pick = block_resample(r_blocks, rng) if bootstrap == "block" else rng.integers(0, n_rounds, n_rounds)
+        for k, v in round_stats(pick).items():
             reps[k].append(v)
 
     task_stat = lambda x: pct(x, TASK_PCTS)  # noqa: E731
     if len(t_lat) >= 2:
-        tp, _, _, treps = bootstrap_ci(t_lat, task_stat, n_boot, rng)
+        if bootstrap == "block":
+            tp, _, _, treps = block_bootstrap_ci(t_lat, tasks["first_release"].to_numpy(), task_stat, n_boot, rng, block_ns)
+        else:
+            tp, _, _, treps = bootstrap_ci(t_lat, task_stat, n_boot, rng)
         for i, p in enumerate(TASK_PCTS):
             point[f"task_p{p:g}"] = tp[i]
             reps[f"task_p{p:g}"] = treps[:, i].tolist()
@@ -269,7 +461,22 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0) -> 
     wait = q["wait"].to_numpy(dtype=np.float64)
     lag = (q["t_enqueue_ns"] - q["t_intended_ns"]).to_numpy(dtype=np.float64)
     widths = np.unique(lens)
-    span_s = (q["t_intended_ns"].max() - q["t_intended_ns"].min()) / 1e9
+    span = q.groupby("run")["t_intended_ns"].agg(["min", "max"])
+    span_s = float((span["max"] - span["min"]).sum()) / 1e9
+
+    # Per-run values of the headline percentiles (the spread across arrival seeds).
+    per_run = []
+    run_of_round = q["run"].to_numpy()[starts]
+    run_of_query = q["run"].to_numpy()
+    for r in np.unique(run_of_round):
+        rm, qm = r_meas[run_of_round == r], resp[run_of_query == r]
+        row = {"run": int(r), "n_rounds": int(len(rm))}
+        for p_, v in zip(ROUND_PCTS, pct(rm, ROUND_PCTS)):
+            row[f"round_p{p_:g}"] = float(v)
+        for p_, v in zip(QUERY_PCTS, pct(qm, QUERY_PCTS)):
+            row[f"query_p{p_:g}"] = float(v)
+        row["service_p50"] = float(pct(service[run_of_query == r], 50))
+        per_run.append(row)
 
     res = {
         "name": meta.get("name", ""),
@@ -283,11 +490,27 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0) -> 
         "offered_qps": cfg.get("query_rate_qps"),
         "saturation_qps": (meta.get("saturation") or {}).get("qps"),
         "loadavg": meta.get("loadavg_after"),
+        "loadavg_before": meta.get("loadavg_before"),
+        "loadavg_before_runs": meta.get("loadavg_before_runs"),
+        "loadavg_after_runs": meta.get("loadavg_after_runs"),
+        "pooled_runs": meta.get("pooled_runs"),
+        "pooled_seeds": meta.get("pooled_seeds"),
+        "seed": cfg.get("seed"),
+        "bootstrap": bootstrap,
+        "block_secs": block_secs if bootstrap == "block" else None,
+        "n_blocks": len(r_blocks) if bootstrap == "block" else None,
+        "slo_ms": [float(x) for x in slo_ms],
+        "per_run": per_run,
+        "tail_attribution": attribute_tail(q, c, tail_frac),
         "n_queries": int(len(q)),
         "n_rounds": int(n_rounds),
         "n_tasks": int(len(tasks)),
         "widths": [int(w) for w in widths],
         "measured_qps": float(len(q) / span_s) if span_s > 0 else None,
+        # Share of worker time spent serving: what "rho" turned out to be. It
+        # differs from the nominal rho when service time under this load is not
+        # the service time of the closed-loop saturation run.
+        "utilisation": float(service.sum() / (c * span_s * 1e9)) if span_s > 0 else None,
         "dropped_frac": float(q["dropped"].mean()),
         "n_boot": n_boot,
         "metrics_ns": metrics,
@@ -400,6 +623,49 @@ def _ms(ns: float) -> str:
 LABELS = {"query": "query response", "round": "round latency", "task": "task latency"}
 
 
+def _boot_label(res: dict) -> str:
+    if res.get("bootstrap") == "block":
+        return f"block bootstrap over time, {res['block_secs']:g} s blocks, {res['n_blocks']} blocks"
+    return "bootstrap over rounds/tasks, i.i.d."
+
+
+def render_attribution(res: dict) -> list[str]:
+    t = res.get("tail_attribution")
+    if not t:
+        return []
+    f, tm, am, sr = t["fit"], t["tail_means_ns"], t["all_means_ns"], t["service_residual_ns"]
+    lines = [
+        "",
+        f"**Tail attribution**: the slowest {t['frac'] * 100:g}% of sub-queries ({t['n_tail']} of {t['n']}, "
+        f"response ≥ {_ms(t['threshold_ns'])} ms; median response {_ms(t['median_response_ns'])} ms).",
+        "",
+        "| cause (largest part of the excess over the median) | queries | share | mean part of the excess |",
+        "|---|---:|---:|---:|",
+    ]
+    for c_ in t["classes"]:
+        lines.append(f"| {c_['cause']} | {c_['count']} | {c_['share'] * 100:.1f}% | {c_['mean_part_of_excess'] * 100:.1f}% |")
+    lines += [
+        "",
+        f"- tail means: wait {_ms(tm['wait'])} ms, service {_ms(tm['service'])} ms (rerank {_ms(tm['rerank'])}), "
+        f"codes scanned {tm['codes']:.0f}; all queries: wait {_ms(am['wait'])} ms, service {_ms(am['service'])} ms, "
+        f"codes {am['codes']:.0f}",
+    ]
+    if f["has_work"]:
+        lines.append(
+            f"- service − rerank ≈ {f['intercept_ns'] / 1e3:.0f} µs + {f['ns_per_code']:.3f} ns × codes scanned "
+            f"(R² = {f['r2']:.3f}; codes p50 {f['codes_p50']:.0f}, p99 {f['codes_p99']:.0f})"
+        )
+    lines.append(
+        f"- service residual (interference; page faults are not recorded on macOS): p50 {_ms(sr['p50'])}, "
+        f"p99 {_ms(sr['p99'])}, max {_ms(sr['max'])} ms; the slowest 1% of services are on average "
+        f"{_ms(sr['slowest_1pct_service_mean_residual'])} ms above their fit"
+    )
+    if t["service_by_concurrency"]:
+        lines.append("- service p50 by number of other workers busy at dequeue: " + ", ".join(
+            f"{r['others_in_service']} → {_ms(r['service_p50'])} ms (n = {r['n']})" for r in t["service_by_concurrency"]))
+    return lines
+
+
 def render_markdown(res: dict) -> str:
     m, comp = res["metrics_ns"], res["components_ns"]
     tag = " (PROVISIONAL)" if res["provisional"] else ""
@@ -411,7 +677,8 @@ def render_markdown(res: dict) -> str:
         f"### {res['name']}{tag}",
         "",
         f"- engine `{res['engine']}`, mode **{res['mode']}**, c = {res['workers']}, w = {width}, "
-        f"ρ = {rho} (offered {res['offered_qps']:.0f} QPS, saturation {sat} QPS, measured {res['measured_qps']:.0f} QPS)",
+        f"ρ = {rho} (offered {res['offered_qps']:.0f} QPS, saturation {sat} QPS, measured {res['measured_qps']:.0f} QPS, "
+        f"worker utilisation {res['utilisation']:.2f})",
         f"- {res['n_queries']} sub-queries, {res['n_rounds']} rounds, {res['n_tasks']} tasks after warm-up; "
         f"git `{res['git']}`; machine load average {load}",
         f"- service: mean {_ms(comp['service_mean'])}, p50 {_ms(comp['service_p50'])}, p99 {_ms(comp['service_p99'])}, "
@@ -419,7 +686,7 @@ def render_markdown(res: dict) -> str:
         f"generator lag: p50 {_ms(comp['generator_lag_p50'])}, p99 {_ms(comp['generator_lag_p99'])}, "
         f"max {_ms(comp['generator_lag_max'])} ms",
         "",
-        f"| metric | value (ms) | 95% CI (bootstrap over rounds/tasks, B = {res['n_boot']}) |",
+        f"| metric | value (ms) | 95% CI ({_boot_label(res)}, B = {res['n_boot']}) |",
         "|---|---:|---|",
     ]
     for kind, pcts in (("query", QUERY_PCTS), ("round", ROUND_PCTS), ("task", TASK_PCTS)):
@@ -428,9 +695,9 @@ def render_markdown(res: dict) -> str:
             if k in m:
                 lines.append(f"| {LABELS[kind]} p{p:g} | {_ms(m[k]['value'])} | {_ms(m[k]['ci_lo'])} – {_ms(m[k]['ci_hi'])} |")
     lines += ["", "| SLO: rounds within | attainment | 95% CI |", "|---|---:|---|"]
-    for ms in SLO_MS:
-        s = m[f"slo_{ms}ms"]
-        lines.append(f"| {ms} ms | {s['value'] * 100:.2f}% | {s['ci_lo'] * 100:.2f} – {s['ci_hi'] * 100:.2f}% |")
+    for ms in res.get("slo_ms", SLO_MS):
+        s = m[f"slo_{ms:g}ms"]
+        lines.append(f"| {ms:g} ms | {s['value'] * 100:.2f}% | {s['ci_lo'] * 100:.2f} – {s['ci_hi'] * 100:.2f}% |")
     lines += [
         "",
         f"| round latency | measured (ms) | simulated ideal {res['workers']}-server FIFO (ms) | measured ÷ simulated | 95% CI |",
@@ -457,6 +724,12 @@ def render_markdown(res: dict) -> str:
                 f"| {o['width']} | p{o['round_pct']:g} | p{o['query_pct_equiv']:.3f} | {_ms(o['predicted_ns'])} | "
                 f"{_ms(o['measured_ns'])} | {o['measured_over_predicted']:.2f} |"
             )
+    if res.get("per_run") and len(res["per_run"]) > 1:
+        pr = res["per_run"]
+        spread = lambda k: f"{_ms(min(r[k] for r in pr))}–{_ms(max(r[k] for r in pr))}"  # noqa: E731
+        lines.append(f"- {len(pr)} pooled runs (seeds {res.get('pooled_seeds')}); per-run range: query p99 {spread('query_p99')}, "
+                     f"round p50 {spread('round_p50')}, p95 {spread('round_p95')}, p99 {spread('round_p99')} ms")
+    lines += render_attribution(res)
     if "deadline_ms" in res:
         lines.append(f"- deadline {res['deadline_ms']} ms: {res['deadline_miss_frac'] * 100:.2f}% of sub-queries missed it "
                      f"({res['dropped_frac'] * 100:.2f}% dropped unserved)")
@@ -537,20 +810,35 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--aa", type=Path, help="second run of the same config: report the noise floor")
     ap.add_argument("--csv", help="records CSV for RUN (default: the path stored in the summary)")
     ap.add_argument("--aa-csv", help="records CSV for the --aa run")
+    ap.add_argument("--pool", type=Path, nargs="*", default=[],
+                    help="more runs of the same point (other arrival seeds) to pool with RUN")
+    ap.add_argument("--aa-pool", type=Path, nargs="*", default=[], help="likewise for the --aa side")
+    ap.add_argument("--bootstrap", choices=("block", "iid"), default="block",
+                    help="block: resample blocks of time (default); iid: resample rounds independently")
+    ap.add_argument("--block-secs", type=float, default=1.0, help="block length for --bootstrap block [1.0]")
+    ap.add_argument("--slo-ms", default=",".join(str(x) for x in SLO_MS),
+                    help="round-latency SLOs in ms, comma-separated [2,5,10,25]")
+    ap.add_argument("--tail-frac", type=float, default=0.001, help="tail attribution: slowest share of queries [0.001]")
     ap.add_argument("--boot", type=int, default=1000, help="bootstrap resamples [1000]")
     ap.add_argument("--seed", type=int, default=0, help="bootstrap seed [0]")
     ap.add_argument("--json-out", type=Path, help="where to write the JSON summary")
     ap.add_argument("--plot", type=Path, help="write a CCDF PNG here")
     args = ap.parse_args(argv)
 
+    slo = tuple(float(x) for x in args.slo_ms.split(","))
+    kw = dict(bootstrap=args.bootstrap, block_secs=args.block_secs, slo_ms=slo, tail_frac=args.tail_frac)
     meta, df = load_run(args.run, args.csv)
-    res = analyze(meta, df, args.boot, args.seed)
+    if args.pool:
+        meta, df = pool_runs([(meta, df)] + [load_run(p) for p in args.pool])
+    res = analyze(meta, df, args.boot, args.seed, **kw)
     print(render_markdown(res))
     out = public(res)
 
     if args.aa:
         meta_b, df_b = load_run(args.aa, args.aa_csv)
-        res_b = analyze(meta_b, df_b, args.boot, args.seed + 1)
+        if args.aa_pool:
+            meta_b, df_b = pool_runs([(meta_b, df_b)] + [load_run(p) for p in args.aa_pool])
+        res_b = analyze(meta_b, df_b, args.boot, args.seed + 1, **kw)
         print(render_markdown(res_b))
         aa = aa_compare(res, res_b)
         print(render_aa(aa))

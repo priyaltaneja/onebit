@@ -100,6 +100,68 @@ def test_bootstrap_ci_covers_the_truth_about_95_percent_of_the_time():
     assert 0.90 <= hits / trials <= 0.99, hits / trials
 
 
+def test_time_blocks_group_units_by_time():
+    t = np.array([0.0, 0.4, 2.5, 0.9, 2.1, 5.0]) * 1e9 + 7e9  # offset: edges are relative to the earliest unit
+    blocks = al.time_blocks(t, 1e9)
+    assert [sorted(b.tolist()) for b in blocks] == [[0, 1, 3], [2, 4], [5]]  # empty seconds produce no block
+    rng = np.random.default_rng(0)
+    pick = al.block_resample(blocks, rng)
+    # A resample is a union of whole blocks: units of one block appear together.
+    counts = np.bincount(pick, minlength=6)
+    assert counts[0] == counts[1] == counts[3] and counts[2] == counts[4]
+    assert al.time_blocks([], 1e9) == []
+
+
+def test_block_bootstrap_agrees_with_iid_bootstrap_on_independent_data():
+    rng = np.random.default_rng(12)
+    x = rng.lognormal(0, 1, 20_000)
+    t = np.sort(rng.uniform(0, 200e9, len(x)))  # 200 one-second blocks of ~100 units
+    stat = lambda v: al.pct(v, 95)  # noqa: E731
+    _, lo_i, hi_i, _ = al.bootstrap_ci(x, stat, 400, rng)
+    _, lo_b, hi_b, _ = al.block_bootstrap_ci(x, t, stat, 400, rng)
+    assert (hi_b - lo_b) == pytest.approx(hi_i - lo_i, rel=0.25)
+
+
+def _stall_trace(rng, secs=120, per_sec=200, stall_prob=0.04):
+    """Units at a steady rate; in a few random seconds a stall makes ~60% of
+    that second's units 50x slower, all together. About 2.4% of all units are
+    slow, so the p99 lies inside the stalls and moves with their number."""
+    n = secs * per_sec
+    t = (np.arange(n) / per_sec) * 1e9
+    x = rng.lognormal(0, 0.3, n)
+    sec = np.arange(n) // per_sec
+    stalled = rng.random(secs) < stall_prob
+    within = (np.arange(n) % per_sec) < 0.6 * per_sec
+    slow = stalled[sec] & within
+    x[slow] *= 50
+    return t, x
+
+
+def test_block_bootstrap_is_wider_and_better_calibrated_under_stalls():
+    # The statistic is the share of slow units (SLO violations), whose true
+    # value is known exactly: 0.04 * 0.6. The i.i.d. bootstrap treats the
+    # ~120 slow units of a stall as 120 independent observations and reports
+    # an interval several times too narrow; the block bootstrap resamples the
+    # stall as one unit.
+    rng = np.random.default_rng(13)
+    truth = 0.04 * 0.6
+    stat = lambda v: float(np.mean(v > 10))  # noqa: E731
+    cover = {"iid": 0, "block": 0}
+    width = {"iid": 0.0, "block": 0.0}
+    trials = 120
+    for _ in range(trials):
+        t, x = _stall_trace(rng)
+        _, lo, hi, _ = al.bootstrap_ci(x, stat, 200, rng)
+        cover["iid"] += lo <= truth <= hi
+        width["iid"] += hi - lo
+        _, lo, hi, _ = al.block_bootstrap_ci(x, t, stat, 200, rng)
+        cover["block"] += lo <= truth <= hi
+        width["block"] += hi - lo
+    assert width["block"] > 3 * width["iid"], width
+    assert cover["iid"] / trials < 0.60, cover          # badly over-confident
+    assert cover["block"] / trials > 0.80, cover        # close to the nominal 95% (few stalls per trace)
+
+
 def test_gather_expands_rounds_to_their_queries():
     starts, lens = np.array([0, 2, 5]), np.array([2, 3, 1])
     assert al._gather(starts, lens, np.array([2, 0, 0, 1])).tolist() == [5, 0, 1, 0, 1, 2, 3, 4]
@@ -215,17 +277,122 @@ def test_order_statistics_prediction_holds_when_dispersed():
 
 
 def test_aa_of_a_run_with_itself_is_zero_and_two_seeds_overlap_zero():
-    a = al.analyze(_meta(workers=3), _synthetic_run(7, "burst"), n_boot=200, seed=0)
+    # (These synthetic traces last under a second: the i.i.d. bootstrap is the
+    # right one, and the block bootstrap would have a single block.)
+    a = al.analyze(_meta(workers=3), _synthetic_run(7, "burst"), n_boot=200, seed=0, bootstrap="iid")
     same = al.aa_compare(a, a)
     assert same["same_config"]
     assert all(r["diff"] == 0 for r in same["diff_ns"].values())
 
-    b = al.analyze(_meta(workers=3), _synthetic_run(8, "burst"), n_boot=200, seed=1)
+    b = al.analyze(_meta(workers=3), _synthetic_run(8, "burst"), n_boot=200, seed=1, bootstrap="iid")
     aa = al.aa_compare(a, b)
+    assert a["bootstrap"] == "iid"
     # Same process, different seed: the median difference is noise.
     r = aa["diff_ns"]["round_p50"]
     assert r["ci_lo"] <= 0 <= r["ci_hi"]
     assert abs(r["rel_diff"]) < 0.10
+
+
+def test_analyze_with_block_bootstrap_and_custom_slos():
+    df = _synthetic_run(10, "burst", n_rounds=4000)  # ~1.07 s of trace
+    res = al.analyze(_meta(workers=3), df, n_boot=100, bootstrap="block", block_secs=0.02, slo_ms=(0.2, 0.5, 50))
+    assert res["bootstrap"] == "block" and res["n_blocks"] > 30
+    m = res["metrics_ns"]
+    assert set(k for k in m if k.startswith("slo_")) == {"slo_0.2ms", "slo_0.5ms", "slo_50ms"}
+    assert m["slo_50ms"]["value"] == 1.0 and 0 < m["slo_0.2ms"]["value"] < 1
+    for k, v in m.items():
+        assert v["ci_lo"] <= v["value"] <= v["ci_hi"], k
+    assert m["round_p95"]["ci_lo"] < m["round_p95"]["ci_hi"]
+    # An ideal trace stays ideal under any resampling.
+    assert m["ratio_round_p95"]["ci_lo"] == pytest.approx(1.0) and m["ratio_round_p95"]["ci_hi"] == pytest.approx(1.0)
+    assert "block bootstrap over time" in al.render_markdown(res)
+    with pytest.raises(ValueError):
+        al.analyze(_meta(workers=3), df, n_boot=10, bootstrap="nope")
+
+
+def test_pooled_runs_are_simulated_separately_and_reported_per_run():
+    runs = [(_meta(workers=3, seed=s), _synthetic_run(20 + s, "burst", n_rounds=1500)) for s in (1, 2, 3)]
+    meta, df = al.pool_runs(runs)
+    assert df["task"].nunique() == 4500 and sorted(df["run"].unique()) == [0, 1, 2]
+    # Runs are separated by idle time, so no 1-second block mixes two runs.
+    blk = (df["t_intended_ns"] // 1_000_000_000).to_numpy()
+    assert all(len(set(df["run"][blk == b])) == 1 for b in np.unique(blk))
+    res = al.analyze(meta, df, n_boot=50, block_secs=0.05)
+    assert res["n_rounds"] == 4500 and res["pooled_seeds"] == [1, 2, 3]
+    assert [r["n_rounds"] for r in res["per_run"]] == [1500, 1500, 1500]
+    # Each run is an ideal FIFO trace; pooling must not create queueing between them.
+    assert res["metrics_ns"]["ratio_round_p99"]["value"] == pytest.approx(1.0)
+    one = al.analyze(*runs[0], n_boot=10, block_secs=0.05)
+    assert res["per_run"][0]["round_p95"] == one["metrics_ns"]["round_p95"]["value"]
+    # The measured rate is per second of load, not per second including the gaps.
+    assert res["measured_qps"] == pytest.approx(one["measured_qps"], rel=0.1)
+
+
+def test_concurrency_at_dequeue_by_hand():
+    #         query: 0        1        2         3
+    deq = np.array([0, 10, 20, 100])
+    done = np.array([50, 60, 30, 110])
+    # at t=0 nobody else; at 10 query 0; at 20 queries 0 and 1; at 100 nobody
+    assert al.concurrency_at_dequeue(deq, done).tolist() == [0, 1, 2, 0]
+
+
+def _attribution_trace(rng, n=20_000):
+    """One worker's view: service = 100 us + 2 ns per code + small noise."""
+    codes = rng.integers(90_000, 110_000, n)
+    service = (100_000 + 2.0 * codes + rng.normal(0, 2_000, n)).round()
+    df = pd.DataFrame({
+        "t_intended_ns": np.arange(n) * 10_000_000, "codes_scanned": codes, "largest_list": 4_000,
+        "rerank_ns": 10_000, "wait": 1_000.0, "service": service,
+    })
+    return df
+
+
+def _finish(df):
+    df["t_dequeue_ns"] = df["t_intended_ns"] + df["wait"]
+    df["t_done_ns"] = df["t_dequeue_ns"] + df["service"]
+    df["response"] = df["wait"] + df["service"]
+    return df
+
+
+def test_tail_attribution_names_the_cause_that_was_injected():
+    rng = np.random.default_rng(31)
+    n = 20_000
+    k = 20  # the slowest 0.1%
+
+    # (a) 20 queries waited 5 ms in the queue.
+    df = _attribution_trace(rng, n)
+    df.loc[rng.choice(n, k, replace=False), "wait"] = 5_000_000
+    t = al.attribute_tail(_finish(df), c=1)
+    assert t["n_tail"] == k and t["fit"]["ns_per_code"] == pytest.approx(2.0, rel=0.05) and t["fit"]["r2"] > 0.8
+    by = {c["cause"]: c["count"] for c in t["classes"]}
+    assert by["queue wait"] == k
+
+    # (b) 20 queries scanned 10x the codes: slow, but exactly as slow as the fit says.
+    df = _attribution_trace(rng, n)
+    big = rng.choice(n, k, replace=False)
+    df.loc[big, "codes_scanned"] = 1_000_000
+    df.loc[big, "service"] = 100_000 + 2.0 * 1_000_000
+    t = al.attribute_tail(_finish(df), c=1)
+    by = {c["cause"]: c["count"] for c in t["classes"]}
+    assert by["large work"] == k
+    assert t["tail_means_ns"]["codes"] == pytest.approx(1_000_000)
+
+    # (c) 20 queries took 3 ms longer for no reason the records know: interference.
+    df = _attribution_trace(rng, n)
+    df.loc[rng.choice(n, k, replace=False), "service"] += 3_000_000
+    t = al.attribute_tail(_finish(df), c=1)
+    by = {c["cause"]: c["count"] for c in t["classes"]}
+    assert by["unexplained (service residual)"] == k
+    assert t["service_residual_ns"]["max"] == pytest.approx(3_000_000, rel=0.05)
+
+    # (d) 20 queries with a slow rerank.
+    df = _attribution_trace(rng, n)
+    slow = rng.choice(n, k, replace=False)
+    df.loc[slow, "rerank_ns"] = 2_000_000
+    df.loc[slow, "service"] += 2_000_000 - 10_000
+    t = al.attribute_tail(_finish(df), c=1)
+    by = {c["cause"]: c["count"] for c in t["classes"]}
+    assert by["rerank"] == k
 
 
 def test_cli_end_to_end(tmp_path, capsys):
@@ -239,6 +406,12 @@ def test_cli_end_to_end(tmp_path, capsys):
     assert al.main([str(tmp_path / "a.json"), "--boot", "30", "--plot", str(png)]) == 0
     out = capsys.readouterr().out
     assert "round latency p95" in out and "measured ÷ simulated" in out and "PROVISIONAL" in out
+    assert "block bootstrap over time" in out and "Tail attribution" in out
+    assert al.main([str(tmp_path / "a.json"), "--boot", "30", "--bootstrap", "iid", "--slo-ms", "1,50",
+                    "--pool", str(tmp_path / "b.json"), "--json-out", str(tmp_path / "pooled.json")]) == 0
+    out = capsys.readouterr().out
+    assert "i.i.d." in out and "| 50 ms |" in out and "2 pooled runs" in out
+    assert json.loads((tmp_path / "pooled.json").read_text())["n_rounds"] == 800
     analysis = json.loads((tmp_path / "a.analysis.json").read_text())
     assert analysis["n_rounds"] == 400 and "_reps" not in analysis
     assert png.stat().st_size > 1000

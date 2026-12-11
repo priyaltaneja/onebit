@@ -1,0 +1,114 @@
+{
+  "config": {
+    "deadline_ms": null,
+    "engine": "coded(nlist=2200,dim=256,budget=Fixed(256),kprime=2000,rerank=6bit-residual)",
+    "idle": "park",
+    "index": {
+      "encoder": "residual",
+      "fingerprint": "81b94cdba1d33680",
+      "git": "7e77f2f-dirty",
+      "n": 8841823,
+      "path": "data/index/msmarco_n2200_s1.2_b6",
+      "slack": 1.2,
+      "tier2": {
+        "bits": 6,
+        "kind": "residual",
+        "record_bytes": 196
+      },
+      "verified": false
+    },
+    "k": 50,
+    "mode": "burst",
+    "n_queries": 16736,
+    "n_tasks": 1046,
+    "pin_base": null,
+    "qos_requested": true,
+    "queries": {
+      "dim": 256,
+      "path": "data/workloads/subq/queries.256.f16",
+      "rows": 28273
+    },
+    "query_rate_qps": 404.53,
+    "rho": 0.7,
+    "seed": 4,
+    "think_dist": "fixed",
+    "think_ms": 0.0,
+    "warmup_secs": 1.0,
+    "workers": 3,
+    "workload": {
+      "distinct_tasks": 105,
+      "path": "data/workloads/subq/trecrag.w16.tasks.jsonl",
+      "source": "file"
+    }
+  },
+  "config_hash": "e66f0b3b0f92299a",
+  "csv": "results/raw/e3/subq-trecrag_real_w16_burst_r0.7__s4.csv",
+  "git": "c7fefab-dirty",
+  "kind": "load",
+  "loadavg_after": [
+    7.13427734375,
+    4.939453125,
+    3.69140625
+  ],
+  "loadavg_before": [
+    9.83056640625,
+    5.05322265625,
+    3.671875
+  ],
+  "machine": {
+    "arch": "aarch64",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "os": "macos",
+    "performance_cores": 4
+  },
+  "name": "subq-trecrag_real_w16_burst_r0.7__s4.json",
+  "placement_ok": true,
+  "provisional": true,
+  "quick_us": {
+    "generator_lag": {
+      "max": 15480.6,
+      "mean": 58.8,
+      "p50": 0.1,
+      "p99": 11.0,
+      "p99_9": 13324.1
+    },
+    "response": {
+      "max": 201783.9,
+      "mean": 26435.2,
+      "p50": 18298.7,
+      "p99": 133225.9,
+      "p99_9": 181187.2
+    },
+    "service": {
+      "max": 52721.5,
+      "mean": 3822.6,
+      "p50": 3870.4,
+      "p99": 5833.7,
+      "p99_9": 14340.0
+    },
+    "wait": {
+      "max": 196534.4,
+      "mean": 22612.7,
+      "p50": 14561.9,
+      "p99": 127743.9,
+      "p99_9": 176662.2
+    }
+  },
+  "run": {
+    "completed_qps": 396.75967742656275,
+    "dropped": 0,
+    "elapsed_secs": 42.181705834,
+    "measured_records": 16384,
+    "queue_capacity_before_after": [
+      16736,
+      16736
+    ],
+    "records": 16736,
+    "utilisation": 0.509031538241544
+  },
+  "saturation": {
+    "measured": false,
+    "qps": 577.9
+  }
+}

@@ -1,0 +1,401 @@
+{
+ "name": "subq-bcp_real_w8_dispersed_r0.5__s1+4",
+ "provisional": true,
+ "git": "c7fefab-dirty",
+ "config_hash": "72749ee41bce9a7d",
+ "engine": "coded(nlist=2200,dim=256,budget=Fixed(256),kprime=2000,rerank=6bit-residual)",
+ "mode": "dispersed",
+ "workers": 3,
+ "rho": 0.5,
+ "offered_qps": 288.95,
+ "saturation_qps": 577.9,
+ "loadavg": [
+  6.1,
+  null,
+  null
+ ],
+ "loadavg_before": [
+  7.3,
+  null,
+  null
+ ],
+ "loadavg_before_runs": [
+  7.3,
+  7.1,
+  8.6,
+  6.7,
+  6.7
+ ],
+ "loadavg_after_runs": [
+  6.1,
+  6.5,
+  8.0,
+  6.6,
+  7.3
+ ],
+ "pooled_runs": [
+  "subq-bcp_real_w8_dispersed_r0.5__s1",
+  "subq-bcp_real_w8_dispersed_r0.5__s2",
+  "subq-bcp_real_w8_dispersed_r0.5__s3",
+  "subq-bcp_real_w8_dispersed_r0.5__s4",
+  "subq-bcp_real_w8_dispersed_r0.5__s5"
+ ],
+ "pooled_seeds": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "seed": 1,
+ "bootstrap": "block",
+ "block_secs": 1.0,
+ "n_blocks": 204,
+ "slo_ms": [
+  2.0,
+  5.0,
+  10.0,
+  25.0,
+  50.0,
+  100.0
+ ],
+ "per_run": [
+  {
+   "run": 0,
+   "n_rounds": 2398,
+   "round_p50": 3078174.0,
+   "round_p95": 4619028.0,
+   "round_p99": 5367881.0,
+   "query_p50": 2862358.0,
+   "query_p99": 4319424.0,
+   "query_p99.9": 5382085.0,
+   "service_p50": 2845084.0
+  },
+  {
+   "run": 1,
+   "n_rounds": 2363,
+   "round_p50": 3063800.0,
+   "round_p95": 4505123.0,
+   "round_p99": 5234211.0,
+   "query_p50": 2860169.0,
+   "query_p99": 4258098.0,
+   "query_p99.9": 5291080.0,
+   "service_p50": 2843083.0
+  },
+  {
+   "run": 2,
+   "n_rounds": 2411,
+   "round_p50": 3097142.0,
+   "round_p95": 4689280.0,
+   "round_p99": 5318710.0,
+   "query_p50": 2863463.0,
+   "query_p99": 4453327.0,
+   "query_p99.9": 5542075.0,
+   "service_p50": 2845500.0
+  },
+  {
+   "run": 3,
+   "n_rounds": 2379,
+   "round_p50": 3066877.0,
+   "round_p95": 4563614.0,
+   "round_p99": 5228641.0,
+   "query_p50": 2860240.0,
+   "query_p99": 4350423.0,
+   "query_p99.9": 5262295.0,
+   "service_p50": 2843958.0
+  },
+  {
+   "run": 4,
+   "n_rounds": 2354,
+   "round_p50": 3979680.0,
+   "round_p95": 5496391.0,
+   "round_p99": 6917556.0,
+   "query_p50": 2881586.0,
+   "query_p99": 5053179.0,
+   "query_p99.9": 7396945.0,
+   "service_p50": 2862958.0
+  }
+ ],
+ "tail_attribution": {
+  "frac": 0.001,
+  "n_tail": 96,
+  "n": 95240,
+  "threshold_ns": 5906789.0,
+  "tail_mean_response_ns": 6701264.864583333,
+  "median_response_ns": 2865123.5,
+  "fit": {
+   "intercept_ns": 396248.23313544336,
+   "ns_per_code": 2.3908634277076017,
+   "r2": 0.24467921937031945,
+   "has_work": true,
+   "codes_p50": 990168.0,
+   "codes_p99": 1085974.0,
+   "codes_max": 1123375.0
+  },
+  "classes": [
+   {
+    "cause": "queue wait",
+    "count": 93,
+    "share": 0.96875,
+    "mean_part_of_excess": 0.7278451184916385
+   },
+   {
+    "cause": "large work",
+    "count": 0,
+    "share": 0.0,
+    "mean_part_of_excess": 0.007242814945248474
+   },
+   {
+    "cause": "rerank",
+    "count": 0,
+    "share": 0.0,
+    "mean_part_of_excess": 0.012957781466712039
+   },
+   {
+    "cause": "unexplained (service residual)",
+    "count": 3,
+    "share": 0.03125,
+    "mean_part_of_excess": 0.25321165314530303
+   }
+  ],
+  "tail_means_ns": {
+   "wait": 2763813.09375,
+   "service": 3937451.7708333335,
+   "rerank": 179103.38541666666,
+   "residual": 966959.9430931729,
+   "codes": 1001788.8020833334,
+   "largest_list": 4823.0
+  },
+  "all_means_ns": {
+   "wait": 57363.44864552709,
+   "service": 2878220.8095653085,
+   "rerank": 117638.71956110878,
+   "codes": 988903.7698551029,
+   "largest_list": 4823.0
+  },
+  "service_residual_ns": {
+   "p50": -27383.028332105838,
+   "p99": 1185557.799198612,
+   "p99_9": 1456420.7304812483,
+   "max": 5808267.017618502,
+   "std": 182113.8539235704,
+   "slowest_1pct_service_mean_residual": 1306350.424746522
+  },
+  "service_by_concurrency": [
+   {
+    "others_in_service": 0,
+    "n": 44280,
+    "service_p50": 2846708.0,
+    "service_mean": 2870139.5892050588,
+    "service_p99": 3914625.0
+   },
+   {
+    "others_in_service": 1,
+    "n": 34601,
+    "service_p50": 2847000.0,
+    "service_mean": 2878651.200225427,
+    "service_p99": 4102667.0
+   },
+   {
+    "others_in_service": 2,
+    "n": 16359,
+    "service_p50": 2852417.0,
+    "service_mean": 2899184.4681215235,
+    "service_p99": 4214959.0
+   }
+  ]
+ },
+ "n_queries": 95240,
+ "n_rounds": 11905,
+ "n_tasks": 11905,
+ "widths": [
+  8
+ ],
+ "measured_qps": 264.7104487650552,
+ "utilisation": 0.25396504071498444,
+ "dropped_frac": 0.0,
+ "n_boot": 1000,
+ "metrics_ns": {
+  "query_p50": {
+   "value": 2865123.0,
+   "ci_lo": 2862571.825,
+   "ci_hi": 2867385.0
+  },
+  "query_p99": {
+   "value": 4513105.0,
+   "ci_lo": 4453668.0,
+   "ci_hi": 4565967.0
+  },
+  "query_p99.9": {
+   "value": 5906789.0,
+   "ci_lo": 5687007.0,
+   "ci_hi": 6113918.0
+  },
+  "round_p50": {
+   "value": 3116946.0,
+   "ci_lo": 3094674.075,
+   "ci_hi": 3144991.3
+  },
+  "sim_round_p50": {
+   "value": 3107334.0,
+   "ci_lo": 3085459.0,
+   "ci_hi": 3134875.525
+  },
+  "ratio_round_p50": {
+   "value": 1.0030933269484388,
+   "ci_lo": 1.0028953216121357,
+   "ci_hi": 1.003338755364377
+  },
+  "round_p95": {
+   "value": 4743344.0,
+   "ci_lo": 4677556.0,
+   "ci_hi": 4825430.0
+  },
+  "sim_round_p95": {
+   "value": 4729250.0,
+   "ci_lo": 4662863.0,
+   "ci_hi": 4808898.5
+  },
+  "ratio_round_p95": {
+   "value": 1.0029801765607655,
+   "ci_lo": 1.0019677366639108,
+   "ci_hi": 1.004295322817529
+  },
+  "round_p99": {
+   "value": 5725162.0,
+   "ci_lo": 5536698.0,
+   "ci_hi": 5949894.0
+  },
+  "sim_round_p99": {
+   "value": 5704078.0,
+   "ci_lo": 5508227.925,
+   "ci_hi": 5940054.0
+  },
+  "ratio_round_p99": {
+   "value": 1.0036963028906687,
+   "ci_lo": 1.001613799749957,
+   "ci_hi": 1.0103316489167176
+  },
+  "slo_2ms": {
+   "value": 0.0,
+   "ci_lo": 0.0,
+   "ci_hi": 0.0
+  },
+  "slo_5ms": {
+   "value": 0.9671566568668627,
+   "ci_lo": 0.9621091555958841,
+   "ci_hi": 0.9727760928291754
+  },
+  "slo_10ms": {
+   "value": 0.9999160016799664,
+   "ci_lo": 0.9997249449872865,
+   "ci_hi": 1.0
+  },
+  "slo_25ms": {
+   "value": 1.0,
+   "ci_lo": 1.0,
+   "ci_hi": 1.0
+  },
+  "slo_50ms": {
+   "value": 1.0,
+   "ci_lo": 1.0,
+   "ci_hi": 1.0
+  },
+  "slo_100ms": {
+   "value": 1.0,
+   "ci_lo": 1.0,
+   "ci_hi": 1.0
+  },
+  "task_p50": {
+   "value": 3116946.0,
+   "ci_lo": 3093111.325,
+   "ci_hi": 3150332.625
+  },
+  "task_p95": {
+   "value": 4743344.0,
+   "ci_lo": 4672619.0,
+   "ci_hi": 4833020.5
+  }
+ },
+ "components_ns": {
+  "wait_p50": 9080.0,
+  "wait_p99": 1509170.0,
+  "service_mean": 2878220.8095653085,
+  "service_p50": 2847792.0,
+  "service_p99": 4091083.0,
+  "service_p99_9": 4491084.0,
+  "generator_lag_p50": 84.0,
+  "generator_lag_p99": 138.0,
+  "generator_lag_max": 140262.0
+ },
+ "order_statistics": [
+  {
+   "width": 8,
+   "round_pct": 50,
+   "query_pct_equiv": 91.70040432046711,
+   "predicted_ns": 3151120.0,
+   "measured_ns": 3116946.0,
+   "measured_over_predicted": 0.9891549671228008
+  },
+  {
+   "width": 8,
+   "round_pct": 95,
+   "query_pct_equiv": 99.3608849045455,
+   "predicted_ns": 4743912.0,
+   "measured_ns": 4743344.0,
+   "measured_over_predicted": 0.9998802675934967
+  },
+  {
+   "width": 8,
+   "round_pct": 99,
+   "query_pct_equiv": 99.87444968227265,
+   "predicted_ns": 5725162.0,
+   "measured_ns": 5725162.0,
+   "measured_over_predicted": 1.0
+  }
+ ],
+ "iid_ci": {
+  "query_p99": [
+   4480981.0,
+   4542927.0
+  ],
+  "round_p50": [
+   3109360.375,
+   3123455.45
+  ],
+  "round_p95": [
+   4703330.05,
+   4791102.0
+  ],
+  "round_p99": [
+   5637128.0,
+   5886888.0
+  ]
+ },
+ "quality": {
+  "query_set": "subq",
+  "nprobe": 256,
+  "kprime": 2000,
+  "truth": "exact 256-d top-50",
+  "recall50": 0.9320767366797883,
+  "recall50_strict": 0.9283529197674529,
+  "robustness09": 0.8264325872290703,
+  "worst1pct": 0.6783716475095785,
+  "distinct_queries": 2400,
+  "served": 104409
+ },
+ "point": "subq-bcp_real_w8_dispersed_r0.5",
+ "runs": [
+  "subq-bcp_real_w8_dispersed_r0.5__s1",
+  "subq-bcp_real_w8_dispersed_r0.5__s2",
+  "subq-bcp_real_w8_dispersed_r0.5__s3",
+  "subq-bcp_real_w8_dispersed_r0.5__s4",
+  "subq-bcp_real_w8_dispersed_r0.5__s5"
+ ],
+ "workload": {
+  "distinct_tasks": 300,
+  "path": "data/workloads/subq/bcp.w8.tasks.jsonl",
+  "source": "file"
+ },
+ "engine_full": "coded(nlist=2200,dim=256,budget=Fixed(256),kprime=2000,rerank=6bit-residual)"
+}
