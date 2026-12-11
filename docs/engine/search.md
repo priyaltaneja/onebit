@@ -22,7 +22,8 @@ query q (256 floats)
   ├─ 4. scan       per list: one exact dot ⟨q, anchor⟩, then the kernel scores
   │                32 codes at a time and appends survivors to the collector   2–3 ns per code
   ├─ 5. select     the collector's best k′ = 500 candidates (not sorted)
-  ├─ 6. rerank     (dedup by id if replication is on;) score each candidate's
+  ├─ 6. rerank     (replicated index: sort the ⌈k′·(1+β)⌉ candidates by id, keep each
+  │                id's best estimate, cut to the best k′; §7;) score each candidate's
   │                tier-2 record, prefetching 8 ahead; select and sort the top 50   ~0.2 µs per candidate
   └─ 7. stats      one 56-byte record: lists, codes, k′, tier-2 reads, ns per stage
 ```
@@ -40,7 +41,7 @@ let record = scratch.stats;                                     // after the hit
 
 - `Searcher` is the immutable half: the partition (`Ivf`) and the codes encoded for it. It checks once, in `new`, that the two belong together (the partition fingerprint).
 - `Scratch` is the mutable half: every buffer a query writes. One per worker, never shared, so there is no lock anywhere on the query path.
-- `SearchParams` is a small `Copy` struct: `budget`, `kprime`, `k`, `rerank` (`Tier2`, `Exact(rows)` or `None`), `dedup`, `prefetch`.
+- `SearchParams` is a small `Copy` struct: `budget`, `kprime`, `k`, `rerank` (`Tier2`, `Exact(rows)` or `None`), `dedup`, `prefetch`. On an index with boundary replication (T2) dedup runs whatever the flag says.
 - The result is a slice into the scratch. That is why `search` borrows the scratch mutably for as long as the hits are alive: the caller copies out what it needs, then reads `scratch.stats`.
 
 `Codes::scan`, `Codes::rerank` and `Codes::search` (the B2 interface) still exist. They build a `Scratch`, call the same stages and copy the result into a `Vec`. They are for experiments and tests; they allocate and say so.
@@ -287,20 +288,49 @@ best_into(keys, k, hits);
 - **The top k.** The rerank scores every candidate, so there is no threshold to prune with. It writes all `k′` keys, runs one quickselect for the best `k` and sorts those 50: `best_into`. O(k′ + k·log k).
 - **`Rerank::Exact(rows)`** reads each candidate's full-precision row into `scratch.row` and takes the dot product: the ceiling for any rerank tier. **`Rerank::None`** returns the first `k` candidates by estimate.
 
-**Dedup** (`params.dedup`, off by default):
+### 7.1 Dedup, and what `k′` means with replication (T2)
+
+Boundary replication ([ivf.md](ivf.md) §12) stores some vectors in two lists, each time as its own tier-1 code against that list's anchor. A query that probes both lists meets the vector twice, with two *different* estimates. Three things have to hold:
+
+1. no id is returned twice;
+2. "rerank `k′` candidates" still means `k′` *vectors*, not `k′` codes of which some are the same vector;
+3. nothing allocates.
 
 ```rust
-pub fn dedup_by_id(candidates: &mut Vec<Hit>) {
-    candidates.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| b.score.total_cmp(&a.score)));
-    candidates.dedup_by_key(|h| h.id);
+// Searcher::search
+let dedup = params.dedup || self.ivf.copies() > 0;            // not optional on a replicated index
+let width = if dedup { scratch.width(kprime) } else { kprime }; // ⌈k′ · widen⌉, at most every stored code
+self.route_and_scan(q, params.budget, width, sorted, scratch);  // the collector keeps the best `width` codes
+self.rerank_stage(q, params, dedup.then_some(kprime), scratch);
+
+fn dedup_and_cut(candidates: &mut Vec<Hit>, cut: usize) -> usize {
+    let before = candidates.len();
+    dedup_by_id(candidates);                                   // sort by (id asc, estimate desc); keep the first of each run
+    let duplicates = before - candidates.len();
+    if candidates.len() > cut {
+        candidates.select_nth_unstable_by(cut - 1, best_first); // the best `cut` distinct ids, by their best estimate
+        candidates.truncate(cut);
+    }
+    duplicates
 }
 ```
 
-- Boundary replication (T2) will store a vector in two lists. Both copies can reach the candidates, with different estimates (each is relative to its own list's anchor). Reranked as they are, the same id would come back twice in the top 50.
-- Sorting by (id ascending, score descending) makes the copies neighbours with the best estimate first; `dedup_by_key` keeps the first of each run. In place, no allocation.
-- The candidates are left in id order, which is also the order tier 2 is stored in, so the rerank then walks memory forwards.
-- Without replication no id repeats and dedup is a sort that changes nothing, which is why it is a flag. A test simulates replication by doubling a candidate list by hand: with the flag, each id is reranked and returned once; without it, duplicates come back.
-- Known gap for T2: duplicates are removed *after* the collector kept its best `k′`, so with replication fewer than `k′` distinct vectors reach the rerank. T2 will have to collect `k′·(1 + β)`.
+- **`dedup_by_id`** sorts by (id ascending, estimate descending): the two codes of a vector become neighbours with the better estimate first, and `dedup_by_key` keeps the first of each run. In place.
+- **The gap B4's review found.** B4 deduplicated *after* the collector had cut to `k′`. With replication the best `k′` codes contain duplicates, so fewer than `k′` distinct vectors reached the rerank. Now the collector is **widened** to `⌈k′ · widen⌉` codes, and the cut back to `k′` happens after the dedup, with a quickselect on the estimates.
+- **`widen`** is a property of the `Searcher` (`Searcher::widen`, `with_widen`), copied into each `Scratch` so that the buffers are sized once:
+  - default `1 + copies / N`, which is `1 + β` when the budget was spent: the *expected* duplicate rate if both lists of every replicated vector were always probed;
+  - `2` (`MAX_LISTS`) is the *bound*: a vector has at most two codes, so `2k′` codes always contain `k′` distinct ids when the probed lists hold that many. `bench index --widen 2`;
+  - `1` for an index without copies: nothing is widened and the pipeline is B4's.
+- **Why the default is not the bound.** A wider collector has a lower threshold, so more candidates pass the kernel's filter and are appended; `2k′` would double the collector for a duplicate rate that is in fact *below* β. Measured on MS MARCO at nprobe 256, k′ = 2,000 (duplicates per query, mean; closest / SOAR): 45.8 / 43.7 at β = 0.05 (2.3% of k′), 90.3 / 85.6 at β = 0.10 (4.5%), 135.6 / 128.3 at β = 0.15 (6.8%), against a widening of 100, 200 and 300. It is an expectation, so a query whose candidates are unusually rich in replicated vectors comes up short: 4.2 to 4.7% of queries at β = 0.05, 0.6 to 0.7% at β = 0.10 and 0.1% at β = 0.15 rerank fewer than 2,000, and never fewer than 1,832. The mean is 1,999.8 or more in every row, and `QueryStats::candidates` says how many each query got.
+- **The duplicate rate is below β because of where copies go.** Half the copies are displaced vectors or sit in a list that is not their closest second one (ivf.md §12.2); for those, the two lists are often not both probed.
+- **Exactness, where it can be tested.** With `nprobe = nlist` and `k′ = N` the collector holds every stored code, the dedup leaves exactly the `N` vectors, and an exact rerank returns flat search bit for bit; `stats.duplicate_candidates` equals the number of copies. Tested for both second-list rules, three encoders, three budgets, on built and on loaded indexes. With `widen = 2` at partial probes the reranked set is exactly "the best `k′` distinct ids by their best estimate over all scanned codes" (tested against a reference that keeps everything).
+- **After the dedup the candidates are in id order** (or in selection order after a cut), which the rerank does not care about: it re-scores all of them. With `Rerank::None` they are sorted by estimate again, since the answer is then the head of that order.
+- **Cost.** One unstable sort of ⌈k′(1+β)⌉ 8-byte hits per query plus a quickselect: about 2,200 elements at the default. It is inside `rerank_ns`.
+- **Why not a "seen" bitmap or a stamp array?** N bits per worker is 1.1 MB at 8.8M vectors and a random write per candidate; a u32 stamp per vector is 35 MB per worker. PLAN §2.3 rules both out. A sort of two thousand integers stays in L1.
+- **Why not skip a copy when its home list is probed too** (what the exact-rows path `Ivf::search` does)? It needs `list_of[id]`, a random read into a 35 MB array, for every candidate that passes the scan's threshold (several times k′ per query; the collector compacts a handful of times), each a likely cache miss. The sort touches only the two thousand survivors.
+- **Without replication** no id repeats and dedup is a sort that changes nothing; `params.dedup` forces it anyway (tests use it).
+- **Tier 2 needs nothing.** It is stored by id against the home anchor, so a vector found through its copy is re-scored from the same record. Its home list may not have been probed; then `anchor_dot` for it is computed lazily, once (the branch described above, which until T2 only the ceiling test reached).
+- **`stats.duplicate_candidates`** is the number of duplicates removed; `stats.candidates` the number reranked.
 
 ## 8. Prefetch
 
@@ -346,7 +376,7 @@ unsafe {
 
 ## 9. The stats record and the engine
 
-`QueryStats` (in the scratch, overwritten by every query): `lists_probed`, `codes_scanned`, `largest_list`, `candidates` (how many were actually handed to the rerank: the requested `k′`, or fewer when the probed lists hold fewer), `tier2_reads`, and `centroid_ns`, `lut_ns`, `scan_ns`, `rerank_ns`. Seven clock readings per query, tens of nanoseconds each.
+`QueryStats` (in the scratch, overwritten by every query): `lists_probed`, `codes_scanned`, `largest_list`, `candidates` (how many were actually handed to the rerank: the requested `k′`, or fewer when the probed lists hold fewer distinct vectors), `tier2_reads`, `duplicate_candidates` (T2: candidates dropped because their id was already there; 0 without replication; not yet copied into the load generator's `WorkRecord`), and `centroid_ns`, `lut_ns`, `scan_ns`, `rerank_ns`. Seven clock readings per query, tens of nanoseconds each.
 
 **What each timer covers.** `centroid_ns`: the centroid dots, the selection and the budget. `lut_ns`: the table build only. `scan_ns`: everything else before the rerank, i.e. the query rotation, one `⟨q, anchor⟩` dot per probed list, the kernel, the collector and its final selection. `rerank_ns`: dedup, tier-2 scoring and the top-k. PLAN §2.5 names the second stage "anchors and lookup table"; that is not how it is cut here, because the anchor dots are computed inside the scan loop, list by list. Page faults (PLAN's last item) are Linux-only and not recorded yet.
 
@@ -432,11 +462,21 @@ Routing and tables add about 3 µs and 1 µs to every row. (The nprobe-32 rows a
 - `tests/zero_alloc.rs` (14): §2.
 - All 125 earlier tests pass unchanged, including the ones that pin `nprobe = nlist` to exact search bit for bit: they now run through the collector.
 
+**T2 (boundary replication)** added 7 tests in `search.rs`, 10 in `ivf.rs` ([ivf.md](ivf.md) §12.8), 3 in `index.rs` and 2 in `tests/zero_alloc.rs`:
+
+- `a_copy_is_encoded_against_the_anchor_of_its_own_list`: every stored code and α′ of a replicated index recomputed from the raw vectors; tier 2 byte-identical to the unreplicated index.
+- `replicated_exhaustive_probe_with_exact_rerank_is_flat_search`: the dedup-correctness test (both rules, β = 0.05 / 0.15 / 0.6, three encoders): bit-identical to flat, `duplicate_candidates` = copies, `candidates` = N.
+- `replicated_search_returns_distinct_ids_and_reranks_k_prime_vectors`: no id twice for every rerank mode; the candidate count is `min(k′, width − duplicates)`; with `widen = 2` exactly `k′` and equal to the keep-everything reference; the default widening does come up short on some queries.
+- `replicated_candidates_are_distinct_and_search_is_scan_then_rerank`, `replication_finds_neighbours_the_unreplicated_lists_miss`, `a_scratch_of_another_widen_factor_is_refused`, `widen_is_one_without_replication`.
+- `tests/zero_alloc.rs`: `a_replicated_index_allocates_nothing` (both rules; nprobe 1 / 6 / all; three rerank modes; k′ from k to N; widen 1, default and 2) and `a_loaded_replicated_index_allocates_nothing` (mapped arrays, ε-budget, the engine adapter).
+
 ## 12. What is not done
 
 - ~~The tier-2 scorer is scalar.~~ Done in B4b for aarch64 (`src/tier2.rs`). **There is no AVX2 tier-2 scorer**: on x86_64 the rerank still runs the scalar reference.
 - **The learned budget** (T3) is a seam, not code.
-- **Dedup happens after the collector's cut** (§7); T2 must widen the collector.
+- ~~Dedup happens after the collector's cut.~~ Done in T2 (§7.1): the collector is widened and the cut to `k′` follows the dedup.
+- **The default widening is an expectation, not a bound** (§7.1): under 1% of queries rerank slightly fewer than `k′` on a replicated index. `Searcher::with_widen(2.0)` is the bound.
+- **`WorkRecord` has no `duplicate_candidates` column**: the load generator's CSV is unchanged by T2.
 - **Page faults** are not in the stats record.
 - **`Ivf::route` and `Searcher::route` are two implementations** of the same routing (one allocating, for the exact-rows path). A test ties them together.
 - **`FlatEngine` and `IvfEngine` still allocate.** They are reference engines; only `CodedEngine` is held to the rule.
@@ -506,3 +546,18 @@ After B4b, at nprobe 48, k′ = 500 with 6-bit tier 2: about 3 µs routing, 1 µ
 
 **Why can 4-bit tier 2 not reach 0.95?**
 Its ceiling is 0.93: even reranking the exact top-500 with 4-bit residual records gets 0.930 (B2's ceiling test), and the full pipeline tops out at 0.9299 with every list probed and 2,000 candidates. The error is in the rerank's own scores, so no amount of probing fixes it. 6 bits pass.
+
+**(T2) A vector is stored in two lists. What changes at query time?**
+It can be a candidate twice, with two estimates. The scan keeps ⌈k′(1+β)⌉ candidates instead of k′, the rerank stage sorts them by id, keeps each id's best estimate, cuts to the best k′ and reranks those. Tier 2 is by id, so there is one record to read however the vector was found.
+
+**(T2) Why does the collector have to be wider? Could you not dedup the k′ you have?**
+Then duplicates use up slots: with 5% duplicates only 0.95·k′ vectors are reranked, and the ones that fell out are the weakest estimates, which is exactly where a 1-bit scan needs the margin. Widening first and cutting after the dedup keeps "k′" meaning k′ vectors.
+
+**(T2) Why 1+β and not 2, if only 2 is a guarantee?**
+Cost against need. The measured duplicate rate is under β (4% of k′ at β = 0.10), and a collector of 2k′ lowers the scan's threshold for every query to cover the under-1% that come up a few candidates short. The factor is a `Searcher` setting; 2 is one call away (`bench index --widen 2`; the README has the measured difference).
+
+**(T2) Which of the two estimates do you keep, and does it matter?**
+The higher one, so a vector is not cut because one of its lists describes it badly. For the result it does not matter beyond the cut: the rerank re-scores from tier 2 and never looks at the estimate again.
+
+**(T2) How do you know the dedup is right?**
+Probe every list, keep everything, rerank exactly: the answer must be flat search bit for bit, with as many duplicates removed as there are copies. Then the same on a saved and reloaded index.

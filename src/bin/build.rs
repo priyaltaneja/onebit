@@ -25,6 +25,12 @@
 //! index   --nlist N                  number of lists (required)
 //!         --slack S [1.2]            capacity slack; `inf` = unconstrained
 //!         --seed N [0]   --iters N [10]   --train-per-list N [64]   --max-train N [1000000]
+//! copies  --replicate BETA [0]       boundary replication (T2): copy the BETA·N vectors nearest a
+//!                                    list border into a second list; 0 = none
+//!         --second-list closest|soar [closest]   which list gets the copy
+//!         --soar-lambda L [1.0]      weight of SOAR's parallel-residual penalty
+//!         --replicate-tau T          only copy vectors with margin s_home − s_second <= T
+//!                                    (default: no threshold, the budget decides)
 //! codes   --encoder NAME [residual]  a preset of quant::Encoder::PRESETS
 //!         --tier2-bits 4|5|6|8 [6]   --tier2-kind residual|direct|none [residual]
 //! output  --out DIR                  index directory (created; an index already there is replaced)
@@ -46,6 +52,21 @@
 //! DIR's build statistics (they describe the partition) with the new encode
 //! time, and records DIR and its fingerprint under `build_env`.
 //!
+//! With replication (T2) "the partition of DIR" has two layers: the *home*
+//! partition (which list each vector belongs to, the centroids, the anchors)
+//! and the copies on top of it.
+//!
+//! - Without `--replicate`, the lists are kept exactly as DIR has them,
+//!   copies included (same fingerprint): only the codes are redone.
+//! - With `--replicate BETA` (and `--second-list ...`), DIR's *home*
+//!   partition is kept and its copies, if any, are replaced by the ones asked
+//!   for here; `--replicate 0` removes them. This costs one scoring pass
+//!   (top-8 centroids per vector) but no k-means, and since anchors and home
+//!   lists do not change, the result has byte-identical centroids, anchors,
+//!   `list_of` and tier 2: the replicated and the unreplicated index differ
+//!   in the copies and in nothing else. The fingerprint differs (the lists
+//!   do).
+//!
 //! Threads: rayon uses every core; set `RAYON_NUM_THREADS` to use fewer.
 //!
 //! The report at the end gives the time of each phase, the peak RSS
@@ -54,7 +75,7 @@
 
 use onebit::index::{self, LoadOptions, Provenance, Source, Verify};
 use onebit::io::{self, F16Matrix, Rows};
-use onebit::ivf::{self, Ivf, IvfParams};
+use onebit::ivf::{self, Ivf, IvfParams, Replication, SecondList};
 use onebit::mem::{self, gib};
 use onebit::quant::Encoder;
 use onebit::search::{CodeParams, Codes, Tier2Kind};
@@ -166,6 +187,34 @@ fn main() {
         die(&format!("--tier2-bits must be one of {:?}", onebit::quant::TIER2_BITS));
     }
     let code_params = CodeParams { encoder, tier2, tier2_bits, rotation_seed: 0 };
+    // ---- replication (T2) ------------------------------------------------------
+    // `None` = flag absent; `Some(None)` = `--replicate 0`; `Some(Some(..))`.
+    let replicate_flag: Option<Option<Replication>> = args.get::<f64>("replicate").map(|beta| {
+        if beta == 0.0 {
+            return None;
+        }
+        let second = match args.str("second-list").unwrap_or("closest") {
+            "closest" => SecondList::Closest,
+            "soar" => SecondList::Soar { lambda: args.or("soar-lambda", 1.0f32) },
+            other => die(&format!("--second-list must be closest or soar, got '{other}'")),
+        };
+        let rep = Replication { beta, second, tau: args.get::<f32>("replicate-tau") };
+        rep.validate().unwrap_or_else(|e| die(&format!("--replicate: {e}")));
+        Some(rep)
+    });
+    if replicate_flag.is_none() {
+        for flag in ["second-list", "soar-lambda", "replicate-tau"] {
+            if args.has(flag) {
+                die(&format!("--{flag} needs --replicate BETA"));
+            }
+        }
+    }
+    // What the finished index will have: the flag, else what a reused index has.
+    let replication: Option<Replication> = match (&replicate_flag, &reused) {
+        (Some(rep), _) => *rep,
+        (None, Some((_, loaded))) => loaded.ivf.replication.as_ref().map(|r| r.params),
+        (None, None) => None,
+    };
     let params = IvfParams {
         seed: from_manifest("seed", None).unwrap_or_else(|| args.or("seed", 0)),
         iters: from_manifest("train", Some("iters")).map_or_else(|| args.or("iters", 10), |v| v as usize),
@@ -175,6 +224,7 @@ fn main() {
         // The coded path never reads f32 rows; at 8.8M x 256 they are 9 GB.
         store_rows: false,
         codes: Some(code_params),
+        replication,
         ..IvfParams::new(nlist, slack)
     };
 
@@ -199,13 +249,17 @@ fn main() {
         die(&format!("encoder '{encoder_name}' cannot be used at dim {dim}: {why}"));
     }
     println!(
-        "rows: {} ({n} x {dim} f16, {})   nlist={nlist} slack={slack} seed={} encoder={encoder_name} tier2={}",
+        "rows: {} ({n} x {dim} f16, {})   nlist={nlist} slack={slack} seed={} encoder={encoder_name} tier2={} replication={}",
         rows_path.display(),
         gib((n * dim * 2) as u64),
         params.seed,
         match tier2 {
             Some(Tier2Kind::Residual) => format!("{tier2_bits}-bit residual"),
             Some(Tier2Kind::Direct) => format!("{tier2_bits}-bit direct"),
+            None => "none".to_string(),
+        },
+        match &replication {
+            Some(r) => format!("beta {} ({})", r.beta, r.second.name()),
             None => "none".to_string(),
         }
     );
@@ -234,10 +288,17 @@ fn main() {
             if (ivf.list_of.len(), ivf.dim) != (n, dim) {
                 die(&format!("{dir} holds {} x {} vectors, --rows has {n} x {dim}", ivf.list_of.len(), ivf.dim));
             }
-            println!("partition reused from {dir} (fingerprint {:016x}); encoding only", ivf.fingerprint);
             // Drop the old codes first: their mappings are not needed, and
             // the new ones must not be confused with them.
             ivf.codes = None;
+            match &replicate_flag {
+                None => println!("partition reused from {dir} (fingerprint {:016x}); encoding only", ivf.fingerprint),
+                Some(rep) => {
+                    println!("home partition reused from {dir} (fingerprint {:016x}); copies recomputed, then encoding", ivf.fingerprint);
+                    ivf.replicate(&rows, slack, rep.as_ref()).unwrap_or_else(|e| die(&format!("replication failed: {e}")));
+                    println!("lists with the requested copies: fingerprint {:016x}", ivf.fingerprint);
+                }
+            }
             let t = Instant::now();
             let codes = Codes::encode(&ivf, &rows, &code_params);
             ivf.stats.encode_time = t.elapsed();

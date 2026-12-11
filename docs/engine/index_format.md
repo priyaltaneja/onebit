@@ -27,12 +27,12 @@ data/index/msmarco_n2200_s1.2_b6/
   tier1.u8           32-code transposed blocks, list after list     mmap
   alpha.f16          total scales α′, list order                    mmap
   tier2.u8           n records of ceil(dim·b/8) + 4 bytes, by id    mmap
-  list_of.u32        n list numbers, by id                          mmap
+  list_of.u32        n home-list numbers, by id                     mmap
   global_mean.f32    dim values; only for encoders centred on the global mean
   centroids.fvecs    the centroids again, as fvecs, for scripts; not read back
 ```
 
-- **`total` and `n`.** `n` is the number of vectors, `total` the number of stored codes. Without boundary replication they are equal, and format version 1 requires that. The two are separate fields so that replication (T2), which stores a vector in two lists, needs a version bump and not a redesign.
+- **`total` and `n`.** `n` is the number of vectors, `total` the number of stored codes. Without boundary replication they are equal, and format version 1 requires that. With it (format version 2, §2a) `total = n + copies`: the three list-ordered arrays (`ids`, `tier1`, `alpha`) grow, the two by-id arrays (`tier2`, `list_of`) do not. The two were separate fields from the start so that replication needed a version bump and not a redesign.
 - **One file per array.** Each can be mapped, checksummed, inspected (`xxhsum`, `numpy.fromfile(..., offset=64)`) and advised on its own. Tier 2 is read at random by id, tier 1 sequentially by list; they want different read-ahead.
 - **`block_offsets` is not stored.** Where each list's blocks start follows from `offsets` (`ceil(len / 32)` blocks per list). Storing derivable data is a way to store contradictions.
 - **`centroids.fvecs`** is a convenience for `scripts/overlap.py`. It is listed under `extras` in the manifest, not under `arrays`: nothing checks it and `load` ignores it. `build-index --dump-centroids PATH` writes the same bytes elsewhere.
@@ -41,7 +41,7 @@ data/index/msmarco_n2200_s1.2_b6/
 
 ```text
 byte   0..8    magic "ONEBITAR"
-       8..12   format version (u32) = 1
+       8..12   format version (u32) = 2 (1 is read too; the layout did not change)
       12..16   element type tag (u32): 1 u8, 2 u32, 3 u64, 4 f16, 5 f32
       16..24   element count (u64)
       24..32   XXH64 of the values, seed 0 (u64)
@@ -62,12 +62,13 @@ byte   0..8    magic "ONEBITAR"
 
 | field | meaning |
 |---|---|
-| `format`, `version`, `byte_order`, `header_bytes` | `"onebit-index"`, 1, `"little"`, 64 |
+| `format`, `version`, `byte_order`, `header_bytes` | `"onebit-index"`, 2 (1 is still read), `"little"`, 64 |
 | `n`, `total_codes`, `dim`, `nlist` | the shape; every array's expected count follows from these and `offsets` |
 | `slack`, `seed`, `train` | build parameters (`slack` is `null` for unconstrained) |
 | `encoder`, `rotation_seed` | a preset name of `quant::Encoder::PRESETS`; the rotation is regenerated from the seed |
 | `tier2` | `{kind, bits, record_bytes}` or `null` |
 | `code_bytes`, `block_codes` | 32 and 32 at D = 256; checked against `dim` |
+| `replication` | version 2: `null`, or what boundary replication did (§2a) |
 | `fingerprint` | 64-bit hash of `(nlist, offsets, ids)`, 16 hex digits |
 | `build` | list-size statistics, % not in top-1, % beyond top-8, the k-means objective per iteration, seconds per phase |
 | `build_env` | command line, threads, peak RSS, peak footprint, the memory estimate |
@@ -77,6 +78,67 @@ byte   0..8    magic "ONEBITAR"
 | `extras` | files in the directory that are not part of the index |
 
 Checksums and the fingerprint are hex strings, not JSON numbers: a 64-bit integer does not survive a JSON reader that uses doubles.
+
+## 2a. Format version 2: boundary replication (T2)
+
+Version 2 is version 1 plus the permission for `total_codes` to exceed `n`, and one manifest object that says why. No array changed type, order or meaning, and no array was added.
+
+**What a replicated index stores** ([ivf.md](ivf.md) §12 for the design):
+
+| array | version 1 | version 2 with copies |
+|---|---|---|
+| `offsets` | list boundaries over `n` codes | over `n + copies` codes |
+| `ids` | each id once | each id once in its home list, and at most once more in another list; increasing inside each list |
+| `tier1`, `alpha` | one code and scale per vector | one per stored position; a copy's code is its residual to the anchor of the list it sits in |
+| `list_of` | the list of each vector | the **home** list of each vector (unchanged) |
+| `tier2` | one record per vector | unchanged: by id, against the home anchor |
+| `centroids`, `anchors` | | unchanged: anchors are the means of the home members |
+
+There is no "is a copy" array. Position j of list c is a copy exactly when `list_of[ids[j]] != c`, which the loader, `bench` and the scripts derive when they need it. Storing a flag would be storing something derivable (§2, `block_offsets`).
+
+**The `replication` object:**
+
+```json
+"replication": {
+  "max_lists": 2,                  "at most this many lists per vector (R)"
+  "beta": 0.1,                     "the budget: at most floor(beta · n) copies"
+  "second_list": "soar",           "closest | soar"
+  "soar_lambda": 1.0,              "null for closest"
+  "tau_requested": null,           "an explicit margin threshold, if one was given"
+  "budget": 884182,
+  "copies": 884182,                "must equal total_codes − n"
+  "tau": 0.00234,                  "margin s_home − s_second of the last copy made: the τ this build realised"
+  "skipped_full": 21038,           "vectors inside the budget whose candidate lists were all full"
+  "not_closest": 622886,           "copies that are not in the vector's closest second list"
+  "mean_abs_cos": 0.604,           "mean |cos(x − ĉ_home, x − ĉ_copy)| over the copies"
+  "home_capacity": 4823,           "ceil(slack · n / nlist): the cap of the home assignment"
+  "capacity": 5306,                "ceil(slack · (1 + beta) · n / nlist): the cap including copies"
+  "anchors": "home members only",
+  "score_secs": 77.9, "select_secs": 2.7
+}
+```
+
+`build.capacity` is the cap including copies; `build.median_list`, `max_list` and `mean_list` count copies. The parameters come back as `Ivf::replication` (`ReplicationInfo`) on load, so a loaded index knows its β and rule.
+
+**Backward compatibility.**
+
+- `load` reads versions 1 and 2, in the manifest and in every array header (`MIN_FORMAT_VERSION..=FORMAT_VERSION`). The B5 indexes on disk load unchanged and search to the same bits (the T2 baseline rows were measured that way).
+- A version-1 manifest must have `total_codes == n` and its `replication` field, if any, is not read.
+- A version-2 manifest without a `replication` object, or with `null`, means "no copies" and then requires `total_codes == n` too.
+- `save` always writes version 2. An index written by this code cannot be read by the B5 binary; nothing needs that.
+- A version from the future is refused with a message that names the versions this build reads.
+
+**Additional load checks in version 2:**
+
+| check | `Shape` | `Full` |
+|---|---|---|
+| `n ≤ total_codes ≤ 2n` | ✓ | ✓ |
+| `replication.copies == total_codes − n`; `max_lists == 2`; known rule; β and λ in range | ✓ | ✓ |
+| every id once in its home list (`list_of`), at most once elsewhere; every vector present at home | | ✓ |
+
+The partition check uses two bitmaps of `n` bits ("seen at home", "seen as a copy") instead of one. An id that appears in a third list, twice in one list, or never in its home list is refused, as is any copy at all in an index whose manifest declares none.
+
+**`--reuse-partition` with replication** has two layers (§7): without `--replicate` the lists of DIR are kept as they are, copies included; with `--replicate β` DIR's *home* partition is kept and its copies are replaced (or removed with β = 0). The second form is how the T2 indexes were built from the B5 one: 70 to 100 s each instead of 270 s.
 
 ## 3. Checksums: XXH64, written in the crate
 
@@ -130,7 +192,7 @@ There are two kinds of array, treated differently on purpose.
 | small arrays: checksum; centroids and anchors finite | ✓ | ✓ |
 | mapped arrays: alignment, bounds (`Buf::map`) | ✓ | ✓ |
 | mapped arrays: checksum | | ✓ |
-| every id `< n`, present exactly once; `list_of` is the inverse of the lists | | ✓ |
+| every id `< n`, present exactly once (version 2: once at home, at most one copy, §2a); `list_of` is the inverse of the (home) lists | | ✓ |
 | every α′ finite ("NaN never enters", see kernel.md) | | ✓ |
 | fingerprint recomputed from `offsets` and `ids` equals the manifest's | | ✓ |
 
@@ -175,6 +237,16 @@ cargo run --release --bin build-index -- --rows data/msmarco/emb/base256.f16 \
 - `RAYON_NUM_THREADS` limits the threads.
 - `--tier2-bits` defaults to 6 (the B5 decision; the library's `CodeParams::default()` is still the 4-bit code of the B2–B4 experiments).
 - **`--reuse-partition DIR`** (B5) skips k-means and the assignment. It loads the index in DIR with full verification, keeps its lists, centroids and anchors, drops its codes, and runs `Codes::encode` again from `--rows` with the `--encoder` / `--tier2-bits` / `--tier2-kind` given. `--nlist`, `--slack`, `--seed`, `--iters`, `--train-per-list`, `--max-train` and `--limit` are refused next to it (they describe a new partition; the values recorded in DIR's manifest are carried over). The result has DIR's partition fingerprint and byte-identical `offsets`, `ids`, `tier1`, `alpha`, `centroids`, `anchors` and `list_of` (`tests/cli.rs` compares the files), so two tier-2 widths can be compared on the same lists, and the second index costs an encode pass: 8.6 s wall for 8.8M vectors, against 4.5 min for the build. The manifest's `build` block keeps the original train/score/assign/pack times with the new `encode_secs`, and `build_env.reused_partition` records DIR, its fingerprint and that note. DIR is only read.
+
+- **`--replicate β [--second-list closest|soar] [--soar-lambda L] [--replicate-tau T]`** (T2) adds boundary replication ([ivf.md](ivf.md) §12): the ⌊β·N⌋ vectors with the smallest margin `s_home − s_second` are stored in a second list as well. Combined with `--reuse-partition DIR` it keeps DIR's home partition and recomputes only the copies (one scoring pass, an encode); `--replicate 0` removes them. `--estimate` counts the copies.
+
+```sh
+# The T2 builds: the B5 default partition plus 10% copies, SOAR's second list.
+cargo run --release --bin build-index -- --rows data/msmarco/emb/base256.f16 --meta data/msmarco/emb/meta.json \
+    --reuse-partition data/index/msmarco_n2200_s1.2_b6 --replicate 0.10 --second-list soar \
+    --out data/index/msmarco_n2200_s1.2_b6_r0.10_soar
+sh scripts/t2_build.sh        # all six (beta 0.05 / 0.10 / 0.15 x closest / soar), one at a time
+```
 
 ### Memory, estimated before and measured after
 
@@ -294,12 +366,15 @@ The truth file names under `data/msmarco/gt/` are whatever `scripts/gt.py` write
 | `src/io.rs` | (extended) | the third sidecar layout; an explicitly named sidecar; a row prefix |
 | `tests/zero_alloc.rs` | +2 | a loaded index allocates nothing per query (five variants, four parameter sets); the engine adapter on a loaded index |
 | `tests/cli.rs` | 1 | the binaries end to end: `build-index` (estimate, build, centroid dump, refusal without a shape) → `gt` f16 mode → `bench index` (recall lines, TSV and ivecs contents, wrong-collection truth refused) → `load --index` (f16 queries, `think_ms` × scale in the CSV, `--ignore-think-ms`, four refusals, a damaged index refused by both consumers) |
+| T2: `src/index.rs` | +3 | a replicated index round-trips (manifest fields, arrays, `ReplicationInfo`, hits bit for bit at both verify levels, exhaustive probe + exact rerank = flat search on the loaded index); a version-1 index (manifest and headers rewritten to 1) still loads and answers identically, version 0 and 3 are refused; a `replication` object that disagrees with the arrays is refused (missing, wrong copy count, three lists, unknown rule, SOAR without λ, β out of range, version 1 with copies; a vector in three lists; a vector missing from its home list) |
+| T2: `tests/cli.rs` | +1 | `build-index --replicate` from scratch and `--reuse-partition --replicate` give byte-identical files; replicated = plain + codes (centroids, anchors, `list_of`, tier 2 identical); reuse without `--replicate` keeps the copies, `--replicate 0` removes them; `bench index` on a replicated index (routing recall, duplicates, `--widen 2`, distinct ids in the result files) |
 
 ## 11. What is not done
 
 - **No cold-cache measurement.** Dropping the page cache needs `sudo purge` on macOS. The cold numbers (first-query latency after a shape-only load, faults per query) belong to the Linux box in P2, where `posix_fadvise(DONTNEED)` and per-thread fault counters exist.
 - **No `mlock` / huge pages.** Under memory pressure the OS may evict index pages; the tail then contains major faults. PLAN §2.5's stats record has a page-fault field for exactly this, still unfilled on macOS.
-- **No replication in the format** (`total_codes` must equal `n`).
+- ~~No replication in the format.~~ Done in T2: format version 2 (§2a).
+- **At most two lists per vector.** `max_lists` is recorded so that a format with more is distinguishable, but the loader's check and the query-side widening (`MAX_LISTS`) assume 2.
 - **The source file is recorded, not re-checked.** `load` does not compare the manifest's source size and mtime with the file on disk; exact rerank against a different `base256.f16` would silently be wrong. The fields are there for a script to compare.
 - **Big-endian targets cannot load** the mapped arrays (refused, not converted).
 - **Fallback left serial**, see §7.

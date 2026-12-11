@@ -1462,6 +1462,28 @@ fn bench_ivft(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, sl
 struct IndexRun {
     run: PipelineRun,
     hits: Vec<Hit>,
+    /// Routing recall of every query: the share of its true top-`K` whose
+    /// vector is stored in a probed list (home list or, with boundary
+    /// replication, the list of its copy). The ceiling of recall@`K` for any
+    /// `k′` and tier 2 at this budget.
+    routing: Vec<f64>,
+}
+
+/// `second[id]` = the list holding the copy of vector `id`, or `u32::MAX`
+/// when it has none (always, without boundary replication). One pass over
+/// the lists: a position is a copy when its list is not the id's home list.
+fn second_lists(ivf: &Ivf) -> Vec<u32> {
+    let mut second = vec![u32::MAX; ivf.n()];
+    if ivf.copies() > 0 {
+        for list in 0..ivf.nlist {
+            for &id in &ivf.ids[ivf.offsets[list]..ivf.offsets[list + 1]] {
+                if ivf.list_of[id as usize] as usize != list {
+                    second[id as usize] = list as u32;
+                }
+            }
+        }
+    }
+    second
 }
 
 /// Padding for a result row with fewer than `K` hits: id `u32::MAX`, which
@@ -1474,10 +1496,14 @@ fn run_index_pass(
     searcher: &Searcher,
     queries: &Matrix,
     gt: &[Vec<u32>],
+    second: &[u32],
     params: &SearchParams,
     scratch: &mut Scratch,
 ) -> IndexRun {
     let nq = queries.len();
+    let ivf = searcher.ivf();
+    let mut probed = vec![false; ivf.nlist];
+    let mut routing = Vec::with_capacity(nq);
     let warmup = WARMUP.min(nq / 2);
     let mut run = PipelineRun {
         r10: Vec::with_capacity(nq),
@@ -1503,8 +1529,17 @@ fn run_index_pass(
         run.stats.push(scratch.stats);
         run.r10.push(metrics::recall_at_k(&ids[..n], &gt[qi], 10));
         run.r50.push(metrics::recall_at_k(&ids[..n], &gt[qi], K));
+        // Routing recall, outside the timed region: which of the true top-K
+        // sit in a list this query probed.
+        scratch.probes().iter().for_each(|&list| probed[list as usize] = true);
+        let reachable = |&&id: &&u32| {
+            let (home, copy) = (ivf.list_of[id as usize], second[id as usize]);
+            probed[home as usize] || (copy != u32::MAX && probed[copy as usize])
+        };
+        routing.push(gt[qi][..K].iter().filter(reachable).count() as f64 / K as f64);
+        scratch.probes().iter().for_each(|&list| probed[list as usize] = false);
     }
-    IndexRun { run, hits: all }
+    IndexRun { run, hits: all, routing }
 }
 
 /// Mean recall@k of row-major `hits` (`K` per query) against `truth`.
@@ -1746,13 +1781,18 @@ impl Flags {
 ///     [--eps E [--p-min P] [--p-cap P]]       the ε-rule instead of the --nprobe list
 ///     [--nq N]                                first N queries only
 ///     [--no-verify]                           map the index without checksumming it
+///     [--widen W]                             replicated index only: the scan keeps ceil(k'·W) candidates
+///                                             before the dedup [1 + copies/n]; 2 = always k' distinct
 ///     [--out-ids PATH.tsv|PATH.ivecs [--qids FILE.ids]]   per-query top-50 ids (see `write_hits`)
 ///     [--tag TEXT]                            copied into the result lines
 /// ```
 ///
 /// Reports, per configuration: recall@10 and @50 against `--truth` (and
-/// `--truth-alt`), Robustness-0.9@50, worst-1% recall@50, codes scanned,
-/// QPS, p50, p99 and the stage split; one JSON line each in
+/// `--truth-alt`), Robustness-0.9@50, worst-1% recall@50, routing recall
+/// (the share of the true top-50 stored in a probed list: recall's ceiling
+/// at that budget), codes scanned, QPS, p50, p99 and the stage split; on an
+/// index with boundary replication also the duplicate candidates per query
+/// and the candidates left to rerank; one JSON line each in
 /// results/runs.jsonl. Truth rows must hold at least 50 ids in the index's
 /// id space, row `i` for query row `i`. `K` is 50.
 ///
@@ -1829,7 +1869,19 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
         }
     };
     let configs = budgets.len() * kprimes.len();
-    let searcher = Searcher::of(ivf);
+    let mut searcher = Searcher::of(ivf);
+    if let Some(w) = flags.get("widen") {
+        searcher = searcher.with_widen(w.parse().unwrap_or_else(|_| die("--widen must be a number")));
+    }
+    let second = second_lists(ivf);
+    if ivf.copies() > 0 {
+        println!(
+            "boundary replication: {} copies ({:.2}% of n), collector widened by {:.4}; 'dup' = duplicate candidates per query, 'cand' = candidates reranked (mean), 'short' = share of queries reranking fewer than k'",
+            ivf.copies(),
+            100.0 * ivf.copies() as f64 / n as f64,
+            searcher.widen()
+        );
+    }
     let mut scratch = Scratch::with_capacity(&searcher, kprimes.iter().copied().max().unwrap_or(K), K);
     let sha = git_sha();
     let m = &loaded.manifest;
@@ -1846,17 +1898,27 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
         println!("t@10 / t@50 / trob.9 / tworst1%: the same four with the tie tolerance tau = {TAU:e} (docs/groundtruth.md); talt@50 likewise");
     }
     println!(
-        "{:>8} {:>5} | {:>6} {:>6} {:>6} {:>7}{}{}{} | {:>7} {:>7} {:>6} | {:>8} {:>7} {:>7} | {:>5} {:>4} {:>6} {:>6}",
+        "{:>8} {:>5} | {:>6} {:>6} {:>6} {:>7}{}{}{} | {:>6} {:>7} {:>7} {:>6}{} | {:>8} {:>7} {:>7} | {:>5} {:>4} {:>6} {:>6}",
         "budget", "k'", "r@10", "r@50", "rob.9", "worst1%",
         if tol.is_some() { "   t@10   t@50 trob.9 tworst1%" } else { "" },
         if truth_alt.is_some() { "  alt@10 alt@50" } else { "" },
         if tol_alt.is_some() { " talt@50" } else { "" },
-        "codes", "c.p99", "lists", "QPS/core", "p50 ms", "p99 ms", "cent", "lut", "scan", "rerank"
+        "route", "codes", "c.p99", "lists",
+        if ivf.copies() > 0 { "    dup    cand  short" } else { "" },
+        "QPS/core", "p50 ms", "p99 ms", "cent", "lut", "scan", "rerank"
     );
     for (label, budget) in &budgets {
         for &kprime in &kprimes {
             let params = SearchParams { rerank, ..SearchParams::new(*budget, kprime, K) };
-            let IndexRun { run, hits } = run_index_pass(&searcher, &queries, &truth, &params, &mut scratch);
+            let IndexRun { run, hits, routing } = run_index_pass(&searcher, &queries, &truth, &second, &params, &mut scratch);
+            let (route, route_rob, route_worst) = recall_summary(&routing);
+            // Dedup: duplicates removed and candidates reranked per query,
+            // and how often fewer than k′ distinct candidates were left
+            // although the scan had collected its full width.
+            let dup = mean(&run.stats.iter().map(|s| s.duplicate_candidates as f64).collect::<Vec<_>>());
+            let cand = mean(&run.stats.iter().map(|s| s.candidates as f64).collect::<Vec<_>>());
+            let cand_min = run.stats.iter().map(|s| s.candidates).min().unwrap_or(0);
+            let short = run.stats.iter().filter(|s| (s.candidates as usize) < kprime.min(n)).count() as f64 / nq as f64;
             let (r10, r50, rob, worst) = (run.mean_r10(), run.mean_r50(), run.robustness(), run.worst_1pct());
             let alt = truth_alt.as_ref().map(|t| (recall_of_hits(&hits, t, 10), recall_of_hits(&hits, t, K)));
             // Tolerant variants: (r@10, r@50, robustness, worst 1%, ambiguous queries).
@@ -1875,10 +1937,11 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
             let (qps, mean_ms, p50, p99) = run.latency();
             let [cent, lut, scan, rerank_us] = run.stages_us();
             println!(
-                "{label:>8} {kprime:>5} | {r10:>6.4} {r50:>6.4} {rob:>6.3} {worst:>7.3}{}{}{} | {codes_mean:>7.0} {codes_p99:>7} {lists:>6.1} | {qps:>8.0} {p50:>7.3} {p99:>7.3} | {cent:>5.1} {lut:>4.1} {scan:>6.1} {rerank_us:>6.1}",
+                "{label:>8} {kprime:>5} | {r10:>6.4} {r50:>6.4} {rob:>6.3} {worst:>7.3}{}{}{} | {route:>6.4} {codes_mean:>7.0} {codes_p99:>7} {lists:>6.1}{} | {qps:>8.0} {p50:>7.3} {p99:>7.3} | {cent:>5.1} {lut:>4.1} {scan:>6.1} {rerank_us:>6.1}",
                 tolerant.map_or(String::new(), |(t10, t50, trob, tworst, _)| format!(" {t10:>6.4} {t50:>6.4} {trob:>6.3} {tworst:>8.3}")),
                 alt.map_or(String::new(), |(a10, a50)| format!("  {a10:>6.4} {a50:>6.4}")),
                 tolerant_alt.map_or(String::new(), |(t50, _, _)| format!(" {t50:>7.4}")),
+                if ivf.copies() > 0 { format!(" {dup:>6.1} {cand:>7.1} {short:>6.3}") } else { String::new() },
             );
             let hits_file = out_ids.as_ref().map(|base| hits_path(base, &format!("{label}.k{kprime}"), configs == 1));
             if let Some(path) = &hits_file {
@@ -1894,6 +1957,8 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
                     r#"{{"index":"saved","index_dir":{},"fingerprint":{},"index_git":{},"encoder":{},"tier2":{},"scan":"{}","verified":{},"tag":{},"#,
                     r#""queries_file":{},"truth_file":{},"n":{},"dim":{},"queries":{},"queries_timed":{},"k":{},"nlist":{},"slack":{},"#,
                     r#""budget":"{}","eps":{},"p_min":{},"p_cap":{},"kprime":{},"lists_probed_mean":{:.2},"#,
+                    r#""replication":{},"copies":{},"widen":{:.6},"routing_recall_at_50":{:.5},"routing_robustness_0.9":{:.4},"routing_worst_1pct":{:.4},"#,
+                    r#""duplicate_candidates_mean":{:.2},"candidates_mean":{:.2},"candidates_min":{},"short_of_kprime":{:.5},"#,
                     r#""recall_at_10":{:.5},"recall_at_50":{:.5},"robustness_0.9_at_50":{:.4},"worst_1pct_recall_at_50":{:.4},"alt_recall_at_10":{},"alt_recall_at_50":{},"#,
                     r#""tolerant":{},"tolerant_alt":{},"#,
                     r#""codes_scanned_mean":{:.1},"codes_scanned_p50":{},"codes_scanned_p99":{},"qps_per_core":{:.1},"mean_ms":{:.4},"p50_ms":{:.4},"p99_ms":{:.4},"#,
@@ -1902,6 +1967,8 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
                 quote(dir), m["fingerprint"], m["git"], m["encoder"], m["tier2"], scan_name, verify == Verify::Full, quote(&tag),
                 quote(qpath), quote(need("truth")), n, ivf.dim, nq, run.lat.len(), K, nlist, m["slack"],
                 budget_json, eps_json, p_lo, p_hi, kprime, lists,
+                m["replication"], ivf.copies(), searcher.widen(), route, route_rob, route_worst,
+                dup, cand, cand_min, short,
                 r10, r50, rob, worst,
                 alt.map_or("null".to_string(), |a| format!("{:.5}", a.0)),
                 alt.map_or("null".to_string(), |a| format!("{:.5}", a.1)),
@@ -2094,6 +2161,7 @@ fn bench_budget(args: &[String]) -> std::io::Result<()> {
 
     let (routed, scores) = route_all(ivf, &fit);
     let searcher = Searcher::of(ivf);
+    let second = second_lists(ivf);
     let mut scratch = Scratch::with_capacity(&searcher, kprime, K);
     println!(
         "== fixed nprobe vs the eps-rule on {dir}: eps fitted on {} queries ({}), evaluated on {nq} ({}); k' = {kprime} ==",
@@ -2117,7 +2185,7 @@ fn bench_budget(args: &[String]) -> std::io::Result<()> {
         }
         for (label, budget) in rules {
             let params = SearchParams::new(budget, kprime, K);
-            let IndexRun { run, hits } = run_index_pass(&searcher, &queries, &truth, &params, &mut scratch);
+            let IndexRun { run, hits, .. } = run_index_pass(&searcher, &queries, &truth, &second, &params, &mut scratch);
             let (codes_mean, codes_p50, codes_p99) = run.codes();
             let (r50, rob, worst) = (run.mean_r50(), run.robustness(), run.worst_1pct());
             let tolerant = tol.as_ref().map(|ts| recall_summary(&ts.recalls(&hits, &truth, K).0));

@@ -383,7 +383,15 @@ mod tests {
                 (st.lists_probed, st.codes_scanned, st.largest_list, st.candidates, st.tier2_reads)
             );
             assert_eq!((rec.lists_probed, rec.candidates, rec.tier2_reads), (3, 40, 40));
-            assert!(rec.centroid_ns > 0 && rec.lut_ns > 0 && rec.scan_ns > 0 && rec.rerank_ns > 0);
+            // Stage times are copied through. Their sum is positive; a single
+            // stage of this 16-d toy can be shorter than one tick of the
+            // clock (42 ns on Apple silicon) and read 0, which made a
+            // per-stage `> 0` fail about one run in five.
+            assert_eq!(
+                (rec.centroid_ns, rec.lut_ns, rec.scan_ns, rec.rerank_ns),
+                (scratch.stats.centroid_ns, scratch.stats.lut_ns, scratch.stats.scan_ns, scratch.stats.rerank_ns)
+            );
+            assert!(rec.centroid_ns + rec.lut_ns + rec.scan_ns + rec.rerank_ns > 0);
         }
         let none = CodedEngine { searcher, params: SearchParams { rerank: Rerank::None, ..params } };
         assert!(none.describe().ends_with("rerank=none)"));

@@ -403,3 +403,116 @@ fn reuse_a_partition_then_ceiling_tolerant_recall_and_budgets() {
         }
     }
 }
+
+/// T2: `build-index --replicate` (from scratch and on a reused home
+/// partition), format version 2, and `bench index` on a replicated index
+/// (routing recall, duplicate counts, `--widen`, exact results at full probe).
+#[test]
+fn replicate_from_scratch_and_on_a_reused_partition_then_bench() {
+    let tmp = TempDir::new("t2");
+    let dir = tmp.0.as_path();
+    let (build, gt, bench) = (env!("CARGO_BIN_EXE_build-index"), env!("CARGO_BIN_EXE_gt"), env!("CARGO_BIN_EXE_bench"));
+    write_f16(&tmp.path("base64.f16"), &clustered(N, 1));
+    std::fs::write(tmp.path("meta.json"), format!(r#"{{"n": {N}, "dims": {{"base64.f16": {DIM}}}}}"#)).unwrap();
+    write_f16(&tmp.path("queries.64.f16"), &clustered(NQ, 2));
+    let same = |a: &str, b: &str, file: &str| std::fs::read(tmp.path(&format!("{a}/{file}"))).unwrap() == std::fs::read(tmp.path(&format!("{b}/{file}"))).unwrap();
+    let common = ["--rows", "base64.f16", "--tier2-bits", "6"];
+
+    // ---- the estimate counts the copies; bad flags are refused -----------------
+    let plain = run(dir, build, &[&common[..], &["--nlist", "16", "--estimate"]].concat());
+    let with = run(dir, build, &[&common[..], &["--nlist", "16", "--replicate", "0.5", "--estimate"]].concat());
+    assert!(with.contains("replication=beta 0.5 (closest)") && plain.contains("replication=none"), "{with}");
+    for bad in [&["--replicate", "1.5"][..], &["--replicate", "0.1", "--second-list", "nearest"], &["--second-list", "soar"]] {
+        run_refused(dir, build, &[&common[..], &["--nlist", "16", "--out", "bad"], bad].concat());
+        assert!(!tmp.path("bad").exists());
+    }
+
+    // ---- from scratch, and added to the unreplicated index: the same index -----
+    run(dir, build, &[&common[..], &["--nlist", "16", "--out", "plain"]].concat());
+    let scratch = run(dir, build, &[&common[..], &["--nlist", "16", "--replicate", "0.1", "--second-list", "soar", "--out", "soar"]].concat());
+    assert!(scratch.contains("replication: 300 copies (10.00% of n), 3300 codes stored"), "{scratch}");
+    let added = run(dir, build, &[&common[..], &["--reuse-partition", "plain", "--replicate", "0.1", "--second-list", "soar", "--out", "soar2"]].concat());
+    assert!(added.contains("home partition reused from plain") && added.contains("copies recomputed"), "{added}");
+    let (mp, ms, ms2) = (json(&tmp.path("plain/manifest.json")), json(&tmp.path("soar/manifest.json")), json(&tmp.path("soar2/manifest.json")));
+    assert_eq!((mp["version"].as_u64(), ms["version"].as_u64()), (Some(2), Some(2)));
+    assert!(mp["replication"].is_null());
+    assert_eq!((ms["n"].as_u64(), ms["total_codes"].as_u64()), (Some(N as u64), Some(N as u64 + 300)));
+    let r = &ms["replication"];
+    assert_eq!((r["copies"].as_u64(), r["budget"].as_u64(), r["beta"].as_f64(), r["second_list"].as_str(), r["soar_lambda"].as_f64()), (Some(300), Some(300), Some(0.1), Some("soar"), Some(1.0)));
+    assert!(r["tau"].as_f64().is_some() && r["capacity"].as_u64() > r["home_capacity"].as_u64());
+    assert_eq!(ms["fingerprint"], ms2["fingerprint"]);
+    assert_ne!(ms["fingerprint"], mp["fingerprint"]);
+    for file in ["offsets.u64", "ids.u32", "tier1.u8", "alpha.f16", "centroids.f32", "anchors.f32", "list_of.u32", "tier2.u8"] {
+        assert!(same("soar", "soar2", file), "{file}: build --replicate and --reuse-partition --replicate differ");
+    }
+    // The replicated index is the plain one plus codes: routing, home lists
+    // and all of tier 2 are the same bytes.
+    for file in ["centroids.f32", "anchors.f32", "list_of.u32", "tier2.u8"] {
+        assert!(same("plain", "soar", file), "{file} changed with replication");
+    }
+    assert!(!same("plain", "soar", "ids.u32"));
+
+    // ---- reuse without --replicate keeps the copies; --replicate 0 removes them -
+    run(dir, build, &["--rows", "base64.f16", "--reuse-partition", "soar", "--tier2-bits", "8", "--out", "soar8"]);
+    let m8 = json(&tmp.path("soar8/manifest.json"));
+    assert_eq!((&m8["fingerprint"], &m8["replication"]["copies"], m8["tier2"]["bits"].as_u64()), (&ms["fingerprint"], &r["copies"], Some(8)));
+    assert!(same("soar", "soar8", "ids.u32") && same("soar", "soar8", "tier1.u8"));
+    run(dir, build, &[&common[..], &["--reuse-partition", "soar", "--replicate", "0", "--out", "stripped"]].concat());
+    assert_eq!(json(&tmp.path("stripped/manifest.json"))["fingerprint"], mp["fingerprint"]);
+    for file in ["ids.u32", "tier1.u8", "alpha.f16", "offsets.u64"] {
+        assert!(same("plain", "stripped", file), "{file}");
+    }
+    // Switching the rule on a replicated index starts from its home partition.
+    run(dir, build, &[&common[..], &["--reuse-partition", "soar", "--replicate", "0.1", "--second-list", "closest", "--out", "closest"]].concat());
+    let mc = json(&tmp.path("closest/manifest.json"));
+    assert_eq!((mc["replication"]["second_list"].as_str(), mc["replication"]["copies"].as_u64()), (Some("closest"), Some(300)));
+    assert!(mc["replication"]["soar_lambda"].is_null());
+
+    // ---- bench index on the replicated index ------------------------------------
+    run(dir, gt, &["--rows", "base64.f16", "--dim", "64", "--queries", "queries.64.f16", "--qdim", "64", "--k", "100", "--out", "gt.ivecs"]);
+    let q = ["--queries", "queries.64.f16", "--qdim", "64", "--truth", "gt.ivecs"];
+    let lines = |tmp: &TempDir| -> Vec<Value> {
+        std::fs::read_to_string(tmp.path("results/runs.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let out = run(dir, bench, &[&["index", "--index", "soar", "--nprobe", "2,16", "--kprime", "200,4000", "--out-ids", "soar.ivecs"][..], &q[..]].concat());
+    assert!(out.contains("boundary replication: 300 copies") && out.contains("route") && out.contains("dup"), "{out}");
+    run(dir, bench, &[&["index", "--index", "plain", "--nprobe", "2,16", "--kprime", "200,4000"][..], &q[..]].concat());
+    run(dir, bench, &[&["index", "--index", "soar", "--nprobe", "2", "--kprime", "200", "--widen", "2"][..], &q[..]].concat());
+    let rows = lines(&tmp);
+    assert_eq!(rows.len(), 9);
+    let (soar, plain, wide) = (&rows[..4], &rows[4..8], &rows[8]);
+    for (s, p) in soar.iter().zip(plain) {
+        assert_eq!((&s["p_min"], &s["kprime"]), (&p["p_min"], &p["kprime"]));
+        assert_eq!((s["copies"].as_u64(), p["copies"].as_u64()), (Some(300), Some(0)));
+        assert_eq!(s["replication"]["second_list"], "soar");
+        assert!(p["replication"].is_null());
+        // Same probes, more vectors behind them: routing recall can only rise,
+        // and the scan is longer by at most the copies.
+        let (rs, rp) = (s["routing_recall_at_50"].as_f64().unwrap(), p["routing_recall_at_50"].as_f64().unwrap());
+        assert!(rs >= rp && rs <= 1.0, "{rs} < {rp}");
+        let (cs, cp) = (s["codes_scanned_mean"].as_f64().unwrap(), p["codes_scanned_mean"].as_f64().unwrap());
+        assert!(cs >= cp && cs <= cp + 300.0);
+        assert_eq!(p["duplicate_candidates_mean"].as_f64(), Some(0.0));
+        assert!((s["widen"].as_f64().unwrap() - 1.1).abs() < 1e-6 && p["widen"].as_f64() == Some(1.0));
+        // Recall cannot exceed its routing ceiling.
+        assert!(s["recall_at_50"].as_f64().unwrap() <= rs + 1e-9 && p["recall_at_50"].as_f64().unwrap() <= rp + 1e-9);
+    }
+    // Everything probed, everything kept: every copy is a duplicate, all N
+    // vectors are reranked, routing recall is 1.
+    let full = &soar[3];
+    assert_eq!((full["p_min"].as_u64(), full["kprime"].as_u64()), (Some(16), Some(4000)));
+    assert_eq!((full["duplicate_candidates_mean"].as_f64(), full["candidates_mean"].as_f64(), full["routing_recall_at_50"].as_f64()), (Some(300.0), Some(N as f64), Some(1.0)));
+    assert_eq!(full["codes_scanned_mean"].as_f64(), Some(N as f64 + 300.0));
+    assert!(soar[0]["routing_recall_at_50"].as_f64().unwrap() < 1.0);
+    // --widen 2: exactly k' distinct candidates for every query.
+    assert_eq!((wide["widen"].as_f64(), wide["candidates_min"].as_u64(), wide["short_of_kprime"].as_f64()), (Some(2.0), Some(200), Some(0.0)));
+    // The result files hold distinct ids per query.
+    let ids = std::fs::read(tmp.path("soar.p2.k200.ivecs")).unwrap();
+    for row in ids.chunks_exact(4 + 4 * 50) {
+        let mut row: Vec<i32> = row[4..].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).filter(|&id| id >= 0).collect();
+        let n = row.len();
+        row.sort_unstable();
+        row.dedup();
+        assert_eq!(row.len(), n, "an id twice in a result row");
+    }
+}

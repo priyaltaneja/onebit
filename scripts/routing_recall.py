@@ -15,7 +15,13 @@ docs/engine/index_format.md) and the 256-d truth of the query set. For every
 query's centroid ordering; routing recall at nprobe p is the share of ranks
 below p. Also reports the codes scanned at each p and, per query, the
 smallest p that covers 95% of its top-k (the label of PLAN §2.5's learned
-budget)."""
+budget).
+
+With boundary replication (T2, format version 2) a vector may be stored in a
+second list; it then counts as reachable when either list is probed, i.e. its
+rank is the better of the two. The copies are found from `ids.u32`: a position
+of list c is a copy when `list_of[id] != c`. `bench index` prints the same
+number per configuration ("route")."""
 from __future__ import annotations
 
 import argparse
@@ -49,6 +55,15 @@ def main() -> None:
     cent = arr(a.index, "centroids.f32", "<f4").reshape(nlist, dim)
     list_of = arr(a.index, "list_of.u32", "<u4")
     sizes = np.diff(arr(a.index, "offsets.u64", "<u8")).astype(np.int64)
+    # second[id] = the list of the vector's copy, or -1 (always, without replication).
+    second = None
+    if man.get("total_codes", man["n"]) != man["n"]:
+        ids = arr(a.index, "ids.u32", "<u4").astype(np.int64)
+        lists = np.repeat(np.arange(nlist, dtype=np.int64), sizes)
+        is_copy = list_of[ids] != lists
+        second = np.full(len(list_of), -1, dtype=np.int64)
+        second[ids[is_copy]] = lists[is_copy]
+        print(f"boundary replication: {int(is_copy.sum())} copies ({100 * is_copy.sum() / len(list_of):.2f}% of n)")
     q, _ = load_queries(a.set, dim)
     g = np.fromfile(GT / f"{a.set}.d{dim}.top100.ivecs", dtype="<i4")
     truth = g.reshape(-1, g[0] + 1)[:, 1 : 1 + a.k]
@@ -64,7 +79,13 @@ def main() -> None:
         order = np.lexsort((np.broadcast_to(np.arange(nlist), sc.shape), -sc), axis=1)
         rank_of = np.empty_like(order)
         np.put_along_axis(rank_of, order, np.broadcast_to(np.arange(nlist), order.shape), axis=1)
-        ranks[s : s + 1024] = np.take_along_axis(rank_of, list_of[truth[s : s + 1024]].astype(np.int64), axis=1)
+        t = truth[s : s + 1024]
+        ranks[s : s + 1024] = np.take_along_axis(rank_of, list_of[t].astype(np.int64), axis=1)
+        if second is not None:
+            # Reachable through the home list or the copy: the better rank.
+            copy = second[t]
+            copy_rank = np.take_along_axis(rank_of, np.maximum(copy, 0), axis=1)
+            ranks[s : s + 1024] = np.where(copy >= 0, np.minimum(ranks[s : s + 1024], copy_rank), ranks[s : s + 1024])
         cum = np.cumsum(sizes[order], axis=1)
         codes[s : s + 1024] = cum[:, [p - 1 for p in probes]]
 

@@ -21,6 +21,15 @@
 //!                  best k                                         (Searcher::search)
 //! ```
 //!
+//! **Boundary replication (T2).** A replicated index stores some vectors in
+//! two lists ([`crate::ivf::Replication`]), each time as its own tier-1 code
+//! against that list's anchor. A query that probes both lists meets the
+//! vector twice, with two different estimates. The scan therefore keeps
+//! `⌈k′·(1+β)⌉` candidates instead of `k′` ([`Searcher::widen`]), the rerank
+//! stage sorts them by id, keeps each id's best estimate and cuts back to the
+//! best `k′` *distinct* ids, and only those are re-scored. Tier 2 is by id,
+//! so a vector has one record however many lists hold it.
+//!
 //! [`Searcher::search`] is the query path and allocates nothing.
 //! [`Codes::scan`], [`Codes::rerank`] and [`Codes::search`] are the same
 //! stages behind an allocating, return-a-`Vec` interface for experiments and
@@ -154,8 +163,9 @@ pub struct Codes {
     /// Tier-1 sign codes as transposed 32-code blocks, list after list.
     /// List `l` owns blocks `block_offsets[l]..block_offsets[l+1]`, each
     /// `32 · code_bytes` bytes; slot `t` of its block `b` is the code of
-    /// list position `Ivf::offsets[l] + 32b + t`. With replication off every
-    /// vector has exactly one code.
+    /// list position `Ivf::offsets[l] + 32b + t`. Without replication every
+    /// vector has exactly one code; with it, a replicated vector has one per
+    /// list that holds it, each the residual to *that* list's reference.
     pub tier1: Buf<u8>,
     /// `nlist + 1` list boundaries in `tier1`, in blocks.
     pub block_offsets: Vec<usize>,
@@ -217,7 +227,9 @@ impl Codes {
     /// 2. tier 2, over ids: 4-bit record of `x` or of `x − anchor`.
     pub fn encode<R: Rows + ?Sized>(ivf: &Ivf, rows: &R, params: &CodeParams) -> Codes {
         let (n, dim) = (rows.len(), rows.dim());
-        assert_eq!((n, dim), (ivf.ids.len(), ivf.dim), "rows do not match the index they are encoded for");
+        assert_eq!((n, dim), (ivf.n(), ivf.dim), "rows do not match the index they are encoded for");
+        // Stored codes: `n` plus the copies of boundary replication.
+        let total = ivf.ids.len();
         let enc = params.encoder;
         if let Err(why) = enc.validate(dim) {
             panic!("encoder cannot be used here: {why}");
@@ -243,14 +255,25 @@ impl Codes {
         // --- Pass 1: tier 1, in list order. Position j holds vector ids[j].
         // Codes are computed row-major first (one per position, in parallel)
         // and transposed into blocks right after.
-        let mut row_major = vec![0u8; n * code_bytes];
-        let mut scale = vec![0f32; n];
-        let per_code = row_major.par_chunks_mut(code_bytes).zip(scale.par_iter_mut()).zip(ivf.ids.par_iter());
+        //
+        // The reference is that of the list the *position* is in. For a home
+        // vector that is `list_of[id]`; a copy (T2) sits in another list and
+        // is encoded against that list's anchor, so the list is found from
+        // the position: the last list whose start is ≤ j (a binary search in
+        // `offsets`, 11 steps at 2,200 lists, next to a 256-d encode).
+        let mut row_major = vec![0u8; total * code_bytes];
+        let mut scale = vec![0f32; total];
+        let per_code =
+            row_major.par_chunks_mut(code_bytes).zip(scale.par_iter_mut()).zip(ivf.ids.par_iter()).enumerate();
         per_code.for_each_init(
             || vec![0f32; dim],
-            |r, ((code, scale), &id)| {
+            |r, (j, ((code, scale), &id))| {
                 rows.row_into(id as usize, r);
-                if let Some(m) = reference_row(enc.reference, &global_mean, ivf, ivf.list_of[id as usize]) {
+                // Empty lists repeat an offset; `partition_point` returns the
+                // first list starting *after* j, and the one before it is the
+                // non-empty list that contains j.
+                let list = (ivf.offsets.partition_point(|&start| start <= j) - 1) as u32;
+                if let Some(m) = reference_row(enc.reference, &global_mean, ivf, list) {
                     subtract(r, m);
                 }
                 if let Some(rot) = &rotation {
@@ -263,7 +286,7 @@ impl Codes {
             // "No per-vector scale": replace every α′ by their mean. (A real
             // file would store the constant once; keeping the array uniform
             // keeps the scan identical for every encoder.)
-            let mean = (scale.iter().map(|&a| a as f64).sum::<f64>() / n as f64) as f32;
+            let mean = (scale.iter().map(|&a| a as f64).sum::<f64>() / total as f64) as f32;
             scale.fill(mean);
         }
         // f16 keeps 11 significant bits, so rounding to the nearest one is a
@@ -311,7 +334,9 @@ impl Codes {
             Tier1Scan::Estimator
         };
 
-        // --- Pass 2: tier 2, in id order.
+        // --- Pass 2: tier 2, in id order. One record per vector, whatever
+        // the number of lists that hold it; a residual record is against the
+        // anchor of the vector's home list.
         let bits = params.tier2_bits;
         let tier2_bytes = quant::tier2_record_bytes(dim, bits);
         let mut tier2 = Vec::new();
@@ -386,9 +411,10 @@ impl Codes {
         &self.tier2[id as usize * self.tier2_bytes..(id as usize + 1) * self.tier2_bytes]
     }
 
-    /// Bytes per vector the scan touches: code + scale + id. PLAN §1's "hot
-    /// memory" (target ≤ 40). Block padding is not counted: it is at most 31
-    /// codes per list, under 2% at 1,000 codes per list.
+    /// Bytes per *stored code* the scan touches: code + scale + id. PLAN
+    /// §1's "hot memory" per vector (target ≤ 40, ≤ 45 with replication) is
+    /// this times `(N + copies) / N`. Block padding is not counted: it is at
+    /// most 31 codes per list, under 2% at 1,000 codes per list.
     pub fn hot_bytes_per_vector(&self) -> usize {
         self.code_bytes + size_of::<f16>() + size_of::<u32>()
     }
@@ -553,9 +579,10 @@ pub struct SearchParams<'a> {
     /// How the candidates become results.
     pub rerank: Rerank<'a>,
     /// Remove repeated ids from the candidates before reranking, keeping
-    /// each id's best estimate. Only boundary replication (T2) stores a
-    /// vector in two lists, so this is off by default: without replication
-    /// it is a sort that changes nothing.
+    /// each id's best estimate. **Always on for a replicated index**,
+    /// whatever this flag says (returning an id twice would be a wrong
+    /// answer); the flag forces the same step on an index without copies,
+    /// where it is a sort that changes nothing.
     pub dedup: bool,
     /// Tier-2 prefetch distance, in candidates; 0 = no prefetch.
     pub prefetch: usize,
@@ -580,8 +607,8 @@ impl SearchParams<'static> {
 /// | `rotated` | `dim` f32 | scan: `R·q` (rotated encoders only) |
 /// | `luts` | 4 KB + 1 KB at D = 256 | scan: the f32 tables and their u8 quantisation |
 /// | `centred`, `q_code`, `code` | `dim` f32, 2 × `dim/8` bytes | scan: the scalar and Hamming reference paths |
-/// | `collector` | `2k′` u64 | scan: the candidate buffer ([`Collector`]) |
-/// | `candidates` | `k′` [`Hit`] | scan → rerank |
+/// | `collector` | `2w` u64, `w = ⌈k′·widen⌉` | scan: the candidate buffer ([`Collector`]); `w = k′` without replication ([`Searcher::widen`]) |
+/// | `candidates` | `w` [`Hit`] | scan → dedup → rerank |
 /// | `keys` | `k′` u64 | rerank: one key per re-scored candidate |
 /// | `row` | `dim` f32 | exact rerank: one decoded row |
 /// | `hits` | `k` [`Hit`] | the result [`Searcher::search`] returns a slice of |
@@ -602,8 +629,12 @@ impl SearchParams<'static> {
 pub struct Scratch {
     dim: usize,
     nlist: usize,
-    /// Stored tier-1 codes: the most candidates any query can produce.
+    /// Stored tier-1 codes: the most candidates any scan can produce.
     n_codes: usize,
+    /// Vectors: the most *distinct* candidates.
+    n_vectors: usize,
+    /// [`Searcher::widen`] of the searcher this scratch was made for.
+    widen: f64,
     centroid_scores: Vec<f32>,
     /// A permutation of `0..nlist`. It is *not* reset between queries: the
     /// selection is by a strict total order, so its result does not depend
@@ -643,6 +674,8 @@ impl Scratch {
             dim,
             nlist,
             n_codes: codes.scale.len(),
+            n_vectors: ivf.n(),
+            widen: searcher.widen,
             centroid_scores: vec![0.0; nlist],
             order: (0..nlist as u32).collect(),
             best_scores: Vec::with_capacity(nlist),
@@ -673,15 +706,17 @@ impl Scratch {
     }
 
     /// Make room for queries up to `kprime` candidates and `k` results:
-    /// `2k′` collector slots, `k′` candidates, `k′` rerank keys and
-    /// `min(k, k′)` hits (`k′` clamped as the pipeline clamps it). Does
-    /// nothing when the capacities are already there.
+    /// `2w` collector slots and `w` candidates (`w` = [`Scratch::width`],
+    /// which is `k′` without replication), `k′` rerank keys and `min(k, k′)`
+    /// hits (`k′` clamped as the pipeline clamps it). Does nothing when the
+    /// capacities are already there.
     pub fn reserve(&mut self, kprime: usize, k: usize) {
         let kprime = self.clamp_kprime(kprime, k);
-        self.collector.reset(kprime);
+        let width = self.width(kprime);
+        self.collector.reset(width);
         // `Vec::reserve(n)` guarantees capacity ≥ len + n, so ask for the
         // part of the bound the current length does not already cover.
-        self.candidates.reserve(kprime.saturating_sub(self.candidates.len()));
+        self.candidates.reserve(width.saturating_sub(self.candidates.len()));
         self.keys.reserve(kprime.saturating_sub(self.keys.len()));
         self.hits.reserve(k.min(kprime).saturating_sub(self.hits.len()));
     }
@@ -708,9 +743,19 @@ impl Scratch {
         ]
     }
 
-    /// `k′` as the pipeline uses it: at least `k`, at most every stored code.
+    /// `k′` as the pipeline uses it: at least `k`, at most every vector.
     fn clamp_kprime(&self, kprime: usize, k: usize) -> usize {
-        kprime.max(k).min(self.n_codes).max(1)
+        kprime.max(k).min(self.n_vectors).max(1)
+    }
+
+    /// Candidates the scan keeps so that about `k′` *distinct* ids survive
+    /// the dedup: `⌈k′ · widen⌉`, at most every stored code. Exactly `k′`
+    /// for an index without copies (`widen` = 1).
+    fn width(&self, kprime: usize) -> usize {
+        if self.widen <= 1.0 {
+            return kprime;
+        }
+        ((kprime as f64 * self.widen).ceil() as usize).clamp(kprime, self.n_codes)
     }
 
     /// Forget the previous query's anchor dots.
@@ -733,9 +778,9 @@ impl Scratch {
         &self.best_scores
     }
 
-    /// The candidates the last query's tier-1 scan produced (after dedup, if
-    /// it was on). Best first only when the query needed that order: after
-    /// [`Searcher::candidates`], or with [`Rerank::None`].
+    /// The candidates the last query handed to the rerank: at most `k′`,
+    /// distinct ids when dedup ran. Best first only when the query needed
+    /// that order: after [`Searcher::candidates`], or with [`Rerank::None`].
     pub fn candidates(&self) -> &[Hit] {
         &self.candidates
     }
@@ -758,6 +803,8 @@ impl Scratch {
 pub struct Searcher<'a> {
     ivf: &'a Ivf,
     codes: &'a Codes,
+    /// See [`Searcher::widen`].
+    widen: f64,
 }
 
 impl<'a> Searcher<'a> {
@@ -766,7 +813,41 @@ impl<'a> Searcher<'a> {
     /// once, so a query does not have to.
     pub fn new(ivf: &'a Ivf, codes: &'a Codes) -> Self {
         codes.check_pairing(ivf);
-        Self { ivf, codes }
+        // 1 + the realised replication rate: the share of stored codes that
+        // are second copies, which is the expected share of duplicates among
+        // the candidates when both lists of every replicated vector are
+        // probed. Exactly 1 without replication.
+        let widen = 1.0 + ivf.copies() as f64 / ivf.n() as f64;
+        Self { ivf, codes, widen }
+    }
+
+    /// How many candidates the scan keeps per requested `k′` on a replicated
+    /// index: the collector holds the best `⌈k′ · widen⌉` codes, the dedup
+    /// removes repeated ids, and at most `k′` distinct ids are reranked.
+    ///
+    /// The default is `1 + copies / N` (`1 + β` when the budget was spent).
+    /// That is the *expected* duplicate rate, not a bound: a query whose best
+    /// candidates are mostly boundary vectors has more duplicates than that
+    /// and reranks a few less than `k′` (`QueryStats::candidates` says how
+    /// many). `widen = 2` ([`crate::ivf::MAX_LISTS`]) is the bound: every
+    /// vector has at most two codes, so `2k′` codes always hold `k′` distinct
+    /// ids when the probed lists do. The price of a wider collector is a
+    /// lower threshold during the scan, i.e. more accepted candidates.
+    ///
+    /// Without replication the value is 1 and nothing is widened.
+    pub fn widen(&self) -> f64 {
+        self.widen
+    }
+
+    /// This searcher with another [`Searcher::widen`] (clamped to
+    /// `1..=MAX_LISTS`; ignored, i.e. 1, for an index without copies). A
+    /// [`Scratch`] takes the value of the searcher it is made for.
+    pub fn with_widen(mut self, widen: f64) -> Self {
+        if self.ivf.copies() > 0 {
+            assert!(!widen.is_nan(), "widen is NaN");
+            self.widen = widen.clamp(1.0, crate::ivf::MAX_LISTS as f64);
+        }
+        self
     }
 
     /// The codes the index was built with ([`crate::ivf::IvfParams::codes`]).
@@ -789,10 +870,11 @@ impl<'a> Searcher<'a> {
     fn check(&self, q: &[f32], scratch: &Scratch) {
         assert_eq!(q.len(), self.codes.dim, "query dimension mismatch");
         assert_eq!(
-            (scratch.dim, scratch.nlist, scratch.n_codes),
-            (self.codes.dim, self.ivf.nlist, self.codes.scale.len()),
+            (scratch.dim, scratch.nlist, scratch.n_codes, scratch.n_vectors),
+            (self.codes.dim, self.ivf.nlist, self.codes.scale.len(), self.ivf.n()),
             "this Scratch was made for another index (dim, nlist, codes)"
         );
+        assert!(scratch.widen == self.widen, "this Scratch was made for a Searcher with another widen factor");
     }
 
     /// **The query path.** Route, scan the budgeted lists with tier 1 into
@@ -813,22 +895,38 @@ impl<'a> Searcher<'a> {
         // A no-op once the scratch has seen these parameters.
         scratch.reserve(params.kprime, params.k);
         let kprime = scratch.clamp_kprime(params.kprime, params.k);
+        // A replicated index can hand the same id over twice: dedup is not
+        // optional there. The scan then keeps `width ≥ k′` candidates so
+        // that the dedup still leaves about k′ (see `Searcher::widen`).
+        let dedup = params.dedup || self.ivf.copies() > 0;
+        let width = if dedup { scratch.width(kprime) } else { kprime };
         // The rerank re-scores every candidate, so the order the scan leaves
         // them in only matters when there is no rerank; and a dedup re-sorts
         // anyway. Skipping the sort saves ordering k′ candidates per query.
-        let sorted = matches!(params.rerank, Rerank::None) && !params.dedup;
-        self.route_and_scan(q, params.budget, kprime, sorted, scratch);
-        self.rerank_stage(q, params, scratch);
+        let sorted = matches!(params.rerank, Rerank::None) && !dedup;
+        self.route_and_scan(q, params.budget, width, sorted, scratch);
+        self.rerank_stage(q, params, dedup.then_some(kprime), scratch);
         &scratch.hits
     }
 
     /// Stages 1 and 2 only: the best `kprime` candidates by tier-1 estimate,
-    /// best first. For experiments that look at tier 1 on its own.
+    /// best first. For experiments that look at tier 1 on its own. On a
+    /// replicated index the ids are distinct (each with its best estimate),
+    /// by the same widen-dedup-cut as [`Searcher::search`].
     pub fn candidates<'s>(&self, q: &[f32], budget: Budget, kprime: usize, scratch: &'s mut Scratch) -> &'s [Hit] {
         self.check(q, scratch);
         scratch.begin();
         let kprime = scratch.clamp_kprime(kprime, 1);
-        self.route_and_scan(q, budget, kprime, true, scratch);
+        if self.ivf.copies() == 0 {
+            self.route_and_scan(q, budget, kprime, true, scratch);
+        } else {
+            let width = scratch.width(kprime);
+            self.route_and_scan(q, budget, width, false, scratch);
+            let removed = dedup_and_cut(&mut scratch.candidates, kprime);
+            scratch.candidates.sort_unstable_by(best_first);
+            scratch.stats.duplicate_candidates = removed as u32;
+            scratch.stats.candidates = scratch.candidates.len() as u32;
+        }
         &scratch.candidates
     }
 
@@ -842,7 +940,9 @@ impl<'a> Searcher<'a> {
         scratch.begin();
         scratch.candidates.clear();
         scratch.candidates.extend_from_slice(candidates);
-        self.rerank_stage(q, params, scratch);
+        // The caller's candidates are taken as they are: dedup only when
+        // asked for, and no cut.
+        self.rerank_stage(q, params, params.dedup.then_some(usize::MAX), scratch);
         &scratch.hits
     }
 
@@ -987,19 +1087,22 @@ impl<'a> Searcher<'a> {
         };
     }
 
-    /// Stage 3, timed: optional dedup, then re-score `scratch.candidates`
-    /// and write the best `k` to `scratch.hits`. Sets `stats.candidates` (the
-    /// candidates actually reranked), `tier2_reads` and `rerank_ns`.
-    fn rerank_stage(&self, q: &[f32], params: &SearchParams, scratch: &mut Scratch) {
+    /// Stage 3, timed: optional dedup (`dedup = Some(cut)`: one candidate
+    /// per id, then at most the best `cut` of them), then re-score
+    /// `scratch.candidates` and write the best `k` to `scratch.hits`. Sets
+    /// `stats.candidates` (the candidates actually reranked),
+    /// `duplicate_candidates`, `tier2_reads` and `rerank_ns`.
+    fn rerank_stage(&self, q: &[f32], params: &SearchParams, dedup: Option<usize>, scratch: &mut Scratch) {
         let (ivf, codes) = (self.ivf, self.codes);
         let t = Instant::now();
         let Scratch { candidates, keys, hits, anchor_dot, touched, row, .. } = scratch;
 
-        if params.dedup {
-            dedup_by_id(candidates);
+        let mut duplicates = 0;
+        if let Some(cut) = dedup {
+            duplicates = dedup_and_cut(candidates, cut);
             if matches!(params.rerank, Rerank::None) {
                 // No rerank: the answer is the head of the estimate order.
-                candidates.sort_unstable_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                candidates.sort_unstable_by(best_first);
             }
         }
         let k = params.k.min(candidates.len());
@@ -1054,7 +1157,7 @@ impl<'a> Searcher<'a> {
                 // collection this index was built from.
                 assert_eq!(
                     (rows.len(), rows.dim()),
-                    (ivf.ids.len(), codes.dim),
+                    (ivf.n(), codes.dim),
                     "exact rerank: the rows source does not match the index (rows, dim)"
                 );
                 for c in candidates.iter() {
@@ -1066,6 +1169,7 @@ impl<'a> Searcher<'a> {
             }
         }
         scratch.stats.candidates = scratch.candidates.len() as u32;
+        scratch.stats.duplicate_candidates = duplicates as u32;
         scratch.stats.tier2_reads = tier2_reads as u32;
         scratch.stats.rerank_ns = t.elapsed().as_nanos() as u64;
     }
@@ -1080,6 +1184,32 @@ impl<'a> Searcher<'a> {
 pub fn dedup_by_id(candidates: &mut Vec<Hit>) {
     candidates.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| b.score.total_cmp(&a.score)));
     candidates.dedup_by_key(|h| h.id);
+}
+
+/// Estimate descending, ties by lower id: the candidate order everywhere.
+fn best_first(a: &Hit, b: &Hit) -> std::cmp::Ordering {
+    b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id))
+}
+
+/// [`dedup_by_id`], then keep at most the best `cut` of the distinct
+/// candidates (by estimate, ties by lower id; in no particular order).
+/// Returns how many duplicates were removed. In place, no allocation: a
+/// sort, a compaction and a quickselect.
+///
+/// This is the step that makes "rerank `k′` candidates" mean `k′` *vectors*
+/// on a replicated index: the scan collected more than `k′` codes
+/// ([`Searcher::widen`]) because some of them are the same vector twice.
+fn dedup_and_cut(candidates: &mut Vec<Hit>, cut: usize) -> usize {
+    let before = candidates.len();
+    dedup_by_id(candidates);
+    let duplicates = before - candidates.len();
+    if candidates.len() > cut {
+        if cut > 0 {
+            candidates.select_nth_unstable_by(cut - 1, best_first);
+        }
+        candidates.truncate(cut);
+    }
+    duplicates
 }
 
 /// The best `k` of `keys` (`k ≤ keys.len()`), best first, appended to
@@ -2035,4 +2165,218 @@ mod tests {
         searcher.search(queries.row(0), &SearchParams::new(Budget::Fixed(4), 50, 0), &mut Scratch::new(&searcher));
     }
 
+    // --- T2: boundary replication -------------------------------------------
+
+    use crate::ivf::{Replication, SecondList};
+
+    const SECOND_LISTS: [SecondList; 2] = [SecondList::Closest, SecondList::Soar { lambda: 1.0 }];
+
+    /// The fixture's data on a replicated partition (same seed, so the same
+    /// centroids, home lists and anchors as `fixture()`).
+    fn replicated_fixture(beta: f64, second: SecondList) -> (Matrix, Matrix, Ivf) {
+        let base = clustered(N, 12, 1);
+        let queries = clustered(40, 12, 2);
+        let p = IvfParams { seed: 3, replication: Some(Replication::new(beta, second)), ..IvfParams::new(NLIST, 1.2) };
+        let ivf = Ivf::build(&base, &p).unwrap();
+        assert!(ivf.copies() > 0 && ivf.copies() <= (beta * N as f64) as usize);
+        (base, queries, ivf)
+    }
+
+    #[test]
+    fn a_copy_is_encoded_against_the_anchor_of_its_own_list() {
+        let (base, _, plain) = fixture();
+        let plain_codes = encode(&plain, &base, "residual", Tier2Kind::Residual);
+        for second in SECOND_LISTS {
+            let (base, _, ivf) = replicated_fixture(0.15, second);
+            let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+            // One code and one scale per stored position, copies included.
+            assert_eq!(codes.scale.len(), N + ivf.copies());
+            let blocks: usize = (0..NLIST).map(|l| ivf.list_len(l).div_ceil(32)).sum();
+            assert_eq!(codes.tier1.len(), blocks * 32 * DIM / 8);
+            let mut copies = 0;
+            for list in 0..NLIST {
+                for j in ivf.offsets[list]..ivf.offsets[list + 1] {
+                    let id = ivf.ids[j] as usize;
+                    copies += (ivf.list_of[id] as usize != list) as usize;
+                    // The residual to the anchor of the list the position is
+                    // in: for a copy that is *not* the vector's home anchor.
+                    let r: Vec<f32> = base.row(id).iter().zip(ivf.anchors.row(list)).map(|(x, m)| x - m).collect();
+                    let code = codes.code(list, j - ivf.offsets[list]);
+                    for (i, &ri) in r.iter().enumerate() {
+                        assert_eq!(quant::bit(&code, i), ri > 0.0, "position {j}, dim {i}");
+                    }
+                    let l2: f64 = r.iter().map(|&v| v as f64 * v as f64).sum();
+                    let l1: f64 = r.iter().map(|&v| v.abs() as f64).sum();
+                    assert_eq!(codes.scale[j], f16::from_f32((l2 / l1) as f32), "position {j}");
+                }
+            }
+            assert_eq!(copies, ivf.copies());
+            // Tier 2 is by id against the home anchor, and replication moved
+            // neither: the records are those of the unreplicated index.
+            assert_eq!(codes.tier2.len(), N * codes.tier2_bytes);
+            assert_eq!(&codes.tier2[..], &plain_codes.tier2[..]);
+            assert_ne!(codes.partition, plain_codes.partition);
+        }
+    }
+
+    /// The dedup correctness test of T2: everything probed, everything kept,
+    /// exact rerank. Every replicated vector is met twice with two different
+    /// tier-1 estimates; the answer must still be exact search, bit for bit.
+    #[test]
+    fn replicated_exhaustive_probe_with_exact_rerank_is_flat_search() {
+        for second in SECOND_LISTS {
+            for beta in [0.05, 0.15, 0.6] {
+                let (base, queries, ivf) = replicated_fixture(beta, second);
+                for name in ["residual", "rabitq", "hamming"] {
+                    let codes = encode(&ivf, &base, name, Tier2Kind::Residual);
+                    let searcher = Searcher::new(&ivf, &codes);
+                    let mut scratch = Scratch::new(&searcher);
+                    for qi in 0..queries.len() {
+                        let q = queries.row(qi);
+                        let params = SearchParams { rerank: Rerank::Exact(&base), ..SearchParams::new(Budget::Fixed(NLIST), N, 50) };
+                        let got = bits(searcher.search(q, &params, &mut scratch));
+                        assert_eq!(got, bits(&flat::search(&base, q, 50)), "{name}, beta {beta}, query {qi}");
+                        let st = scratch.stats;
+                        assert_eq!(st.codes_scanned as usize, N + ivf.copies());
+                        // Every copy was a duplicate; all N vectors were reranked.
+                        assert_eq!((st.duplicate_candidates as usize, st.candidates as usize), (ivf.copies(), N));
+                        // k′ beyond N is clamped to N, not to the code count.
+                        let over = SearchParams { kprime: 10 * N, ..params };
+                        assert_eq!(bits(searcher.search(q, &over, &mut scratch)), got);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replicated_search_returns_distinct_ids_and_reranks_k_prime_vectors() {
+        let (kprime, k) = (120, 30);
+        for second in SECOND_LISTS {
+            let (base, queries, ivf) = replicated_fixture(0.15, second);
+            let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+            let searcher = Searcher::new(&ivf, &codes);
+            assert!((searcher.widen() - (1.0 + ivf.copies() as f64 / N as f64)).abs() < 1e-12);
+            // The bound: two codes per vector at most, so 2k′ codes always
+            // hold k′ distinct ids.
+            let exact = searcher.with_widen(2.0);
+            let (mut scratch, mut scratch_exact) = (Scratch::new(&searcher), Scratch::new(&exact));
+            let (mut duplicates, mut short) = (0, 0);
+            for nprobe in [2, 5, NLIST] {
+                for qi in 0..queries.len() {
+                    let q = queries.row(qi);
+                    for mode in [Rerank::Tier2, Rerank::Exact(&base), Rerank::None] {
+                        // `dedup: false` is overridden on a replicated index.
+                        let params = SearchParams { rerank: mode, dedup: false, ..SearchParams::new(Budget::Fixed(nprobe), kprime, k) };
+                        let hits = searcher.search(q, &params, &mut scratch).to_vec();
+                        let st = scratch.stats;
+                        let distinct: HashSet<u32> = hits.iter().map(|h| h.id).collect();
+                        assert_eq!((hits.len(), distinct.len()), (k, k), "nprobe {nprobe}, query {qi}: an id twice");
+                        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+                        // At most k′ vectors reach the rerank, and exactly k′
+                        // unless duplicates ate more than the widening allows.
+                        let width = (kprime as f64 * searcher.widen()).ceil() as usize;
+                        // (The probed lists hold more than `width` codes here.)
+                        assert_eq!(st.candidates as usize, kprime.min(width - st.duplicate_candidates as usize));
+                        if !matches!(mode, Rerank::None) {
+                            duplicates += st.duplicate_candidates;
+                            short += (kprime - st.candidates as usize > 0) as usize;
+                        }
+                        if matches!(mode, Rerank::Tier2) {
+                            assert_eq!(st.tier2_reads, st.candidates);
+                        }
+
+                        // With the bound, exactly k′ distinct vectors, always:
+                        // the best k′ by their best estimate.
+                        let got = exact.search(q, &params, &mut scratch_exact).to_vec();
+                        assert_eq!(scratch_exact.stats.candidates as usize, kprime, "nprobe {nprobe}, query {qi}");
+                        let ids: HashSet<u32> = got.iter().map(|h| h.id).collect();
+                        assert_eq!(ids.len(), k);
+                        // Reference: all codes of the probed lists, best
+                        // estimate per id, top k′, then the same rerank.
+                        let all = exact.with_widen(2.0);
+                        let mut big = Scratch::new(&all);
+                        let everything = all.candidates(q, Budget::Fixed(nprobe), N, &mut big).to_vec();
+                        let want = bits(all.rerank(q, &everything[..kprime], &params, &mut big));
+                        assert_eq!(bits(&got), want, "nprobe {nprobe}, query {qi}");
+                    }
+                }
+            }
+            assert!(duplicates > 0, "the test needs queries that meet a vector twice");
+            // The default widening is the expected duplicate rate, not a
+            // bound: on this fixture some queries do come up short of k′.
+            assert!(short > 0, "expected a query with more duplicates than the default widening covers");
+        }
+    }
+
+    #[test]
+    fn replicated_candidates_are_distinct_and_search_is_scan_then_rerank() {
+        let (base, queries, ivf) = replicated_fixture(0.15, SecondList::Closest);
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        let mut scratch = Scratch::new(&searcher);
+        let mut st = QueryStats::default();
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            let candidates = codes.scan(&ivf, q, 6, 90, &mut st);
+            let distinct: HashSet<u32> = candidates.iter().map(|h| h.id).collect();
+            assert_eq!(distinct.len(), candidates.len());
+            assert!(candidates.len() <= 90 && candidates.len() as u32 == st.candidates);
+            assert!(candidates.windows(2).all(|w| best_first(&w[0], &w[1]).is_lt()), "best first");
+            let want = bits(&codes.rerank(&ivf, q, &candidates, 20, &Rerank::Tier2, &mut st));
+            let got = bits(searcher.search(q, &SearchParams::new(Budget::Fixed(6), 90, 20), &mut scratch));
+            assert_eq!(got, want, "query {qi}");
+            // No rerank: the head of the deduplicated estimate order.
+            let none = SearchParams { rerank: Rerank::None, ..SearchParams::new(Budget::Fixed(6), 90, 20) };
+            assert_eq!(bits(searcher.search(q, &none, &mut scratch)), bits(&candidates[..20]));
+        }
+    }
+
+    #[test]
+    fn replication_finds_neighbours_the_unreplicated_lists_miss() {
+        // Same probes (same centroids), more vectors behind them: with an
+        // exact rerank of everything scanned, recall can only go up.
+        let (base, queries, plain) = fixture();
+        let plain_codes = encode(&plain, &base, "residual", Tier2Kind::Residual);
+        let (_, _, ivf) = replicated_fixture(0.15, SecondList::Closest);
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let (a, b) = (Searcher::new(&plain, &plain_codes), Searcher::new(&ivf, &codes));
+        let (mut sa, mut sb) = (Scratch::new(&a), Scratch::new(&b));
+        let (mut gained, mut scanned) = (0usize, (0u64, 0u64));
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            let truth: HashSet<u32> = flat::search(&base, q, 20).iter().map(|h| h.id).collect();
+            for nprobe in [1, 2, 3] {
+                let params = SearchParams { rerank: Rerank::Exact(&base), ..SearchParams::new(Budget::Fixed(nprobe), N, 20) };
+                let without = a.search(q, &params, &mut sa).iter().filter(|h| truth.contains(&h.id)).count();
+                let with = b.search(q, &params, &mut sb).iter().filter(|h| truth.contains(&h.id)).count();
+                assert_eq!(sa.probes(), sb.probes());
+                assert!(with >= without, "query {qi}, nprobe {nprobe}");
+                gained += with - without;
+                scanned = (scanned.0 + sa.stats.codes_scanned as u64, scanned.1 + sb.stats.codes_scanned as u64);
+            }
+        }
+        assert!(gained > 0);
+        // The price: at most (1 + β) times the codes per probe on average.
+        assert!(scanned.1 > scanned.0 && scanned.1 as f64 <= scanned.0 as f64 * 1.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "another widen factor")]
+    fn a_scratch_of_another_widen_factor_is_refused() {
+        let (base, queries, ivf) = replicated_fixture(0.15, SecondList::Closest);
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        let mut scratch = Scratch::new(&searcher.with_widen(2.0));
+        searcher.search(queries.row(0), &SearchParams::new(Budget::Fixed(4), 50, 10), &mut scratch);
+    }
+
+    #[test]
+    fn widen_is_one_without_replication() {
+        let (base, _, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Residual);
+        let searcher = Searcher::new(&ivf, &codes);
+        assert_eq!(searcher.widen(), 1.0);
+        assert_eq!(searcher.with_widen(2.0).widen(), 1.0);
+    }
 }

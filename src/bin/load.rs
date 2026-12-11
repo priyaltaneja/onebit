@@ -514,7 +514,7 @@ fn main() -> std::io::Result<()> {
             if verify == Verify::Full { "checksums verified" } else { "not verified" },
             onebit::mem::gib(loaded.mapped_bytes),
             loaded.copied_bytes as f64 / 1e6,
-            ivf.ids.len(),
+            ivf.n(),
             ivf.nlist,
             ivf.dim,
             ivf.fingerprint
@@ -527,7 +527,7 @@ fn main() -> std::io::Result<()> {
         }
         setup["index"] = json!({
             "path": dir, "fingerprint": format!("{:016x}", ivf.fingerprint), "verified": verify == Verify::Full,
-            "n": ivf.ids.len(), "git": loaded.manifest["git"], "slack": loaded.manifest["slack"],
+            "n": ivf.n(), "copies": ivf.copies(), "git": loaded.manifest["git"], "slack": loaded.manifest["slack"],
             "encoder": loaded.manifest["encoder"], "tier2": loaded.manifest["tier2"],
         });
         let params = coded_params(ivf.nlist);

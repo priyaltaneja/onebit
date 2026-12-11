@@ -17,12 +17,16 @@
 //! `a_loaded_index_allocates_nothing` runs the same check on an index that
 //! was saved and loaded back (`onebit::index`): its per-vector arrays are
 //! views of memory-mapped files, and reading them must not allocate either.
+//!
+//! `a_replicated_index_allocates_nothing` (T2) runs it on an index with
+//! boundary replication, where every query also widens the collector, sorts
+//! the candidates by id, drops the duplicates and cuts back to `k′`.
 
 use onebit::budget::Budget;
 use onebit::engine::{CodedEngine, Engine, WorkRecord};
 use onebit::index::{self, LoadOptions, Provenance, Verify};
 use onebit::io::Matrix;
-use onebit::ivf::{Ivf, IvfParams, QueryStats, SplitMix64};
+use onebit::ivf::{Ivf, IvfParams, QueryStats, Replication, SecondList, SplitMix64};
 use onebit::quant::Encoder;
 use onebit::search::{CodeParams, Codes, Rerank, Scratch, SearchParams, Searcher, Tier1Scan, Tier2Kind};
 use onebit::tier2::Tier2Scorer;
@@ -173,8 +177,10 @@ fn assert_zero_alloc_on(ivf: &Ivf, queries: &Matrix, codes: &Codes, params: &Sea
             assert_eq!(n, params.k.min(found), "{at} returned {n} hits from {found} candidates");
 
             // Not a vacuous pass: the scratch result is the real answer.
-            // (Once per query is enough; the first pass over `order`.)
-            if let (Budget::Fixed(nprobe), false, true) = (params.budget, params.dedup, step < nq) {
+            // (Once per query is enough; the first pass over `order`.) On a
+            // replicated index the wrapper dedups as the searcher does.
+            let plain = !params.dedup || ivf.copies() > 0;
+            if let (Budget::Fixed(nprobe), true, true) = (params.budget, plain, step < nq) {
                 let mut st = QueryStats::default();
                 let want = codes.search(ivf, q, params.k, nprobe, params.kprime, &params.rerank, &mut st);
                 assert_eq!(scratch.hits(), want, "{at}");
@@ -508,5 +514,100 @@ fn the_engine_adapter_allocates_nothing_on_a_loaded_index() {
         let (n, allocations, frees) = counted(|| engine.search(queries.row(qi), K, &mut scratch, &mut rec));
         assert_eq!((n, allocations, frees), (K, 0, 0), "query {qi}");
         assert_eq!((rec.lists_probed, rec.tier2_reads as usize), (5, KPRIME));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T2: boundary replication
+// ---------------------------------------------------------------------------
+
+/// The fixture's data with 15% of the vectors copied into a second list.
+fn replicated_fixture(second: SecondList) -> Fixture {
+    let base = clustered(N, 1);
+    let queries = clustered(NQ, 2);
+    let p = IvfParams { seed: 3, replication: Some(Replication::new(0.15, second)), ..IvfParams::new(NLIST, 1.2) };
+    let ivf = Ivf::build(&base, &p).unwrap();
+    assert!(ivf.copies() > N / 20, "the fixture should have copies: {}", ivf.copies());
+    Fixture { base, queries, ivf }
+}
+
+/// The replicated query path: a collector of `⌈k′·(1+β)⌉` (or `2k′`)
+/// candidates, the sort-by-id dedup, the cut back to `k′`, then the rerank.
+/// None of it may allocate, with the default widening or the exact one, for
+/// every rerank mode, for few probes (few candidates) and all of them.
+#[test]
+fn a_replicated_index_allocates_nothing() {
+    for second in [SecondList::Closest, SecondList::Soar { lambda: 1.0 }] {
+        let f = replicated_fixture(second);
+        let codes = encode(&f, "residual", Tier2Kind::Residual, 6);
+        let mut duplicates = 0;
+        for nprobe in [1, 6, NLIST] {
+            for (name, rerank) in [("tier 2", Rerank::Tier2), ("exact", Rerank::Exact(&f.base)), ("none", Rerank::None)] {
+                for kprime in [K, KPRIME, N] {
+                    let params = SearchParams { rerank, ..SearchParams::new(Budget::Fixed(nprobe), kprime, K) };
+                    let what = format!("replicated ({}), nprobe {nprobe}, k' {kprime}, rerank {name}", second.name());
+                    assert_zero_alloc(&f, &codes, &params, &what);
+                }
+            }
+            // The check above goes through `Searcher::new`, i.e. the default
+            // widening. The exact bound (2k′) and no widening at all:
+            for widen in [1.0, 2.0] {
+                let searcher = Searcher::new(&f.ivf, &codes).with_widen(widen);
+                let params = SearchParams::new(Budget::Fixed(nprobe), KPRIME, K);
+                let mut scratch = Scratch::with_capacity(&searcher, KPRIME, K);
+                let capacities = scratch.capacities();
+                for qi in 0..f.queries.len() {
+                    let (n, allocations, frees) = counted(|| searcher.search(f.queries.row(qi), &params, &mut scratch).len());
+                    assert_eq!((n, allocations, frees), (K, 0, 0), "widen {widen}, nprobe {nprobe}, query {qi}");
+                    assert_eq!(scratch.capacities(), capacities, "widen {widen}: a buffer grew");
+                    duplicates += scratch.stats.duplicate_candidates;
+                    if widen == 2.0 && nprobe > 1 {
+                        assert_eq!(scratch.stats.candidates as usize, KPRIME, "2k' codes hold k' distinct vectors");
+                    }
+                }
+            }
+        }
+        assert!(duplicates > 0, "the queries never met a vector twice: the dedup was not exercised");
+    }
+}
+
+/// And saved, loaded, mapped: the replicated index as the load generator
+/// will use it.
+#[test]
+fn a_loaded_replicated_index_allocates_nothing() {
+    let tmp = TempDir::new("replicated");
+    let base = clustered(N, 1);
+    let queries = clustered(NQ, 2);
+    let code = CodeParams { tier2_bits: 6, ..CodeParams::default() };
+    let params = IvfParams {
+        seed: 3,
+        store_rows: false,
+        codes: Some(code),
+        replication: Some(Replication::new(0.15, SecondList::Soar { lambda: 1.0 })),
+        ..IvfParams::new(NLIST, 1.2)
+    };
+    let built = Ivf::build(&base, &params).unwrap();
+    let provenance = Provenance { params: &params, source: None, git: "test".into(), extra: serde_json::Value::Null };
+    index::save(&built, &tmp.0, &provenance).unwrap();
+    for verify in [Verify::Full, Verify::Shape] {
+        let loaded = index::load(&tmp.0, &LoadOptions { verify }).unwrap().ivf;
+        assert_eq!((loaded.copies(), loaded.fingerprint), (built.copies(), built.fingerprint));
+        let codes = loaded.codes.as_ref().unwrap();
+        assert!(loaded.ids.is_mapped() && codes.tier1.is_mapped());
+        for params in [
+            SearchParams::new(Budget::Fixed(6), KPRIME, K),
+            SearchParams::new(Budget::Epsilon { eps: 0.1, p_min: 2, p_cap: 8 }, KPRIME, K),
+            SearchParams { rerank: Rerank::Exact(&base), ..SearchParams::new(Budget::Fixed(NLIST), N, K) },
+        ] {
+            assert_zero_alloc_on(&loaded, &queries, codes, &params, "loaded replicated index");
+        }
+        // The engine adapter of the load generator, no warm-up query.
+        let engine = CodedEngine { searcher: Searcher::of(&loaded), params: SearchParams::new(Budget::Fixed(5), KPRIME, K) };
+        let mut scratch = engine.new_scratch();
+        let mut rec = WorkRecord::default();
+        for qi in 0..queries.len() {
+            let (n, allocations, frees) = counted(|| engine.search(queries.row(qi), K, &mut scratch, &mut rec));
+            assert_eq!((n, allocations, frees), (K, 0, 0), "engine, query {qi}");
+        }
     }
 }

@@ -2,6 +2,8 @@
 
 Milestone B1: a balanced inverted-file index with exact f32 scoring inside lists. Spec: [PLAN.md](../../PLAN.md) §2.3 and §2.5. Results: the B1 section of the [README](../../README.md).
 
+Milestone T2 added **boundary replication** to this file: a vector near the border of two lists can be stored in both. It is described in one place, [section 12](#12-boundary-replication-t2), with its own questions; the sections before it describe the index without copies, which is also what a replicated index is underneath (same centroids, same home lists, same anchors).
+
 This page walks the file top to bottom, then covers the design questions an interviewer is likely to ask.
 
 ## 1. The idea in five sentences
@@ -106,7 +108,7 @@ Balanced spherical k-means on a sample.
 ### `BuildStats`, `QueryStats`
 
 - `BuildStats`: list-size min / median / max / mean, max ÷ mean, % of vectors not in their top-1 list, % outside their top-8, objective per iteration, and wall time for the four phases (train, score, assign, pack).
-- `QueryStats`: `lists_probed`, `codes_scanned`, `largest_list`, `kprime`, `tier2_reads`, `centroid_ns`, `scan_ns`, `rerank_ns`. The caller owns the record and passes `&mut`; `search` overwrites all of it. That matches PLAN §2.5's "write into a preallocated slot" and means recording never allocates. The exact path has no candidate stage, so it leaves `kprime`, `tier2_reads` and `rerank_ns` at zero; the coded path (`src/search.rs`, [quant.md](quant.md)) fills them.
+- `QueryStats`: `lists_probed`, `codes_scanned`, `largest_list`, `kprime`, `tier2_reads`, `duplicate_candidates` (T2), `centroid_ns`, `scan_ns`, `rerank_ns`. The caller owns the record and passes `&mut`; `search` overwrites all of it. That matches PLAN §2.5's "write into a preallocated slot" and means recording never allocates. The exact path has no candidate stage, so it leaves `kprime`, `tier2_reads` and `rerank_ns` at zero; the coded path (`src/search.rs`, [quant.md](quant.md)) fills them.
 
 ### `Ivf` (the struct) and `Ivf::build`
 
@@ -251,6 +253,16 @@ Notes:
 - **Slack 1.5** from PLAN's sweep is covered by tests but was not in the B1 experiment grid.
 - **No split on the last k-means iteration** (see section 2).
 
+**T2 (boundary replication), where the build departs from or decides beyond PLAN §2.3 item 4:**
+
+- **The home assignment keeps the cap without β**; only copies use the `(1+β)` room. PLAN's formula is read as the cap *including* copies (§12.2).
+- **Anchors exclude copies** (§12.4). PLAN left it open.
+- **τ is derived from the budget** and reported; an explicit τ is optional (`Replication::tau`).
+- **Both rules copy the same vectors** (smallest margin to the closest second list); the rule picks the destination only (§12.3).
+- **A copy whose list is full falls back** to the vector's next candidate with room instead of being dropped.
+- **SOAR residuals are taken to the unit centroids**, the adaptation to spherical routing (§12.3).
+- **β is not capped at 0.15 in code** (any value in (0, 1]); the README reports β = 1 as an out-of-budget measurement.
+
 ## 10. Known limits
 
 - **Fallback cost at scale.** Each fallback point scans `open`. On dbpedia this is negligible (assignment takes about 10 ms). At 8.8M vectors, slack 1.05 and thousands of lists, 1% fallbacks would mean roughly 10⁵ points × thousands of open lists × 256 dims, in serial. If it shows up in the build profile, the fix is to compute a longer candidate list (top-32) for only the points that overflow, in parallel.
@@ -259,6 +271,9 @@ Notes:
 - **Sampling noise vs slack.** Centroids are balanced on a sample of 64 rows per list. A list's share of the full data differs from its share of the sample by sampling noise on the order of 1/√64 ≈ 12%, the same size as the slack. This is the likely reason the final pass displaces more vectors (7% at slack 1.2) than the last training iteration did (3%). Not verified; raising `train_sample_per_list` would test it.
 - **`search` allocates** (the centroid score vector and the heap). PLAN's zero-allocation rule arrives with the per-worker `Scratch` in B4.
 - **Greedy, not optimal.** See section 3.
+- **Replication (T2) is capacity-bound where it is wanted.** With slack 1.2 most lists are at the home cap, so each has room for only β·L copies and 37 to 65% of the copies of the closest rule end up outside their closest second list (§12.2). A cap on the *sum* of work rather than per list, or copies that displace home vectors of small regret, would place more of them; not tried.
+- **The margin is a weak predictor of routing loss** on MS MARCO (§12.6, README): selecting copies by it is about 1.8× better than random. A selection learned from training queries (which vectors are actually missed) is the obvious alternative; not tried.
+- **The serial placement loop reads one row per copy at random.** Under memory pressure (the source file evicted from the page cache) the β = 1 SOAR build spent 183 s there instead of roughly 16 (extrapolated from 2.5 s for 1.33 M copies).
 
 ## 11. Likely interview questions
 
@@ -306,3 +321,141 @@ Two stages, both recorded per query: centroid scoring (`nlist · dim`, fixed) an
 
 **What would you change at 1B vectors?**
 Hierarchical k-means for training; the centroid stage needs its own index or quantised centroids; the serial assignment pass would be sharded; and the layout would be memory-mapped per shard (PLAN §2.3 item 6).
+
+## 12. Boundary replication (T2)
+
+PLAN §2.3 item 4. Code: section "7. Boundary replication" of `src/ivf.rs` (`plan_copies`, `group_with_copies`, `Ivf::replicate`), the dedup in `src/search.rs` ([search.md](search.md) §7), format version 2 ([index_format.md](index_format.md)). Results: the T2 section of the [README](../../README.md).
+
+### 12.1 The problem and the rule
+
+- A query probes the `nprobe` lists whose centroids score highest. A true neighbour x is lost when its list is not among them. B5 measured that this, not the codes, sets recall on MS MARCO: 0.9696 of the true top-50 are reachable at nprobe 256, and the pipeline returns 0.9547.
+- A vector on the border of two lists has `s(x, ĉ_home) ≈ s(x, ĉ_second)`. A query near it can just as well rank the second list first and stop before the home list.
+- **Rule:** store x a second time, in list j ≠ home, when `s(x, ĉ_j) ≥ s(x, ĉ_home) − τ`. At most `R = 2` lists per vector (`MAX_LISTS`), at most `⌊β·N⌋` copies in total.
+- **τ is derived, not given.** Every vector gets a **margin** `s_home − s_second`, where `s_second` is its best centroid that is not the home list. The vectors are sorted by (margin, id) and copied in that order until the budget is spent. The margin of the last copy is the τ the build realised; it is printed and stored in the manifest. `Replication::tau` (`build-index --replicate-tau`) can cap it explicitly; the budget still applies.
+- **Negative margins exist and come first.** A vector the capacity rule pushed out of its best list (7.06% of MS MARCO at slack 1.2) has `s_home < s_second`. Copying it back into its best list is the most obviously useful copy there is.
+
+```text
+margin = s_home − s_second        (per vector, from the top-8 scores the assignment already computed)
+
+   < 0     displaced by the capacity rule: the best list was full
+   ≈ 0     on a border
+   large   deep inside its list
+
+copy the ⌊β·N⌋ smallest;  τ = the largest margin among them
+```
+
+On MS MARCO (2,200 lists, slack 1.2): β = 0.05 gives τ = −0.0026 (the whole budget goes to displaced vectors and does not even cover them), β = 0.10 gives τ = +0.0024, β = 0.15 gives τ = +0.0052. For scale: the mean cosine to the home centroid is 0.714.
+
+### 12.2 Capacity: the home assignment does not change
+
+- The home assignment runs exactly as without replication, under `⌈slack·N/nlist⌉` (4,823 on MS MARCO).
+- Copies then fill lists up to `L_max = ⌈slack·(1+β)·N/nlist⌉` (5,306 at β = 0.10). PLAN's formula, read as "the cap *including* copies".
+- So every list, even one full of home vectors, has room for `β·slack·N/nlist` copies (483), and no list exceeds `L_max`: the bound on one probe's work is kept, just 1+β higher.
+- **Why not assign homes under the larger cap?** Then the dense lists would fill up to `L_max` with home vectors and have no room for copies exactly where borders are crowded; and the home partition would differ from the unreplicated one, so a comparison would mix two effects.
+- **When the chosen list is full,** the copy goes to the vector's next-best candidate with room (its top-8 centroids minus the home list). If none has room the vector is skipped (`skipped_full`) and the budget passes to the next margin.
+- **This matters in practice.** With slack 1.2 the median list is at the home cap, so most lists have exactly 483 free slots, and displaced vectors, who come first, all want the same full lists. At β = 0.10 half of the copies of the "closest" rule (439,360 of 884,182) end up in a list that is not their closest second list, and 31,885 vectors are skipped. The manifest reports both numbers (`not_closest`, `skipped_full`).
+
+### 12.3 Which second list: closest or SOAR
+
+Candidates are the vector's top-8 centroids (already computed for the assignment) minus its home list.
+
+**Closest** takes them in score order.
+
+**SOAR** (Sun et al., *SOAR: Improved Indexing for Approximate Nearest Neighbor Search*, arXiv 2404.00774) orders them by
+
+```text
+loss(j) = ‖r′‖² + λ · ⟨r′, r̂⟩²        r = x − ĉ_home,   r̂ = r / ‖r‖,   r′ = x − ĉ_j,   λ = 1
+```
+
+Why this is the right penalty, in our terms:
+
+- The routing score of list j for a query q is `⟨q, ĉ_j⟩`, and `⟨q, x⟩ = ⟨q, ĉ_j⟩ + ⟨q, r_j⟩`. So `⟨q, r_j⟩` is how much the centroid *under-states* x for this query.
+- The home list fails to be probed for the queries with a large `⟨q, r⟩`: queries that point along r.
+- A second list whose residual r′ is parallel to r is under-stated for the *same* queries. The copy is in a list that fails exactly when the home list fails, and buys nothing.
+- A second list with r′ orthogonal to r fails for other queries. SOAR therefore pays `λ·⟨r′, r̂⟩²` (the squared length of r′ along r) on top of the plain distance `‖r′‖²`.
+
+**The adaptation to spherical routing.** The paper states the loss for Euclidean k-means centroids and maximum-inner-product queries. Here the centroids are unit vectors and the vectors are (f16-rounded) unit vectors, and three things follow:
+
+- The residuals are taken to the **unit centroid** ĉ, not to the anchor (the un-normalised mean). Lists are ranked by `⟨q, ĉ⟩`, so `x − ĉ` is the vector whose inner product with q is the routing error. The anchor is the reference of the *codes*; it plays no part in routing.
+- For unit x and ĉ, `‖x − ĉ_j‖² = 2 − 2·s(x, ĉ_j)`. The first term of the loss is the closest rule in another unit, so **λ = 0 is exactly "closest"** (tested, up to floating-point near-ties) and λ interpolates away from it.
+- Both residuals contain x's own offset from the centroid cloud, so they are strongly parallel whatever the rule: mean `|cos(r, r′)|` is 0.68 under the closest rule and 0.60 under SOAR on MS MARCO. SOAR moves the second list of about half the vectors, but it cannot make the residuals orthogonal.
+
+**Vector by vector, SOAR never picks a more parallel list than closest.** If SOAR picks j where closest picks k, then `‖r′_j‖² ≥ ‖r′_k‖²` (k is the closest) and `loss(j) ≤ loss(k)`, so `⟨r′_j, r̂⟩² ≤ ⟨r′_k, r̂⟩²`: a smaller projection over a larger norm, hence a smaller cosine. The SOAR sanity test asserts this per vector on synthetic data with unconstrained lists.
+
+**The same vectors are copied under both rules.** The margin that ranks the vectors is always the margin to the *closest* second list; the rule only decides the destination. That makes closest-vs-SOAR a comparison of one decision. (The alternative, ranking SOAR's vectors by their margin to SOAR's list, would change the copied set as well.)
+
+### 12.4 What does not change: anchors, `list_of`, tier 2
+
+- `list_of[id]` stays the **home** list. A position j of list c is a copy exactly when `list_of[ids[j]] != c`; nothing else records it.
+- **Anchors are the mean of each list's home members. Copies do not count.** PLAN left this open. The reasons for "home only":
+  - The residual tier-2 record of a vector is `x − anchor(home)`. With home-only anchors that anchor is the mean of exactly the vectors encoded against it in tier 2, as before.
+  - Nothing about the unreplicated index moves: centroids, home lists, anchors and all of tier 2 are byte-identical (tested), so the replicated index *is* the baseline plus codes, an A/B between the two isolates the copies, and replication can be added to or removed from a finished partition (`Ivf::replicate`, `build-index --reuse-partition DIR --replicate β`) for one scoring pass instead of a k-means.
+  - The cost: a copy's tier-1 residual `x − anchor(j)` is slightly longer than it would be against a mean that included the copies. Copies are at most β/(1+β) of a list and sit on its borders in every direction, so the shift would be small; and α′ absorbs the length of each code's residual anyway.
+- **Each copy has its own tier-1 code and α′**, the residual to the anchor of the list it sits in (`Codes::encode` finds a position's list from `offsets`, not from `list_of`). Tested by recomputing every code of a replicated index from the raw vectors.
+- **Tier 2 is by id: one record per vector**, whatever the number of lists that hold it.
+- Inside each list, ids stay strictly increasing (home vectors and copies merged; one sort per list after the copies are appended).
+
+### 12.5 Complexity and determinism
+
+- Margins: a parallel per-vector map over the top-8 scores that already exist (plus one dot product for the 0.2% whose home list is beyond their top-8).
+- Order: one parallel sort of N (margin, id) pairs, a strict total order.
+- Placement: serial, in that order, because each decision depends on the room left by the earlier ones. One row read and about `8 · dim` multiply-adds per copy; 0.4 to 2.7 s for 0.44 to 1.33 M copies on MS MARCO.
+- Extra memory while it runs: 8 B per vector (margin, order) and 8 B per copy, next to the 64 B per vector of top-8 scores. `build-index --estimate` includes it.
+- The result does not depend on the thread count (tested with 1, 2 and 7 threads).
+- `Ivf::replicate` on a finished index needs the top-8 scores again: one scoring pass (67 to 113 s on MS MARCO on a shared laptop, by far the largest part), then the same code. It produces exactly the lists `Ivf::build` produces with the same parameters (tested).
+
+### 12.6 Result on MS MARCO, in one paragraph
+
+Full tables: README, "T2: boundary replication". On the B5 default partition (2,200 lists, slack 1.2), dev queries, k′ = 2,000: the unreplicated index reaches recall@50 0.95 at nprobe 220 (891,714 codes). With β = 0.05 / 0.10 / 0.15 the SOAR variant reaches it at nprobe 212 / 200 / 192, scanning 904,192 / 895,127 / 899,951 codes: **fewer probes, the same work** (the closest rule: 1.4 to 3.1% more work). At recall 0.85 to 0.90 SOAR at β ≥ 0.10 saves 4 to 7% of the codes. Routing recall at equal nprobe rises by 0.1 to 1.7 points. At β = 1, outside PLAN's memory cap, SOAR saves 15% at the 0.95 line and the closest rule costs 3%. The reason (`scripts/t2_oracle.py`): a true neighbour is missed at nearly the same rate whatever its vector's margin, so the smallest margins are only about 1.8× better copies than average, and an average copy is worth one more code of probing.
+
+### 12.7 The exact-rows path
+
+`Ivf::search` (f32 rows inside lists, the B1 reference) would push a replicated vector twice. Its two exact scores are the same bits, so there is nothing to compare: a copy is skipped when its home list is probed too (one `list_of` lookup per copy and a `probed` flag per list). With `nprobe = nlist` the result is still bit-identical to flat search, heavy ties included (tested). The coded path cannot afford a random `list_of` read per accepted candidate and dedups by sorting instead ([search.md](search.md) §7).
+
+### 12.8 Tests
+
+| test | what it pins down |
+|---|---|
+| `replication_stores_each_vector_in_one_or_two_lists_within_budget_and_capacity` | every vector in 1..=2 lists, once at home; copies ≤ ⌊β·N⌋ and the budget is accounted for (copied + skipped); home lists ≤ the home cap, lists ≤ `L_max` (caps written out by hand); centroids, anchors, `list_of` bit-identical to the unreplicated build; rows travel with positions; a copy is within the vector's top-8 lists |
+| `copies_are_the_smallest_margins` | with unconstrained lists the copied set is exactly the ⌊β·N⌋ smallest margins, τ is the largest of them, closest = the best non-home centroid; an explicit τ stops earlier |
+| `a_vector_pushed_out_of_its_best_list_is_copied_back_first` | displaced vectors (negative margin) are served before border vectors |
+| `soar_picks_second_lists_with_less_parallel_residuals` | same vectors copied under both rules; per vector SOAR's `\|cos(r, r′)\|` ≤ closest's; lower on average; SOAR's lists score lower (the price); λ = 0 is the closest rule |
+| `exhaustive_probe_with_replication_is_bit_identical_to_flat` | the exact-rows path with copies, random and heavily tied data; no id twice at partial probes |
+| `replication_only_adds_to_what_a_probe_finds` | per query and nprobe, recall ≥ the unreplicated index (same probes, supersets) |
+| `replicate_on_a_finished_partition_equals_building_with_replication` | `Ivf::replicate` = `Ivf::build` with replication; switching the rule and removing the copies start from the home partition |
+| `replication_is_deterministic_across_threads`, `bad_replication_parameters_are_clear_errors`, `build_memory_estimate_with_replication` | as named |
+
+### 12.9 Questions an interviewer might ask
+
+**Why would storing a vector twice help recall?**
+Routing recall is the share of true neighbours whose list is probed. A neighbour stored in two lists is reachable when either is probed. The gain of one copy is the probability that the second list is probed and the home list is not.
+
+**Why not just probe more lists?**
+That is the right baseline, and the honest answer on this data is: within the budget PLAN allows, replication is about as good as probing more lists, not clearly better. A copy costs one code in every query that probes its list, like a longer list does. On MS MARCO the gain of a copy is nearly the same for every vector (missing a neighbour at nprobe 64 happens to 16% of border vectors and 4% of the deepest ones; the gain of a copy is 7% against 1.4%), so "copy the smallest margins" picks copies only about 1.8× better than average, and the average copy is worth about what doubling the probes is worth for that vector. Capacity then sends half the copies to a worse list. The measured result is in the README; the diagnostic is `scripts/t2_oracle.py`.
+
+**Where does replication pay, then?**
+When the second copy is cheap relative to the probes it saves: at β = 1 (every vector twice, SOAR's setting), where SOAR's choice of list is worth clearly more than the closest one; in indexes whose lists are not capacity-bound; and where probes are expensive in themselves (a disk read or a network hop per list, as in SPANN or DiskANN-style systems). Here a probe is a sequential scan of in-memory codes, so only codes count.
+
+**Why R = 2 and not more?**
+Each further copy is in a worse list (lower probability of being probed when the others are not) at the same price. PLAN fixes R = 2; the format's `max_lists` field and the loader's two bitmaps are where a larger R would start.
+
+**What is the SOAR loss, and what does λ do?**
+`‖r′‖² + λ·⟨r′, r̂⟩²`: distance to the second centroid plus a penalty on the component of the second residual along the first. λ = 0 is the closest list; larger λ trades distance for orthogonality. The paper's and our default is 1.
+
+**How did you adapt SOAR to cosine routing?**
+Residuals to the unit centroids (the vectors that routing compares the query with), not to the anchors. For unit vectors the first term is the closest rule, so the adaptation degrades gracefully to it.
+
+**Why do displaced vectors come first?**
+Their margin is negative: their best list is not their home list. That is the largest routing error a single copy can remove. It also means that at β = 0.05 the whole budget goes to undoing the balance constraint for the worst-placed 5% of the vectors, which B5's slack sweep already showed is worth little.
+
+**Why are copies not counted in the anchor?**
+See 12.4: so that tier 2 and the home codes are untouched and replication is purely additive. The loss is a slightly longer residual for the copies.
+
+**How does the capacity bound survive replication?**
+The home cap is unchanged and copies are admitted only while a list is below `⌈slack·(1+β)·N/nlist⌉`. A probe therefore scans at most 1+β times what it could scan before, whatever the data; on MS MARCO codes p99/p50 at fixed nprobe stays where it was.
+
+**What does a copy cost in memory?**
+One tier-1 code, one α′, one id: 38 B. Hot memory per vector goes from 38.1 B to 38.1·(1+β): 41.9 B at β = 0.10, 43.8 B at β = 0.15, inside PLAN's 45 B cap. Tier 2 and `list_of` do not grow.
+
+**How is the query side kept correct?**
+A vector can now be among the candidates twice. The scan keeps more candidates, the rerank stage sorts them by id, keeps the best estimate of each and reranks at most k′ distinct ones. With every list probed and an exact rerank the result is flat search, bit for bit (tested on built and on loaded indexes). Details in [search.md](search.md) §7.

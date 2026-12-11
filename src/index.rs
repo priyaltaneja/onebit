@@ -52,7 +52,9 @@
 
 use crate::buf::{Buf, MapError, Pod};
 use crate::io::{self as vio, Matrix};
-use crate::ivf::{BuildStats, Ivf, IvfParams, partition_fingerprint};
+use crate::ivf::{
+    BuildStats, Ivf, IvfParams, MAX_LISTS, Replication, ReplicationInfo, SecondList, partition_fingerprint,
+};
 use crate::kernel::{self, Kernel};
 use crate::quant::{self, Encoder, QueryMode, Reference, Rotation};
 use crate::search::{CodeParams, Codes, Tier1Scan, Tier2Kind};
@@ -66,8 +68,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Version of the directory layout and of the array header.
-pub const FORMAT_VERSION: u32 = 1;
+/// Version of the directory layout and of the array header that [`save`]
+/// writes.
+///
+/// - **1** (B5): exactly one code per vector (`total_codes == n`).
+/// - **2** (T2): boundary replication. `total_codes` may exceed `n`; the
+///   manifest gains a `replication` object (null without it). The array
+///   files and their header layout are unchanged, so a version-1 index is a
+///   valid version-2 index without replication and [`load`] reads both.
+pub const FORMAT_VERSION: u32 = 2;
+/// Oldest version [`load`] still reads.
+pub const MIN_FORMAT_VERSION: u32 = 1;
 /// Size of the header at the start of every array file. Also the alignment
 /// of the values: a mapping is page-aligned and the values start here.
 pub const HEADER_BYTES: usize = 64;
@@ -190,7 +201,7 @@ impl std::fmt::Display for IndexError {
             IndexError::Io { path, source } => write!(f, "{}: {source}", path.display()),
             IndexError::Manifest(why) => write!(f, "{MANIFEST}: {why}"),
             IndexError::Version { found } => {
-                write!(f, "index format version {found} is not supported (this build reads version {FORMAT_VERSION})")
+                write!(f, "index format version {found} is not supported (this build reads versions {MIN_FORMAT_VERSION} to {FORMAT_VERSION})")
             }
             IndexError::Size { file, expected, found } => {
                 write!(f, "{file}: file is {found} bytes, expected {expected} (truncated or not this index's file)")
@@ -311,7 +322,7 @@ impl Header {
         if h[0..8] != MAGIC {
             return Err(bad("wrong magic bytes (not a onebit array file)".to_string()));
         }
-        if u32_at(8) != FORMAT_VERSION {
+        if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&u32_at(8)) {
             return Err(IndexError::Version { found: u32_at(8) as u64 });
         }
         let tag = u32_at(12);
@@ -443,6 +454,68 @@ fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
+/// The manifest's `replication` object (docs/engine/index_format.md).
+fn replication_json(r: &ReplicationInfo) -> Value {
+    json!({
+        "max_lists": MAX_LISTS,
+        "beta": r.params.beta,
+        "second_list": r.params.second.name(),
+        "soar_lambda": match r.params.second {
+            SecondList::Soar { lambda } => json!(lambda),
+            SecondList::Closest => Value::Null,
+        },
+        "tau_requested": r.params.tau,
+        "budget": r.budget,
+        "copies": r.copies,
+        "tau": r.tau,
+        "skipped_full": r.skipped_full,
+        "not_closest": r.not_closest,
+        "mean_abs_cos": r.mean_abs_cos,
+        "home_capacity": r.home_capacity,
+        "capacity": r.capacity,
+        "anchors": "home members only",
+        "score_secs": secs(r.score_time),
+        "select_secs": secs(r.select_time),
+    })
+}
+
+/// Parse the manifest's `replication` object. `copies` is what the shape
+/// says (`total_codes − n`) and must agree with the object.
+fn replication_from(v: &Value, copies: usize) -> Result<Option<ReplicationInfo>, IndexError> {
+    let bad = |why: String| IndexError::Manifest(format!("replication: {why}"));
+    if v.is_null() {
+        return if copies == 0 { Ok(None) } else { Err(bad(format!("{copies} codes beyond one per vector, but no 'replication' object"))) };
+    }
+    if v["max_lists"].as_u64() != Some(MAX_LISTS as u64) {
+        return Err(bad(format!("max_lists must be {MAX_LISTS}")));
+    }
+    if v["copies"].as_u64() != Some(copies as u64) {
+        return Err(bad(format!("'copies' is {}, but total_codes - n is {copies}", v["copies"])));
+    }
+    let beta = v["beta"].as_f64().ok_or_else(|| bad("missing 'beta'".into()))?;
+    let second = match (v["second_list"].as_str(), v["soar_lambda"].as_f64()) {
+        (Some("closest"), _) => SecondList::Closest,
+        (Some("soar"), Some(lambda)) => SecondList::Soar { lambda: lambda as f32 },
+        _ => return Err(bad("second_list must be \"closest\", or \"soar\" with a soar_lambda".into())),
+    };
+    let params = Replication { beta, second, tau: v["tau_requested"].as_f64().map(|t| t as f32) };
+    params.validate().map_err(|e| IndexError::Manifest(e.to_string()))?;
+    let count = |key: &str| v[key].as_u64().unwrap_or(0) as usize;
+    Ok(Some(ReplicationInfo {
+        params,
+        budget: count("budget"),
+        copies,
+        tau: v["tau"].as_f64().map(|t| t as f32),
+        skipped_full: count("skipped_full"),
+        not_closest: count("not_closest"),
+        mean_abs_cos: v["mean_abs_cos"].as_f64().unwrap_or(0.0),
+        home_capacity: count("home_capacity"),
+        capacity: count("capacity"),
+        score_time: duration_field(&v["score_secs"]),
+        select_time: duration_field(&v["select_secs"]),
+    }))
+}
+
 fn stats_json(s: &BuildStats) -> Value {
     json!({
         "capacity": s.capacity,
@@ -531,6 +604,7 @@ pub fn save(ivf: &Ivf, dir: impl AsRef<Path>, provenance: &Provenance) -> Result
             Some(kind) => json!({"kind": tier2_kind_name(kind), "bits": params.tier2_bits, "record_bytes": codes.tier2_bytes}),
             None => Value::Null,
         },
+        "replication": ivf.replication.as_ref().map_or(Value::Null, replication_json),
         "fingerprint": format!("{:016x}", ivf.fingerprint),
         "build": stats_json(&ivf.stats),
         "build_env": provenance.extra,
@@ -782,19 +856,8 @@ fn duration_field(v: &Value) -> Duration {
 /// field is absent.
 fn stats_from(manifest: &Value, n: usize, offsets: &[usize]) -> BuildStats {
     let b = &manifest["build"];
-    let nlist = offsets.len() - 1;
-    let mut sizes: Vec<usize> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
-    sizes.sort_unstable();
-    let mean_list = n as f64 / nlist as f64;
     BuildStats {
-        n,
-        nlist,
         capacity: b["capacity"].as_u64().unwrap_or(0) as usize,
-        min_list: sizes[0],
-        median_list: sizes[nlist / 2],
-        max_list: sizes[nlist - 1],
-        mean_list,
-        max_over_mean: sizes[nlist - 1] as f64 / mean_list,
         pct_not_top1: b["pct_not_top1"].as_f64().unwrap_or(0.0),
         pct_beyond_top_m: b["pct_beyond_top_m"].as_f64().unwrap_or(0.0),
         objective: b["objective"].as_array().into_iter().flatten().filter_map(|v| v.as_f64()).map(|v| v as f32).collect(),
@@ -805,6 +868,8 @@ fn stats_from(manifest: &Value, n: usize, offsets: &[usize]) -> BuildStats {
         fallback_time: duration_field(&b["fallback_secs"]),
         pack_time: duration_field(&b["pack_secs"]),
         encode_time: duration_field(&b["encode_secs"]),
+        // Sizes and copies from the lists themselves.
+        ..BuildStats::of_lists(n, offsets)
     }
 }
 
@@ -822,7 +887,7 @@ pub fn load(dir: impl AsRef<Path>, opts: &LoadOptions) -> Result<Loaded, IndexEr
         return Err(IndexError::Manifest("not a onebit index manifest ('format' is not \"onebit-index\")".into()));
     }
     let version = manifest["version"].as_u64().ok_or_else(|| IndexError::Manifest("missing 'version'".into()))?;
-    if version != FORMAT_VERSION as u64 {
+    if !(MIN_FORMAT_VERSION as u64..=FORMAT_VERSION as u64).contains(&version) {
         return Err(IndexError::Version { found: version });
     }
     if manifest["byte_order"].as_str() != Some("little") {
@@ -834,11 +899,16 @@ pub fn load(dir: impl AsRef<Path>, opts: &LoadOptions) -> Result<Loaded, IndexEr
     if nlist == 0 || n == 0 || n > u32::MAX as usize || nlist > u32::MAX as usize {
         return bad(format!("impossible shape: n = {n}, nlist = {nlist}"));
     }
-    if total != n {
-        // Boundary replication (T2) will store a vector in two lists; this
-        // version of the format has exactly one code per vector.
-        return bad(format!("total_codes ({total}) must equal n ({n}) in format version {FORMAT_VERSION}"));
+    // Version 1 has exactly one code per vector. Version 2 (boundary
+    // replication) stores up to MAX_LISTS codes per vector, and says so in
+    // its `replication` object.
+    if total < n || total > n.saturating_mul(MAX_LISTS) {
+        return bad(format!("total_codes ({total}) must be between n ({n}) and {MAX_LISTS} x n"));
     }
+    if version == 1 && total != n {
+        return bad(format!("total_codes ({total}) must equal n ({n}) in format version 1"));
+    }
+    let replication = if version == 1 { None } else { replication_from(&manifest["replication"], total - n)? };
     let encoder_name =
         manifest["encoder"].as_str().ok_or_else(|| IndexError::Manifest("missing 'encoder'".into()))?;
     let Some(encoder) = Encoder::from_name(encoder_name) else {
@@ -968,24 +1038,40 @@ pub fn load(dir: impl AsRef<Path>, opts: &LoadOptions) -> Result<Loaded, IndexEr
 
     // ---- 6. Consistency of the partition (full verification). --------------
     if opts.verify == Verify::Full {
-        // Every id in range and present exactly once; `list_of` its inverse.
-        let mut seen = vec![0u64; n.div_ceil(64)];
+        // Every id in range; present exactly once in its home list
+        // (`list_of`), and at most once more, as a copy in another list.
+        // Two bitmaps: "home seen" and "copy seen".
+        let mut home_seen = vec![0u64; n.div_ceil(64)];
+        let mut copy_seen = vec![0u64; n.div_ceil(64)];
+        let mut copies = 0usize;
         for list in 0..nlist {
             for &id in &ids[offsets[list]..offsets[list + 1]] {
                 let i = id as usize;
                 if i >= n {
                     return Err(invalid(format!("list {list} holds id {id}, but the index has only {n} vectors")));
                 }
+                let is_home = list_of[i] as usize == list;
+                let seen = if is_home { &mut home_seen } else { &mut copy_seen };
                 if seen[i / 64] >> (i % 64) & 1 == 1 {
-                    return Err(invalid(format!("id {id} is stored twice")));
+                    return Err(invalid(if is_home {
+                        format!("id {id} is stored twice in its home list {list}")
+                    } else {
+                        format!("id {id} has more than one copy outside its home list {}", list_of[i])
+                    }));
                 }
                 seen[i / 64] |= 1 << (i % 64);
-                if list_of[i] as usize != list {
-                    return Err(invalid(format!("id {id} is in list {list}, but list_of says {}", list_of[i])));
+                if !is_home {
+                    if replication.is_none() {
+                        return Err(invalid(format!("id {id} is in list {list}, but list_of says {}", list_of[i])));
+                    }
+                    copies += 1;
                 }
             }
         }
-        // `total == n` distinct ids below n: every id is present.
+        // `total − copies` distinct home entries below n must be all n ids.
+        if total - copies != n {
+            return Err(invalid(format!("{} vectors are missing from their home lists", n - (total - copies).min(n))));
+        }
         if let Some(j) = scale.iter().position(|a| !a.is_finite()) {
             return Err(invalid(format!("the tier-1 scale at list position {j} is not finite")));
         }
@@ -1031,6 +1117,7 @@ pub fn load(dir: impl AsRef<Path>, opts: &LoadOptions) -> Result<Loaded, IndexEr
         anchors: Matrix::new(dim, anchors),
         codes: Some(codes),
         fingerprint,
+        replication,
         stats,
     };
     Ok(Loaded { ivf, manifest, mapped_bytes, copied_bytes, elapsed: t.elapsed() })
@@ -1505,7 +1592,7 @@ mod tests {
                 m["arrays"].as_object_mut().unwrap().remove("list_of");
             }),
             ("an unknown encoder", |m| m["encoder"] = json!("nope")),
-            ("a newer format", |m| m["version"] = json!(2)),
+            ("a newer format", |m| m["version"] = json!(3)),
             ("another format", |m| m["format"] = json!("something-else")),
             ("a path outside the directory", |m| m["arrays"]["ids"]["file"] = json!("../ids.u32")),
         ];
@@ -1627,5 +1714,200 @@ mod tests {
             }
         }));
         assert!(outcome.is_err(), "an id of 4 billion must be caught by a bounds check");
+    }
+
+    // --- T2: boundary replication, format version 2 --------------------------
+
+    fn replicated_params(second: SecondList) -> IvfParams {
+        IvfParams { replication: Some(Replication::new(0.15, second)), ..params(six_bit()) }
+    }
+
+    #[test]
+    fn a_replicated_index_round_trips() {
+        let base = clustered(1500, 1);
+        let queries = clustered(40, 2);
+        for second in [SecondList::Closest, SecondList::Soar { lambda: 1.0 }] {
+            let tmp = TempDir::new("index-replicated");
+            let dir = tmp.join("index");
+            let p = replicated_params(second);
+            let built = Ivf::build(&base, &p).unwrap();
+            let copies = built.copies();
+            assert!(copies > 0 && copies <= 225);
+            save_to(&dir, &built, &p);
+
+            // The manifest says what was done.
+            let m: Value = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST)).unwrap()).unwrap();
+            assert_eq!((m["version"].as_u64(), m["n"].as_u64(), m["total_codes"].as_u64()), (Some(2), Some(1500), Some(1500 + copies as u64)));
+            let r = &m["replication"];
+            assert_eq!((r["max_lists"].as_u64(), r["beta"].as_f64(), r["budget"].as_u64(), r["copies"].as_u64()), (Some(2), Some(0.15), Some(225), Some(copies as u64)));
+            assert_eq!(r["second_list"], second.name());
+            assert_eq!(r["soar_lambda"].as_f64(), if second == SecondList::Closest { None } else { Some(1.0) });
+            assert!(r["tau"].as_f64().is_some() && r["tau_requested"].is_null());
+            assert_eq!((r["home_capacity"].as_u64(), r["capacity"].as_u64()), (Some(150), Some(173))); // 1.2·125, ceil(1.2·1.15·125)
+            assert_eq!(m["build"]["capacity"], 173);
+            assert_eq!(m["arrays"]["ids"]["count"], 1500 + copies);
+            assert_eq!(m["arrays"]["alpha"]["count"], 1500 + copies);
+            assert_eq!(m["arrays"]["list_of"]["count"], 1500);
+            assert_eq!(m["arrays"]["tier2"]["count"], 1500 * 52);
+
+            for opts in [full(), shape_only()] {
+                let loaded = load(&dir, &opts).unwrap().ivf;
+                let (a, b) = (built.codes.as_ref().unwrap(), loaded.codes.as_ref().unwrap());
+                assert_eq!((loaded.n(), loaded.copies(), loaded.fingerprint), (1500, copies, built.fingerprint));
+                assert_eq!((&loaded.offsets, &loaded.ids, &loaded.list_of), (&built.offsets, &built.ids, &built.list_of));
+                assert_eq!((&b.tier1, &b.scale, &b.tier2, &b.block_offsets), (&a.tier1, &a.scale, &a.tier2, &a.block_offsets));
+                // What replication did survives, except its timings (seconds
+                // as f64 in JSON).
+                let (want, got) = (built.replication.as_ref().unwrap(), loaded.replication.as_ref().unwrap());
+                assert_eq!(got.params, want.params);
+                assert_eq!(
+                    (got.budget, got.copies, got.tau, got.skipped_full, got.not_closest, got.home_capacity, got.capacity),
+                    (want.budget, want.copies, want.tau, want.skipped_full, want.not_closest, want.home_capacity, want.capacity)
+                );
+                assert!((got.mean_abs_cos - want.mean_abs_cos).abs() < 1e-12);
+                assert_eq!((loaded.stats.copies, loaded.stats.capacity, loaded.stats.max_list), (copies, 173, built.stats.max_list));
+
+                // Same answers, bit for bit; the dedup-correctness check
+                // (everything probed, exact rerank = flat search) included.
+                let (want, got) = (Searcher::of(&built), Searcher::of(&loaded));
+                assert_eq!(got.widen(), want.widen());
+                let (mut s_want, mut s_got) = (Scratch::new(&want), Scratch::new(&got));
+                let exact = Rerank::Exact(&base);
+                for params in [
+                    SearchParams::new(Budget::Fixed(3), 200, 50),
+                    SearchParams { rerank: exact, ..SearchParams::new(Budget::Fixed(12), 1500, 50) },
+                    SearchParams { rerank: Rerank::None, ..SearchParams::new(Budget::Fixed(5), 100, 20) },
+                ] {
+                    for qi in 0..queries.len() {
+                        let q = queries.row(qi);
+                        let w = bits(want.search(q, &params, &mut s_want));
+                        assert_eq!(bits(got.search(q, &params, &mut s_got)), w, "{second:?}, query {qi}");
+                        assert_eq!(s_got.stats.duplicate_candidates, s_want.stats.duplicate_candidates);
+                        if matches!(params.rerank, Rerank::Exact(_)) {
+                            assert_eq!(w, bits(&crate::flat::search(&base, q, 50)));
+                            assert_eq!(s_got.stats.duplicate_candidates as usize, copies);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rewrite a saved index as format version 1 would have written it: the
+    /// manifest without `replication` and with `version` 1, and version 1 in
+    /// every array header. (Version 2 changed nothing else.)
+    fn downgrade_to_v1(dir: &Path) {
+        edit_manifest(dir, |m| {
+            m["version"] = json!(1);
+            m.as_object_mut().unwrap().remove("replication");
+        });
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let mut bytes = std::fs::read(&path).unwrap();
+            if bytes.len() >= HEADER_BYTES && bytes[0..8] == MAGIC {
+                assert_eq!(bytes[8..12], 2u32.to_le_bytes());
+                bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+                std::fs::write(&path, bytes).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_1_index_still_loads() {
+        let (_tmp, dir, built) = saved("index-v1");
+        let queries = clustered(20, 2);
+        downgrade_to_v1(&dir);
+        for opts in [full(), shape_only()] {
+            let loaded = load(&dir, &opts).unwrap();
+            assert_eq!(loaded.manifest["version"], 1);
+            let ivf = &loaded.ivf;
+            assert_eq!((ivf.fingerprint, ivf.copies(), ivf.n()), (built.fingerprint, 0, 1500));
+            assert!(ivf.replication.is_none());
+            assert_eq!(ivf.ids, built.ids);
+            let (want, got) = (Searcher::of(&built), Searcher::of(ivf));
+            let (mut s_want, mut s_got) = (Scratch::new(&want), Scratch::new(&got));
+            let params = SearchParams::new(Budget::Fixed(4), 200, 50);
+            for qi in 0..queries.len() {
+                let w = bits(want.search(queries.row(qi), &params, &mut s_want));
+                assert_eq!(bits(got.search(queries.row(qi), &params, &mut s_got)), w);
+            }
+        }
+        // Mixed versions inside one index are fine too (a header only has to
+        // be a version this build reads); a version from the future is not.
+        edit_manifest(&dir, |m| m["version"] = json!(2));
+        assert!(load(&dir, &full()).is_ok(), "a v2 manifest without 'replication' means no replication");
+        edit_manifest(&dir, |m| m["version"] = json!(0));
+        assert!(matches!(load_err(&dir, &full()), IndexError::Version { found: 0 }));
+    }
+
+    #[test]
+    fn replication_that_disagrees_with_the_arrays_is_refused() {
+        let base = clustered(1500, 1);
+        let p = replicated_params(SecondList::Closest);
+        let built = Ivf::build(&base, &p).unwrap();
+        let fresh = |tag: &str| {
+            let tmp = TempDir::new(tag);
+            let dir = tmp.join("index");
+            save_to(&dir, &built, &p);
+            (tmp, dir)
+        };
+        type Edit = fn(&mut Value);
+        let cases: [(&str, Edit); 7] = [
+            ("copies without a replication object", |m| m["replication"] = Value::Null),
+            ("another copy count", |m| m["replication"]["copies"] = json!(1)),
+            ("three lists per vector", |m| m["replication"]["max_lists"] = json!(3)),
+            ("an unknown rule", |m| m["replication"]["second_list"] = json!("nearest")),
+            ("soar without lambda", |m| m["replication"]["second_list"] = json!("soar")),
+            ("a beta out of range", |m| m["replication"]["beta"] = json!(1.5)),
+            ("version 1 with copies", |m| m["version"] = json!(1)),
+        ];
+        for (what, edit) in cases {
+            let (_tmp, dir) = fresh("index-bad-replication");
+            edit_manifest(&dir, edit);
+            for opts in [full(), shape_only()] {
+                let err = load_err(&dir, &opts);
+                assert!(matches!(err, IndexError::Manifest(_)), "{what}: {err}");
+            }
+        }
+
+        let u32s = |v: &[u32]| le_bytes(v, u32::to_le_bytes);
+        // A copy turned into a second *copy* of another replicated vector:
+        // that vector is now in three lists.
+        let (_tmp, dir) = fresh("index-three-lists");
+        let position_of_copy = |skip: usize| {
+            let mut found = Vec::new();
+            for list in 0..built.nlist {
+                for j in built.offsets[list]..built.offsets[list + 1] {
+                    if built.list_of[built.ids[j] as usize] as usize != list {
+                        found.push((j, list));
+                    }
+                }
+            }
+            found[skip]
+        };
+        let (first, first_list) = position_of_copy(0);
+        // A copy of another vector, in a list that is neither the first
+        // vector's home list nor the one its copy is in.
+        let (other, _) = (0..built.copies())
+            .map(position_of_copy)
+            .find(|&(j, list)| {
+                let id = built.ids[first] as usize;
+                built.ids[j] != built.ids[first] && list != first_list && list != built.list_of[id] as usize
+            })
+            .expect("the fixture has copies in several lists");
+        let mut ids = built.ids.to_vec();
+        ids[other] = ids[first];
+        replace_array(&dir, "ids", Dtype::U32, &u32s(&ids));
+        let err = load_err(&dir, &full());
+        assert!(matches!(&err, IndexError::Invalid(why) if why.contains("more than one copy")), "{err}");
+
+        // A home entry overwritten by a copy's id: a vector is missing from
+        // its home list (and another one is there in three places).
+        let (_tmp, dir) = fresh("index-missing-home");
+        let home = (0..ids.len()).find(|&j| built.ids[j] != built.ids[first] && j != first).unwrap();
+        let mut ids = built.ids.to_vec();
+        ids[home] = ids[first];
+        replace_array(&dir, "ids", Dtype::U32, &u32s(&ids));
+        assert!(matches!(load_err(&dir, &full()), IndexError::Invalid(_)));
     }
 }

@@ -27,8 +27,19 @@
 //! 4. [`group_by_list`]         counting sort of ids into CSR lists.
 //! 5. [`list_means`]            per-list mean of the members (parallel).
 //! 6. [`train_centroids`]       balanced spherical k-means = loop over 2–5.
-//! 7. [`Ivf::build`]            train, assign all N, pack (ids, anchors, and
-//!    optionally rows and codes) in list order.
+//! 7. [`plan_copies`]           boundary replication (T2): which vectors get a
+//!    second list, and which list (serial, after the home assignment).
+//! 8. [`Ivf::build`]            train, assign all N, replicate, pack (ids,
+//!    anchors, and optionally rows and codes) in list order.
+//!
+//! **Boundary replication (T2, PLAN §2.3 item 4).** A vector near the border
+//! of two lists is found only when its own ("home") list is probed. With
+//! [`IvfParams::replication`] the `β·N` vectors with the smallest margin
+//! `s(x, ĉ_home) − s(x, ĉ_second)` are stored a second time, in a second
+//! list, so either probe finds them. The section "7. Boundary replication"
+//! below has the rule, the two ways of choosing the second list
+//! ([`SecondList`]) and what stays untouched (the home partition, the
+//! anchors and tier 2).
 //!
 //! **Determinism.** For a fixed seed the index is byte-identical whatever the
 //! thread count. Every parallel step is a pure per-item map (each output slot
@@ -152,6 +163,9 @@ pub struct IvfParams {
     /// Also compute tier-1 codes and tier-2 records at build time (B2).
     /// `None` builds the partition only.
     pub codes: Option<CodeParams>,
+    /// Boundary replication (T2): store the vectors nearest a list border in
+    /// a second list as well. `None` = every vector in exactly one list.
+    pub replication: Option<Replication>,
 }
 
 impl IvfParams {
@@ -167,8 +181,95 @@ impl IvfParams {
             seed: 0,
             store_rows: true,
             codes: None,
+            replication: None,
         }
     }
+}
+
+/// Most lists one vector can be stored in (PLAN §2.3 item 4: "R = 2"): its
+/// home list and at most one copy.
+pub const MAX_LISTS: usize = 2;
+
+/// How the second list of a replicated vector is chosen among its
+/// [`TOP_M`] best centroids (the home list excluded).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SecondList {
+    /// The best-scoring centroid that is not the home list.
+    Closest,
+    /// SOAR (Sun et al., arXiv 2404.00774), adapted to unit centroids: the
+    /// list `j` minimising `‖r′‖² + λ·⟨r′, r̂⟩²` with `r = x − ĉ_home`,
+    /// `r̂ = r/‖r‖` and `r′ = x − ĉ_j`. The second term penalises a second
+    /// residual parallel to the first one; `λ = 0` is [`SecondList::Closest`]
+    /// (for unit `x`, `‖x − ĉ_j‖² = 2 − 2·s(x, ĉ_j)`). The paper's default
+    /// and ours is `λ = 1`.
+    Soar { lambda: f32 },
+}
+
+impl SecondList {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SecondList::Closest => "closest",
+            SecondList::Soar { .. } => "soar",
+        }
+    }
+}
+
+/// Parameters of boundary replication ([`IvfParams::replication`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Replication {
+    /// Global budget: at most `floor(β · N)` copies. `0 < β ≤ 1` (PLAN caps
+    /// the designs it considers at 0.15; the code does not).
+    pub beta: f64,
+    /// Which list receives the copy.
+    pub second: SecondList,
+    /// Optional explicit margin threshold: only vectors with
+    /// `s_home − s_second ≤ τ` are copied (still at most `β·N` of them).
+    /// `None` (the default use) lets the budget decide: the build copies the
+    /// `β·N` smallest margins and *reports* the τ that corresponds to.
+    pub tau: Option<f32>,
+}
+
+impl Replication {
+    /// Budget-driven replication: the `β·N` smallest margins.
+    pub fn new(beta: f64, second: SecondList) -> Self {
+        Self { beta, second, tau: None }
+    }
+}
+
+/// What a replicated build did ([`Ivf::replication`]); persisted in the
+/// index manifest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplicationInfo {
+    pub params: Replication,
+    /// `floor(β · N)`.
+    pub budget: usize,
+    /// Copies stored: `Ivf::ids.len() − N`. Below the budget when lists
+    /// filled up, when `τ` was given, or when vectors ran out.
+    pub copies: usize,
+    /// The margin `s_home − s_second` of the last vector copied: the τ of
+    /// "copy x when s(x, ĉ_second) ≥ s(x, ĉ_home) − τ" that this build
+    /// realised. `None` when no copy was made.
+    pub tau: Option<f32>,
+    /// Vectors inside the budget that were not copied because every one of
+    /// their candidate lists was already at `capacity`.
+    pub skipped_full: usize,
+    /// Copies whose list is not the vector's closest second list (SOAR chose
+    /// another one, or the closest one was full).
+    pub not_closest: usize,
+    /// Mean over the copies of `|cos(r, r′)|`, `r = x − ĉ_home`,
+    /// `r′ = x − ĉ_copy`: how parallel the two residuals are. The quantity
+    /// SOAR lowers.
+    pub mean_abs_cos: f64,
+    /// Cap of the home assignment: `ceil(slack · N / nlist)`.
+    pub home_capacity: usize,
+    /// Cap of a list including copies: `ceil(slack · (1 + β) · N / nlist)`.
+    pub capacity: usize,
+    /// Time to score the top-[`TOP_M`] centroids again when replication is
+    /// added to an existing partition ([`Ivf::replicate`]); zero inside
+    /// [`Ivf::build`], which reuses the scores of the assignment.
+    pub score_time: Duration,
+    /// Time to rank the margins and place the copies.
+    pub select_time: Duration,
 }
 
 /// Reasons a build is refused. Returned rather than panicking so a caller
@@ -189,6 +290,8 @@ pub enum IvfError {
     /// row has no meaningful score against any centroid, so it is refused up
     /// front instead of being silently filed in list 0.
     NonFiniteRow { row: usize },
+    /// A replication parameter is out of range.
+    BadReplication(String),
 }
 
 impl fmt::Display for IvfError {
@@ -205,6 +308,7 @@ impl fmt::Display for IvfError {
             IvfError::NonFiniteRow { row } => {
                 write!(f, "base row {row} contains a non-finite value (NaN or infinity)")
             }
+            IvfError::BadReplication(why) => write!(f, "replication: {why}"),
         }
     }
 }
@@ -213,9 +317,10 @@ impl std::error::Error for IvfError {}
 
 /// `L_max = ceil(slack · n / nlist)`, clamped to `n`.
 ///
-/// PLAN §2.3 has a factor `(1 + β)` for the replication budget; β = 0 until
-/// boundary replication (T2) exists. Infinite slack gives `n`, i.e. "a list
-/// may hold everything", which is the unconstrained case.
+/// This is the cap of the *home* assignment. PLAN §2.3's cap with copies,
+/// `ceil(slack · (1 + β) · n / nlist)`, is this function called with
+/// `slack · (1 + β)` ([`replicated_capacity`]). Infinite slack gives `n`,
+/// i.e. "a list may hold everything", which is the unconstrained case.
 ///
 /// For any `slack ≥ 1`, `nlist · L_max ≥ n`, so a feasible assignment exists.
 pub fn list_capacity(n: usize, nlist: usize, slack: f64) -> usize {
@@ -234,6 +339,12 @@ pub fn list_capacity(n: usize, nlist: usize, slack: f64) -> usize {
     // Never below ceil(n / nlist), the smallest cap that can hold all n
     // points. Integer arithmetic, so feasibility does not rest on the float.
     cap.max(n.div_ceil(nlist))
+}
+
+/// `L_max` of a list including its copies: `ceil(slack · (1 + β) · n / nlist)`,
+/// clamped to `n` (a list holds a vector at most once).
+pub fn replicated_capacity(n: usize, nlist: usize, slack: f64, beta: f64) -> usize {
+    list_capacity(n, nlist, slack * (1.0 + beta))
 }
 
 /// Anonymous (heap) memory [`Ivf::build`] holds at each phase, in bytes,
@@ -282,7 +393,6 @@ pub fn estimate_build_memory(n: usize, dim: usize, p: &IvfParams) -> BuildMemory
     let sample = (p.train_sample_per_list as u64).saturating_mul(nlist).min(p.max_train as u64).min(n).max(nlist.min(n));
     // Centroids, anchors, per-list means: a few `nlist × dim` f32 matrices.
     let routing = 3 * nlist * dim * 4;
-    let rows = if p.store_rows { n * dim * 4 } else { 0 };
     let (code_bytes, tier2_bytes) = match &p.codes {
         Some(c) => {
             let tier2 = if c.tier2.is_some() { (dim * c.tier2_bits as u64).div_ceil(8) + 4 } else { 0 };
@@ -290,13 +400,21 @@ pub fn estimate_build_memory(n: usize, dim: usize, p: &IvfParams) -> BuildMemory
         }
         None => (0, 0),
     };
+    // Codes stored: one per vector plus the replication budget. Everything
+    // in list order (ids, codes, scales, stored rows) has `total` entries;
+    // `list_of` and tier 2 are by id and keep `n`.
+    let total = n + p.replication.map_or(0, |r| (r.beta * n as f64).floor() as u64);
+    let rows = if p.store_rows { total * dim * 4 } else { 0 };
     // Each list is padded to whole 32-code blocks: at most 31 codes per list.
-    let blocks = (n + 31 * nlist) * code_bytes;
+    let blocks = (total + 31 * nlist) * code_bytes;
+    // Replication ranks all margins while the top-8 scores are still alive:
+    // a margin and an order entry per vector, and 8 B per copy.
+    let replicate = if p.replication.is_some() { 8 * n + 8 * (total - n) } else { 0 };
     BuildMemory {
         train: 4 * n + sample * (dim * 4 + m * 8 + 16) + routing,
-        assign: n * (m * 8 + 12) + routing,
-        encode_tier1: rows + 8 * n + routing + if code_bytes > 0 { n * code_bytes + blocks + 6 * n } else { 0 },
-        finished: rows + 8 * n + routing + if code_bytes > 0 { blocks + 2 * n + n * tier2_bytes } else { 0 },
+        assign: n * (m * 8 + 12) + routing + replicate,
+        encode_tier1: rows + 4 * (n + total) + routing + if code_bytes > 0 { total * code_bytes + blocks + 6 * total } else { 0 },
+        finished: rows + 4 * (n + total) + routing + if code_bytes > 0 { blocks + 2 * total + n * tier2_bytes } else { 0 },
         source_mapped: n * dim * 2,
     }
 }
@@ -679,7 +797,236 @@ fn train_centroids<R: Rows + ?Sized>(base: &R, p: &IvfParams) -> (Matrix, Vec<f3
 }
 
 // ---------------------------------------------------------------------------
-// 7. The index
+// 7. Boundary replication (T2)
+// ---------------------------------------------------------------------------
+//
+// **The problem.** A query probes the `nprobe` lists whose centroids score
+// highest. A true neighbour x is lost when its list is not among them, and
+// that happens mostly to vectors near the border of two (or more) lists: for
+// them `s(x, ĉ_home)` and `s(x, ĉ_second)` are almost equal, and a query
+// close to x can as well prefer the second list. B5 measured that routing,
+// not the codes, sets recall on MS MARCO.
+//
+// **The rule.** Copy x into a second list j when
+// `s(x, ĉ_j) ≥ s(x, ĉ_home) − τ`. At most one copy per vector
+// ([`MAX_LISTS`] = 2), at most `floor(β·N)` copies in total. τ is not given
+// but derived: all vectors are ranked by their margin
+// `s_home − s_second` (`s_second` = the best centroid that is not the home
+// list), smallest first, and copies are made in that order until the budget
+// is spent. The τ this realises is reported. A vector the capacity rule
+// pushed out of its best list has a *negative* margin and comes first: its
+// best list gets it back as a copy.
+//
+// **Capacity.** The home assignment is unchanged: it runs under
+// `ceil(slack·N/nlist)` exactly as without replication. Copies then fill the
+// lists up to `L_max = ceil(slack·(1+β)·N/nlist)`. So every list, even one
+// that is full of home vectors, has room for copies (`β·slack·N/nlist` of
+// them), and no list ever exceeds `L_max`: the bound on a probe's work that
+// the balanced lists exist for. A copy whose chosen list is full goes to the
+// vector's next-best candidate with room; if none of its [`TOP_M`] − 1
+// candidates has room it is skipped and the budget passes on.
+//
+// **Which second list** ([`SecondList`]). `Closest`: the candidates in score
+// order. `Soar`: the candidates ordered by `‖r′‖² + λ·⟨r′, r̂⟩²`. Why: the
+// routing error of x in list j is `⟨q, x⟩ − ⟨q, ĉ_j⟩ = ⟨q, r_j⟩`. The home
+// list fails for the queries with a large `⟨q, r⟩`, i.e. queries pointing
+// along r. If the second residual r′ is parallel to r, the second list fails
+// for the same queries and the copy bought nothing; an r′ orthogonal to r
+// fails for other queries.
+//
+// **Which vectors** are copied is the same under both rules (the smallest
+// margins to the *closest* second list); only the destination differs. That
+// makes closest-vs-SOAR a comparison of one decision.
+//
+// **What does not change.** Centroids, home lists (`list_of`), anchors and
+// tier 2. Anchors stay the mean of each list's *home* members; a copy is
+// encoded as its residual to the anchor of the list it is copied into, with
+// its own α′. So a replicated index is the unreplicated one plus codes, and
+// replication can be added to (or removed from) a finished partition
+// ([`Ivf::replicate`]).
+
+/// The copies to make: `(list, id)` pairs, plus what [`ReplicationInfo`]
+/// reports.
+struct CopyPlan {
+    copies: Vec<(u32, u32)>,
+    budget: usize,
+    tau: Option<f32>,
+    skipped_full: usize,
+    not_closest: usize,
+    mean_abs_cos: f64,
+}
+
+/// `(‖b‖², ⟨a, b⟩)` for `a = x − ca`, `b = x − cb`, in f64.
+fn residual_products(x: &[f32], ca: &[f32], cb: &[f32]) -> (f64, f64) {
+    let (mut bb, mut ab) = (0f64, 0f64);
+    for ((&x, &ca), &cb) in x.iter().zip(ca).zip(cb) {
+        let (a, b) = ((x - ca) as f64, (x - cb) as f64);
+        bb += b * b;
+        ab += a * b;
+    }
+    (bb, ab)
+}
+
+/// Decide the copies (see the section comment above for the rule).
+///
+/// `home[i]` is vector i's list, `sizes` the home list sizes (updated as
+/// copies are placed), `cap` the cap including copies.
+///
+/// The margins are a parallel per-vector map; the placement is a serial loop
+/// in (margin, id) order, because each decision depends on the room left by
+/// the earlier ones. So the result does not depend on the thread count. The
+/// serial part reads one row per copy and does about `8 · dim` multiply-adds
+/// on it: seconds for a million copies.
+fn plan_copies<R: Rows + ?Sized>(
+    points: &R,
+    centroids: &Matrix,
+    top: &TopCentroids,
+    home: &[u32],
+    sizes: &mut [usize],
+    cap: usize,
+    rep: &Replication,
+) -> CopyPlan {
+    let (n, dim, m) = (points.len(), points.dim(), top.m);
+    let budget = (rep.beta * n as f64).floor() as usize;
+    let mut plan =
+        CopyPlan { copies: Vec::new(), budget, tau: None, skipped_full: 0, not_closest: 0, mean_abs_cos: 0.0 };
+    if m < 2 || budget == 0 {
+        return plan; // a single list has no second list
+    }
+
+    // Margin per vector: s_home − s_second. The home score is in the top-m
+    // row unless the vector overflowed beyond its top-m (0.2% on MS MARCO);
+    // then it is computed here.
+    let margin: Vec<f32> = (0..n)
+        .into_par_iter()
+        .map_init(
+            || vec![0f32; dim],
+            |x, i| {
+                let (idx, score) = (&top.idx[i * m..(i + 1) * m], &top.score[i * m..(i + 1) * m]);
+                let h = home[i];
+                let s_home = match idx.iter().position(|&c| c == h) {
+                    Some(r) => score[r],
+                    None => {
+                        points.row_into(i, x);
+                        dot(centroids.row(h as usize), x)
+                    }
+                };
+                // Best candidate that is not the home list: rank 0 or rank 1.
+                let s_second = if idx[0] == h { score[1] } else { score[0] };
+                s_home - s_second
+            },
+        )
+        .collect();
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    // Strict total order (ids are unique): one possible result.
+    order.par_sort_unstable_by(|&a, &b| margin[a as usize].total_cmp(&margin[b as usize]).then_with(|| a.cmp(&b)));
+
+    plan.copies.reserve(budget);
+    let mut x = vec![0f32; dim];
+    // The candidates of one vector: (loss, rank in its top-m).
+    let mut cands: Vec<(f64, usize)> = Vec::with_capacity(m);
+    let mut cos_sum = 0f64;
+    for &i in &order {
+        if plan.copies.len() == budget {
+            break;
+        }
+        let i = i as usize;
+        if rep.tau.is_some_and(|tau| margin[i] > tau) {
+            break; // sorted by margin: nobody later qualifies either
+        }
+        let idx = &top.idx[i * m..(i + 1) * m];
+        let h = home[i];
+        points.row_into(i, &mut x);
+        let c_home = centroids.row(h as usize);
+        // ‖r‖² with r = x − ĉ_home.
+        let (rr, _) = residual_products(&x, c_home, c_home);
+
+        // Every candidate's (‖r′‖², ⟨r, r′⟩); the loss orders them.
+        cands.clear();
+        let mut closest = usize::MAX;
+        for (rank, &c) in idx.iter().enumerate() {
+            if c == h {
+                continue;
+            }
+            if closest == usize::MAX {
+                closest = rank;
+            }
+            let loss = match rep.second {
+                // Score order = rank order.
+                SecondList::Closest => rank as f64,
+                SecondList::Soar { lambda } => {
+                    let (r2, proj) = residual_products(&x, c_home, centroids.row(c as usize));
+                    // ⟨r′, r̂⟩² = ⟨r′, r⟩² / ‖r‖²; no direction when r = 0.
+                    r2 + if rr > 0.0 { lambda as f64 * proj * proj / rr } else { 0.0 }
+                }
+            };
+            cands.push((loss, rank));
+        }
+        // Lowest loss first, ties by the better-scoring centroid.
+        cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let Some(&(_, rank)) = cands.iter().find(|&&(_, rank)| sizes[idx[rank] as usize] < cap) else {
+            plan.skipped_full += 1;
+            continue;
+        };
+        let c = idx[rank];
+        sizes[c as usize] += 1;
+        plan.copies.push((c, i as u32));
+        plan.tau = Some(margin[i]);
+        plan.not_closest += (rank != closest) as usize;
+        let (r2, proj) = residual_products(&x, c_home, centroids.row(c as usize));
+        if rr > 0.0 && r2 > 0.0 {
+            cos_sum += (proj / (rr * r2).sqrt()).abs();
+        }
+    }
+    if !plan.copies.is_empty() {
+        plan.mean_abs_cos = cos_sum / plan.copies.len() as f64;
+    }
+    plan
+}
+
+/// [`group_by_list`] for home assignments plus copies: list c owns its home
+/// vectors and the vectors copied into it, merged in increasing id order.
+/// With no copies this is exactly `group_by_list(home, nlist)`.
+fn group_with_copies(home: &[u32], copies: &[(u32, u32)], nlist: usize) -> (Vec<usize>, Vec<u32>) {
+    if copies.is_empty() {
+        return group_by_list(home, nlist);
+    }
+    let mut offsets = vec![0usize; nlist + 1];
+    for &c in home {
+        offsets[c as usize + 1] += 1;
+    }
+    for &(c, _) in copies {
+        offsets[c as usize + 1] += 1;
+    }
+    for c in 0..nlist {
+        offsets[c + 1] += offsets[c];
+    }
+    let mut cursor = offsets[..nlist].to_vec();
+    let mut ids = vec![0u32; home.len() + copies.len()];
+    for (i, &c) in home.iter().enumerate() {
+        ids[cursor[c as usize]] = i as u32;
+        cursor[c as usize] += 1;
+    }
+    for &(c, id) in copies {
+        ids[cursor[c as usize]] = id;
+        cursor[c as usize] += 1;
+    }
+    // Home ids are already increasing; the copies were appended in margin
+    // order. One sort per list restores "increasing id inside each list".
+    // (A list holds a vector at most once, so the order is strict.)
+    let mut pieces: Vec<&mut [u32]> = Vec::with_capacity(nlist);
+    let mut rest = ids.as_mut_slice();
+    for c in 0..nlist {
+        let (piece, tail) = rest.split_at_mut(offsets[c + 1] - offsets[c]);
+        pieces.push(piece);
+        rest = tail;
+    }
+    pieces.into_par_iter().for_each(|piece| piece.sort_unstable());
+    (offsets, ids)
+}
+
+// ---------------------------------------------------------------------------
+// 8. The index
 // ---------------------------------------------------------------------------
 
 /// What the build measured (PLAN §2.3 exit metrics that do not need queries).
@@ -687,12 +1034,19 @@ fn train_centroids<R: Rows + ?Sized>(base: &R, p: &IvfParams) -> (Matrix, Vec<f3
 pub struct BuildStats {
     pub n: usize,
     pub nlist: usize,
-    /// `L_max` used for the final assignment (`n` when unconstrained).
+    /// `L_max`: the most codes a list may hold (`n` when unconstrained).
+    /// With replication this is the cap *including copies*,
+    /// `ceil(slack·(1+β)·N/nlist)`; the home assignment's own cap is
+    /// [`ReplicationInfo::home_capacity`].
     pub capacity: usize,
+    /// Copies stored by boundary replication (0 without it). The list sizes
+    /// below count them.
+    pub copies: usize,
     pub min_list: usize,
     /// Upper median of the list sizes.
     pub median_list: usize,
     pub max_list: usize,
+    /// `(n + copies) / nlist`.
     pub mean_list: f64,
     /// `max_list / mean_list`: 1.0 is perfectly balanced.
     pub max_over_mean: f64,
@@ -723,6 +1077,15 @@ pub struct BuildStats {
 impl fmt::Display for BuildStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "ivf build: n={} nlist={} L_max={}", self.n, self.nlist, self.capacity)?;
+        if self.copies > 0 {
+            writeln!(
+                f,
+                "  replication: {} copies ({:.2}% of n), {} codes stored",
+                self.copies,
+                100.0 * self.copies as f64 / self.n as f64,
+                self.n + self.copies
+            )?;
+        }
         writeln!(
             f,
             "  list sizes: min={} median={} max={} mean={:.1} max/mean={:.3}",
@@ -759,6 +1122,10 @@ pub struct QueryStats {
     pub candidates: u32,
     /// Tier-2 records read by the rerank (0 for the other rerank modes).
     pub tier2_reads: u32,
+    /// Candidates removed because their id was already among the candidates
+    /// (the same vector found in its home list and in its copy's list). 0
+    /// without boundary replication.
+    pub duplicate_candidates: u32,
     /// Time to score all centroids and select the lists to probe.
     pub centroid_ns: u64,
     /// Time to build the per-query lookup tables of the tier-1 kernel
@@ -787,11 +1154,17 @@ pub struct QueryStats {
 pub struct Ivf {
     pub dim: usize,
     pub nlist: usize,
-    /// `nlist + 1` list boundaries, in vectors.
+    /// `nlist + 1` list boundaries, in stored codes.
     pub offsets: Vec<usize>,
-    /// Original ids in list order (increasing id inside each list).
+    /// Original ids in list order (increasing id inside each list). One
+    /// entry per *stored code*: `N` without replication, `N + copies` with
+    /// it, where a replicated vector's id appears in two lists.
     pub ids: Buf<u32>,
-    /// The inverse map: `list_of[id]` = the list that holds vector `id`.
+    /// `list_of[id]` = the **home** list of vector `id` (`N` entries). With
+    /// replication a vector may also sit in a second list; that one is not
+    /// recorded here (position `j` of list `c` is a copy exactly when
+    /// `list_of[ids[j]] != c`). The home list is the one whose anchor the
+    /// residual tier-2 record is encoded against.
     /// Indexed by id, so it is "warm" data like tier 2: read only for the few
     /// hundred rerank candidates (the residual tier-2 variant needs each
     /// candidate's anchor), never during the scan.
@@ -803,7 +1176,8 @@ pub struct Ivf {
     /// Unit centroids (`nlist × dim`) from k-means: used for routing, both at
     /// build time (assignment) and at query time (list selection).
     pub centroids: Matrix,
-    /// Un-normalised mean of each list's *final* members (`nlist × dim`). B2
+    /// Un-normalised mean of each list's *final home* members (`nlist × dim`;
+    /// copies do not count, see "7. Boundary replication"). B2
     /// encodes each vector as a residual `x − anchor`; the true mean is the
     /// point that minimises the summed squared residual, and normalising it
     /// would move it away from the members. An empty list (possible only when
@@ -821,7 +1195,111 @@ pub struct Ivf {
     /// be silently used with a different partition (where every position `j`
     /// would mean another vector).
     pub fingerprint: u64,
+    /// What boundary replication did, when the index has it.
+    pub replication: Option<ReplicationInfo>,
     pub stats: BuildStats,
+}
+
+impl Replication {
+    /// `Err` unless the parameters are usable.
+    pub fn validate(&self) -> Result<(), IvfError> {
+        // Written so that NaN fails too. β ≤ 1 because a vector has at most
+        // one copy (MAX_LISTS = 2).
+        if !(self.beta > 0.0 && self.beta <= (MAX_LISTS - 1) as f64) {
+            return Err(IvfError::BadReplication(format!("beta must be in (0, {}], got {}", MAX_LISTS - 1, self.beta)));
+        }
+        if let SecondList::Soar { lambda } = self.second {
+            if !(lambda >= 0.0 && lambda.is_finite()) {
+                return Err(IvfError::BadReplication(format!("SOAR lambda must be finite and >= 0, got {lambda}")));
+            }
+        }
+        if self.tau.is_some_and(|tau| tau.is_nan()) {
+            return Err(IvfError::BadReplication("tau is NaN".to_string()));
+        }
+        Ok(())
+    }
+}
+
+impl BuildStats {
+    /// The fields that follow from the lists alone (sizes, copies); every
+    /// other field zero or empty.
+    pub fn of_lists(n: usize, offsets: &[usize]) -> Self {
+        let nlist = offsets.len() - 1;
+        let total = offsets[nlist];
+        let mut sizes: Vec<usize> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+        sizes.sort_unstable();
+        let mean_list = total as f64 / nlist as f64;
+        Self {
+            n,
+            nlist,
+            capacity: 0,
+            copies: total - n,
+            min_list: sizes[0],
+            median_list: sizes[nlist / 2],
+            max_list: sizes[nlist - 1],
+            mean_list,
+            max_over_mean: sizes[nlist - 1] as f64 / mean_list,
+            pct_not_top1: 0.0,
+            pct_beyond_top_m: 0.0,
+            objective: Vec::new(),
+            final_objective: 0.0,
+            train_time: Duration::ZERO,
+            score_time: Duration::ZERO,
+            assign_time: Duration::ZERO,
+            fallback_time: Duration::ZERO,
+            pack_time: Duration::ZERO,
+            encode_time: Duration::ZERO,
+        }
+    }
+}
+
+/// The f32 rows of `ids`, in that order (the `store_rows` copy).
+fn copy_rows<R: Rows + ?Sized>(base: &R, ids: &[u32]) -> Matrix {
+    let dim = base.dim();
+    let mut data = vec![0f32; ids.len() * dim];
+    data.par_chunks_mut(dim).zip(ids.par_iter()).for_each(|(dst, &id)| base.row_into(id as usize, dst));
+    Matrix::new(dim, data)
+}
+
+/// Plan the copies for a home partition and regroup the lists with them.
+/// Shared by [`Ivf::build`] (which passes the top-m scores of its
+/// assignment) and [`Ivf::replicate`] (which computed them again, in
+/// `score_time`).
+#[allow(clippy::too_many_arguments)]
+fn replicate_partition<R: Rows + ?Sized>(
+    base: &R,
+    centroids: &Matrix,
+    top: &TopCentroids,
+    home: &[u32],
+    home_offsets: &[usize],
+    slack: f64,
+    rep: &Replication,
+    score_time: Duration,
+) -> (Vec<usize>, Vec<u32>, ReplicationInfo) {
+    let t = Instant::now();
+    let (n, nlist) = (home.len(), centroids.len());
+    let capacity = replicated_capacity(n, nlist, slack, rep.beta);
+    let mut sizes: Vec<usize> = home_offsets.windows(2).map(|w| w[1] - w[0]).collect();
+    let plan = plan_copies(base, centroids, top, home, &mut sizes, capacity, rep);
+    let (offsets, ids) = group_with_copies(home, &plan.copies, nlist);
+    let info = ReplicationInfo {
+        params: *rep,
+        budget: plan.budget,
+        copies: plan.copies.len(),
+        tau: plan.tau,
+        skipped_full: plan.skipped_full,
+        not_closest: plan.not_closest,
+        mean_abs_cos: plan.mean_abs_cos,
+        home_capacity: list_capacity(n, nlist, slack),
+        capacity,
+        score_time,
+        select_time: t.elapsed(),
+    };
+    eprintln!(
+        "replication ({}): {} copies of a budget of {} (beta {}), tau {:?}, {} skipped (lists full), {} not in the closest second list, mean |cos(r, r')| {:.4}, L_max {} ({:.2?})",
+        rep.second.name(), info.copies, info.budget, rep.beta, info.tau, info.skipped_full, info.not_closest, info.mean_abs_cos, capacity, info.select_time
+    );
+    (offsets, ids, info)
 }
 
 /// FNV-1a over the partition's layout, one 64-bit word at a time: xor the
@@ -860,6 +1338,9 @@ impl Ivf {
         if n > u32::MAX as usize {
             return Err(IvfError::TooManyVectors(n));
         }
+        if let Some(rep) = &p.replication {
+            rep.validate()?;
+        }
         // One pass over the data, before any expensive work. `position_first`
         // returns the lowest offending row whatever the thread count. (An f16
         // file can hold NaN and infinity just like f32.)
@@ -891,39 +1372,41 @@ impl Ivf {
         let capacity = list_capacity(n, nlist, p.slack);
         let a = assign_with_capacity(base, &centroids, &top, capacity);
         let assign_time = t.elapsed();
+
+        // Phase 3: pack. Group ids by list, compute the anchors from the
+        // final home membership, then (T2) decide the copies and regroup.
+        let t = Instant::now();
+        let (home_offsets, home_ids) = group_by_list(&a.list, nlist);
+        let mut anchors = list_means(base, &home_offsets, &home_ids);
+        for c in 0..nlist {
+            if home_offsets[c] == home_offsets[c + 1] {
+                anchors.data[c * dim..(c + 1) * dim].copy_from_slice(centroids.row(c));
+            }
+        }
+        let mut pack_time = t.elapsed();
+
+        let (offsets, ids, replication) = match &p.replication {
+            None => (home_offsets, home_ids, None),
+            Some(rep) => {
+                let t = Instant::now();
+                let (offsets, ids, info) =
+                    replicate_partition(base, &centroids, &top, &a.list, &home_offsets, p.slack, rep, Duration::ZERO);
+                pack_time += t.elapsed();
+                (offsets, ids, Some(info))
+            }
+        };
         // 64 bytes per vector that nothing below needs: release them before
         // the encoder allocates the codes.
         drop(top);
 
-        // Phase 3: pack. Group ids by list, compute the anchors from the final
-        // membership and, if asked to, copy the rows into list order.
         let t = Instant::now();
-        let (offsets, ids) = group_by_list(&a.list, nlist);
-        let vecs = p.store_rows.then(|| {
-            let mut data = vec![0f32; n * dim];
-            data.par_chunks_mut(dim).zip(ids.par_iter()).for_each(|(dst, &id)| base.row_into(id as usize, dst));
-            Matrix::new(dim, data)
-        });
-        let mut anchors = list_means(base, &offsets, &ids);
-        for c in 0..nlist {
-            if offsets[c] == offsets[c + 1] {
-                anchors.data[c * dim..(c + 1) * dim].copy_from_slice(centroids.row(c));
-            }
-        }
-        let pack_time = t.elapsed();
+        let vecs = p.store_rows.then(|| copy_rows(base, &ids));
+        pack_time += t.elapsed();
 
-        let mut sizes: Vec<usize> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
-        sizes.sort_unstable();
-        let mean_list = n as f64 / nlist as f64;
         let stats = BuildStats {
             n,
             nlist,
-            capacity,
-            min_list: sizes[0],
-            median_list: sizes[nlist / 2],
-            max_list: sizes[nlist - 1],
-            mean_list,
-            max_over_mean: sizes[nlist - 1] as f64 / mean_list,
+            capacity: replication.as_ref().map_or(capacity, |r| r.capacity),
             pct_not_top1: 100.0 * a.not_top1 as f64 / n as f64,
             pct_beyond_top_m: 100.0 * a.beyond_top_m as f64 / n as f64,
             objective,
@@ -934,22 +1417,23 @@ impl Ivf {
             fallback_time: a.fallback_time,
             pack_time,
             encode_time: Duration::ZERO,
+            ..BuildStats::of_lists(n, &offsets)
         };
         let fingerprint = partition_fingerprint(nlist, &offsets, &ids);
-        let mut ivf =
-            Self {
-                dim,
-                nlist,
-                offsets,
-                ids: ids.into(),
-                list_of: a.list.into(),
-                vecs,
-                centroids,
-                anchors,
-                codes: None,
-                fingerprint,
-                stats,
-            };
+        let mut ivf = Self {
+            dim,
+            nlist,
+            offsets,
+            ids: ids.into(),
+            list_of: a.list.into(),
+            vecs,
+            centroids,
+            anchors,
+            codes: None,
+            fingerprint,
+            replication,
+            stats,
+        };
 
         // Phase 4 (optional): tier-1 codes and tier-2 records. Encoding needs
         // only the finished partition (ids, list_of, anchors), so it is a
@@ -962,7 +1446,75 @@ impl Ivf {
         Ok(ivf)
     }
 
-    /// Number of vectors in list `c`.
+    /// Add, change or remove boundary replication on a finished partition.
+    ///
+    /// The home partition (`list_of`), the centroids and the anchors are
+    /// kept; the lists are rebuilt as "home vectors + the copies `rep` asks
+    /// for" (`None` = no copies), which changes `offsets`, `ids` and the
+    /// fingerprint. Existing codes are dropped: they were encoded for the
+    /// old lists and must be encoded again ([`Codes::encode`]).
+    ///
+    /// `base` must be the data the index was built from and `slack` the
+    /// slack of that build (it sets the cap, `ceil(slack·(1+β)·N/nlist)`).
+    /// The result is the same lists [`Ivf::build`] produces with
+    /// `IvfParams::replication = rep` and otherwise equal parameters. The
+    /// cost is one scoring pass (top-8 centroids of every vector), since
+    /// those scores are not stored.
+    pub fn replicate<R: Rows + ?Sized>(&mut self, base: &R, slack: f64, rep: Option<&Replication>) -> Result<(), IvfError> {
+        let (n, nlist) = (self.list_of.len(), self.nlist);
+        assert_eq!((base.len(), base.dim()), (n, self.dim), "rows do not match the index");
+        if let Some(rep) = rep {
+            rep.validate()?;
+        }
+        self.codes = None;
+        let (home_offsets, home_ids) = group_by_list(&self.list_of, nlist);
+        let (offsets, ids, replication) = match rep {
+            None => (home_offsets, home_ids, None),
+            Some(rep) => {
+                let t = Instant::now();
+                let top = top_centroids(base, &self.centroids);
+                let score_time = t.elapsed();
+                let (offsets, ids, info) =
+                    replicate_partition(base, &self.centroids, &top, &self.list_of, &home_offsets, slack, rep, score_time);
+                (offsets, ids, Some(info))
+            }
+        };
+        if self.vecs.is_some() {
+            self.vecs = Some(copy_rows(base, &ids));
+        }
+        let home_capacity = list_capacity(n, nlist, slack);
+        self.stats = BuildStats {
+            capacity: replication.as_ref().map_or(home_capacity, |r| r.capacity),
+            pct_not_top1: self.stats.pct_not_top1,
+            pct_beyond_top_m: self.stats.pct_beyond_top_m,
+            objective: std::mem::take(&mut self.stats.objective),
+            final_objective: self.stats.final_objective,
+            train_time: self.stats.train_time,
+            score_time: self.stats.score_time,
+            assign_time: self.stats.assign_time,
+            fallback_time: self.stats.fallback_time,
+            pack_time: self.stats.pack_time,
+            encode_time: Duration::ZERO,
+            ..BuildStats::of_lists(n, &offsets)
+        };
+        self.fingerprint = partition_fingerprint(nlist, &offsets, &ids);
+        self.offsets = offsets;
+        self.ids = ids.into();
+        self.replication = replication;
+        Ok(())
+    }
+
+    /// Number of vectors `N` (not codes: a replicated vector counts once).
+    pub fn n(&self) -> usize {
+        self.list_of.len()
+    }
+
+    /// Copies stored by boundary replication: codes beyond one per vector.
+    pub fn copies(&self) -> usize {
+        self.ids.len() - self.list_of.len()
+    }
+
+    /// Number of codes in list `c` (home vectors and copies).
     pub fn list_len(&self, c: usize) -> usize {
         self.offsets[c + 1] - self.offsets[c]
     }
@@ -1023,11 +1575,30 @@ impl Ivf {
         // --- Stage 2: scan the probed lists with exact f32 scores.
         let mut top = TopK::new(k);
         let (mut scanned, mut largest) = (0usize, 0usize);
+        // With replication a vector can be met twice. Its two exact scores
+        // are the same bits, so nothing needs to be compared: a copy is
+        // simply skipped when its home list is probed too. (The coded path
+        // dedups by sorting the candidates instead; this reference path can
+        // afford a lookup per copy.)
+        let probed: Vec<bool> = if self.copies() > 0 {
+            let mut probed = vec![false; self.nlist];
+            probes.iter().for_each(|&(_, c)| probed[c as usize] = true);
+            probed
+        } else {
+            Vec::new()
+        };
         for &(_, c) in &probes {
             let (start, end) = (self.offsets[c as usize], self.offsets[c as usize + 1]);
             for j in start..end {
+                let id = self.ids[j];
+                if !probed.is_empty() {
+                    let home = self.list_of[id as usize];
+                    if home != c && probed[home as usize] {
+                        continue;
+                    }
+                }
                 // Same argument order as flat::search, so the bits match.
-                top.push(dot(vecs.row(j), q), self.ids[j]);
+                top.push(dot(vecs.row(j), q), id);
             }
             scanned += end - start;
             largest = largest.max(end - start);
@@ -1573,5 +2144,378 @@ mod tests {
         let base = random_unit(500, 16, 23);
         let ivf = Ivf::build(&base, &IvfParams { store_rows: false, ..params(4, 1.2, 1) }).unwrap();
         ivf.search(base.row(0), 5, 2, &mut QueryStats::default());
+    }
+
+    // --- T2: boundary replication ------------------------------------------
+
+    fn replicated(nlist: usize, slack: f64, seed: u64, beta: f64, second: SecondList) -> IvfParams {
+        IvfParams { replication: Some(Replication::new(beta, second)), ..params(nlist, slack, seed) }
+    }
+
+    const SOAR: SecondList = SecondList::Soar { lambda: 1.0 };
+
+    /// The margin `s_home − s_second` of every vector, recomputed from the
+    /// index alone (all centroids, not the top-8).
+    fn margins(ivf: &Ivf, base: &Matrix) -> Vec<f32> {
+        (0..base.len())
+            .map(|i| {
+                let home = ivf.list_of[i] as usize;
+                let s = |c: usize| dot(ivf.centroids.row(c), base.row(i));
+                let second = (0..ivf.nlist).filter(|&c| c != home).map(s).fold(f32::NEG_INFINITY, f32::max);
+                s(home) - second
+            })
+            .collect()
+    }
+
+    /// The list holding the copy of each vector (`None` = not replicated),
+    /// with the structural checks every replicated index must pass.
+    fn copy_lists(ivf: &Ivf) -> Vec<Option<u32>> {
+        let n = ivf.n();
+        let mut copy = vec![None; n];
+        let mut home_seen = vec![false; n];
+        for c in 0..ivf.nlist {
+            let ids = &ivf.ids[ivf.offsets[c]..ivf.offsets[c + 1]];
+            assert!(ids.windows(2).all(|w| w[0] < w[1]), "list {c}: ids not strictly increasing");
+            for &id in ids {
+                let i = id as usize;
+                if ivf.list_of[i] as usize == c {
+                    assert!(!home_seen[i], "id {id} twice in its home list");
+                    home_seen[i] = true;
+                } else {
+                    assert!(copy[i].is_none(), "id {id} has more than one copy");
+                    copy[i] = Some(c as u32);
+                }
+            }
+        }
+        assert!(home_seen.iter().all(|&s| s), "a vector is missing from its home list");
+        copy
+    }
+
+    #[test]
+    fn replication_stores_each_vector_in_one_or_two_lists_within_budget_and_capacity() {
+        let base = skewed_clusters(4000, 32, 12, 31);
+        let (nlist, slack) = (20, 1.2);
+        let plain = Ivf::build(&base, &params(nlist, slack, 1)).unwrap();
+        assert_eq!((plain.copies(), plain.n()), (0, 4000));
+        assert!(plain.replication.is_none());
+        // Hand-written caps: home 1.2 · 4000 / 20 = 240; with copies
+        // 1.2 · (1 + β) · 200 = 252 / 264 / 276 / 360.
+        for (beta, l_max) in [(0.05, 252usize), (0.10, 264), (0.15, 276), (0.5, 360)] {
+            for second in [SecondList::Closest, SOAR] {
+                let ivf = Ivf::build(&base, &replicated(nlist, slack, 1, beta, second)).unwrap();
+                let info = ivf.replication.as_ref().unwrap();
+                let what = format!("beta {beta}, {}", second.name());
+
+                // Every vector in 1..=2 lists; ids sorted inside each list.
+                let copy = copy_lists(&ivf);
+                let copies = copy.iter().flatten().count();
+                assert_eq!(copies, ivf.copies(), "{what}");
+                assert_eq!((ivf.n(), ivf.ids.len()), (4000, 4000 + copies), "{what}");
+                assert_eq!((info.copies, ivf.stats.copies), (copies, copies), "{what}");
+                assert_eq!(*ivf.offsets.last().unwrap(), 4000 + copies);
+
+                // Budget: at most floor(β·N), and it accounts for every
+                // vector inside the budget (copied or skipped for room).
+                let budget = (beta * 4000.0f64).floor() as usize;
+                assert_eq!(info.budget, budget, "{what}");
+                assert!(copies <= budget && copies > 0, "{what}: {copies} copies");
+                if beta <= 0.15 {
+                    assert_eq!(copies + info.skipped_full, budget, "{what}: the budget should be spent");
+                }
+
+                // Capacity: home lists as without replication, total ≤ L_max.
+                assert_eq!((info.home_capacity, info.capacity, ivf.stats.capacity), (240, l_max, l_max), "{what}");
+                for c in 0..nlist {
+                    assert!(ivf.list_len(c) <= l_max, "{what}: list {c} holds {} > {l_max}", ivf.list_len(c));
+                    assert!(ivf.list_len(c) >= plain.list_len(c));
+                }
+                assert_eq!(ivf.stats.max_list, (0..nlist).map(|c| ivf.list_len(c)).max().unwrap());
+                assert!((ivf.stats.mean_list - (4000 + copies) as f64 / nlist as f64).abs() < 1e-9);
+
+                // The home partition, centroids and anchors are those of the
+                // unreplicated build, bit for bit.
+                assert_eq!(ivf.list_of, plain.list_of, "{what}");
+                assert_eq!(ivf.centroids.data, plain.centroids.data, "{what}");
+                assert_eq!(ivf.anchors.data, plain.anchors.data, "{what}");
+                assert_ne!(ivf.fingerprint, plain.fingerprint, "{what}");
+
+                // Stored rows travel with their position, copies included.
+                for (j, &id) in ivf.ids.iter().enumerate() {
+                    assert_eq!(ivf.stored_rows().row(j), base.row(id as usize));
+                }
+                // A copy sits in one of the vector's top-8 lists.
+                for (i, c) in copy.iter().enumerate() {
+                    let Some(c) = *c else { continue };
+                    let s = dot(ivf.centroids.row(c as usize), base.row(i));
+                    let better = (0..nlist).filter(|&o| dot(ivf.centroids.row(o), base.row(i)) > s).count();
+                    assert!(better < TOP_M, "{what}: copy of {i} is in its rank-{better} list");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copies_are_the_smallest_margins() {
+        // Unconstrained lists: nothing is ever skipped, so the copied set is
+        // exactly "the β·N smallest margins", and τ is the largest of them.
+        let base = skewed_clusters(3000, 32, 12, 32);
+        for second in [SecondList::Closest, SOAR] {
+            let ivf = Ivf::build(&base, &replicated(16, f64::INFINITY, 2, 0.1, second)).unwrap();
+            let info = ivf.replication.as_ref().unwrap();
+            assert_eq!((info.copies, info.skipped_full), (300, 0));
+            let (margin, copy) = (margins(&ivf, &base), copy_lists(&ivf));
+            // Unconstrained = argmax assignment, so no margin is negative.
+            assert!(margin.iter().all(|&m| m >= 0.0));
+            let tau = info.tau.unwrap();
+            let mut sorted = margin.clone();
+            sorted.sort_by(f32::total_cmp);
+            assert_eq!(tau, sorted[299], "tau is the 300th smallest margin");
+            for i in 0..3000 {
+                // The rule of PLAN §2.3: copied iff s_second ≥ s_home − τ
+                // (ties at τ exactly are broken by id, hence the two cases).
+                if margin[i] < tau {
+                    assert!(copy[i].is_some(), "vector {i} with margin {} < tau {tau} has no copy", margin[i]);
+                } else if margin[i] > tau {
+                    assert!(copy[i].is_none(), "vector {i} with margin {} > tau {tau} was copied", margin[i]);
+                }
+            }
+            if second == SecondList::Closest {
+                assert_eq!(info.not_closest, 0);
+                for (i, c) in copy.iter().enumerate() {
+                    let Some(c) = *c else { continue };
+                    // The closest second list: the best centroid but the home one.
+                    let home = ivf.list_of[i] as usize;
+                    let s = |o: usize| dot(ivf.centroids.row(o), base.row(i));
+                    let best = (0..16).filter(|&o| o != home).fold(usize::MAX, |b, o| if b == usize::MAX || s(o) > s(b) { o } else { b });
+                    assert_eq!(c as usize, best, "vector {i}");
+                }
+            }
+        }
+        // An explicit τ stops earlier than the budget.
+        let tight = Replication { beta: 0.5, second: SecondList::Closest, tau: Some(0.01) };
+        let ivf = Ivf::build(&base, &IvfParams { replication: Some(tight), ..params(16, f64::INFINITY, 2) }).unwrap();
+        let margin = margins(&ivf, &base);
+        let within = margin.iter().filter(|&&m| m <= 0.01).count();
+        assert!(within > 0 && within < 1500, "{within}");
+        assert_eq!(ivf.copies(), within);
+        assert!(ivf.replication.as_ref().unwrap().tau.unwrap() <= 0.01);
+    }
+
+    #[test]
+    fn a_vector_pushed_out_of_its_best_list_is_copied_back_first() {
+        // Tight capacity: many vectors are not in their best list, so their
+        // margin is negative. They come first in the order, and their copy
+        // goes to the best list (the closest "second" list), room permitting.
+        let base = skewed_clusters(4000, 32, 12, 33);
+        let ivf = Ivf::build(&base, &replicated(20, 1.05, 1, 0.15, SecondList::Closest)).unwrap();
+        let (margin, copy) = (margins(&ivf, &base), copy_lists(&ivf));
+        let displaced: Vec<usize> = (0..4000).filter(|&i| margin[i] < 0.0).collect();
+        assert!(displaced.len() > 100, "the test needs displaced vectors: {}", displaced.len());
+        let info = ivf.replication.as_ref().unwrap();
+        assert!(info.tau.unwrap() > 0.0, "the budget should reach past the displaced vectors");
+        // Each displaced vector has a copy, unless all its candidates were full.
+        let uncopied = displaced.iter().filter(|&&i| copy[i].is_none()).count();
+        assert!(uncopied <= info.skipped_full, "{uncopied} displaced vectors without copy, {} skipped", info.skipped_full);
+    }
+
+    /// `|cos(x − ĉ_home, x − ĉ_copy)|` for every replicated vector.
+    fn residual_cosines(ivf: &Ivf, base: &Matrix) -> Vec<(usize, f64)> {
+        copy_lists(ivf)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let (x, h, c) = (base.row(i), ivf.centroids.row(ivf.list_of[i] as usize), ivf.centroids.row((*c)? as usize));
+                let (mut rr, mut cc, mut rc) = (0f64, 0f64, 0f64);
+                for d in 0..x.len() {
+                    let (r, r2) = ((x[d] - h[d]) as f64, (x[d] - c[d]) as f64);
+                    rr += r * r;
+                    cc += r2 * r2;
+                    rc += r * r2;
+                }
+                Some((i, (rc / (rr * cc).sqrt()).abs()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn soar_picks_second_lists_with_less_parallel_residuals() {
+        // Unconstrained lists, so both rules copy the same vectors and every
+        // vector gets the list its rule ranks first.
+        let base = skewed_clusters(6000, 24, 40, 34);
+        let build = |second| Ivf::build(&base, &replicated(48, f64::INFINITY, 3, 0.3, second)).unwrap();
+        let (closest, soar) = (build(SecondList::Closest), build(SOAR));
+        let (cos_closest, cos_soar) = (residual_cosines(&closest, &base), residual_cosines(&soar, &base));
+        // Same vectors: the rule only changes the destination.
+        let ids = |v: &[(usize, f64)]| v.iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(ids(&cos_closest), ids(&cos_soar));
+        assert_eq!(cos_closest.len(), 1800);
+
+        // SOAR minimises ‖r′‖² + λ·⟨r′, r̂⟩² where closest minimises ‖r′‖²
+        // alone. So where they differ, SOAR's list has the smaller
+        // projection on r̂ and the larger ‖r′‖, hence the smaller cosine:
+        // never more parallel, vector by vector (up to rounding).
+        let mut moved = 0;
+        for (&(i, c), &(_, s)) in cos_closest.iter().zip(&cos_soar) {
+            assert!(s <= c + 1e-6, "vector {i}: SOAR cos {s} > closest cos {c}");
+            moved += (s < c - 1e-6) as usize;
+        }
+        let info = soar.replication.as_ref().unwrap();
+        assert!(moved > 50, "SOAR should move a visible share of the copies: {moved}");
+        assert_eq!(info.not_closest, copy_lists(&soar).iter().zip(copy_lists(&closest)).filter(|(a, b)| *a != b).count());
+        assert!(info.not_closest >= moved);
+        // And on average, as the build reports it.
+        let mean = |v: &[(usize, f64)]| v.iter().map(|x| x.1).sum::<f64>() / v.len() as f64;
+        // (Not by much: both residuals contain the vector's own offset from
+        // the centroids, so they are strongly parallel under either rule.)
+        assert!(mean(&cos_soar) < mean(&cos_closest), "{} vs {}", mean(&cos_soar), mean(&cos_closest));
+        assert!((info.mean_abs_cos - mean(&cos_soar)).abs() < 1e-4);
+        assert!((closest.replication.as_ref().unwrap().mean_abs_cos - mean(&cos_closest)).abs() < 1e-4);
+        // The price: SOAR's lists are further away (a lower centroid score).
+        let mean_score = |ivf: &Ivf| {
+            let copy = copy_lists(ivf);
+            let scores = copy.iter().enumerate().filter_map(|(i, c)| Some(dot(ivf.centroids.row((*c)? as usize), base.row(i)) as f64));
+            scores.sum::<f64>() / 1800.0
+        };
+        assert!(mean_score(&soar) < mean_score(&closest));
+
+        // λ = 0 removes the penalty: the same lists as the closest rule.
+        let zero = build(SecondList::Soar { lambda: 0.0 });
+        let same = copy_lists(&zero).iter().zip(copy_lists(&closest)).filter(|(a, b)| *a == b).count();
+        // (Not asserted to be all 6000: ‖x − ĉ‖² and ⟨x, ĉ⟩ order two
+        // near-tied lists differently in floating point once in a while.)
+        assert!(same >= 5990, "{same}");
+    }
+
+    #[test]
+    fn exhaustive_probe_with_replication_is_bit_identical_to_flat() {
+        // The exact-rows path: every list probed, every copy met next to its
+        // home entry, each vector must still be returned once.
+        let k = 70;
+        for (base, queries) in [
+            (random_unit(3000, 32, 35), random_unit(40, 32, 36)),
+            (tied_vectors(3000, 32, 60, 3), tied_vectors(40, 32, 60, 3)),
+        ] {
+            for second in [SecondList::Closest, SOAR] {
+                let ivf = Ivf::build(&base, &replicated(16, 1.2, 7, 0.15, second)).unwrap();
+                assert!(ivf.copies() > 0);
+                let mut st = QueryStats::default();
+                for qi in 0..queries.len() {
+                    let q = queries.row(qi);
+                    assert_eq!(bits(&ivf.search(q, k, 16, &mut st)), bits(&flat::search(&base, q, k)), "query {qi}");
+                    assert_eq!(st.codes_scanned as usize, 3000 + ivf.copies());
+                    // Partial probes: no id twice, and never worse than the
+                    // same probes on the unreplicated lists would allow.
+                    let hits = ivf.search(q, k, 5, &mut st);
+                    let distinct: HashSet<u32> = hits.iter().map(|h| h.id).collect();
+                    assert_eq!(distinct.len(), hits.len(), "query {qi}: an id was returned twice");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replication_only_adds_to_what_a_probe_finds() {
+        // Same centroids and home lists, so the same lists are probed; each
+        // holds its home vectors plus copies. Recall at every nprobe is at
+        // least the unreplicated one, per query.
+        let base = skewed_clusters(3000, 24, 30, 37);
+        let queries = skewed_clusters(40, 24, 30, 38);
+        let plain = Ivf::build(&base, &params(24, 1.2, 5)).unwrap();
+        let ivf = Ivf::build(&base, &replicated(24, 1.2, 5, 0.15, SecondList::Closest)).unwrap();
+        let (mut st, mut gained) = (QueryStats::default(), 0);
+        for qi in 0..queries.len() {
+            let q = queries.row(qi);
+            let truth: HashSet<u32> = flat::search(&base, q, 10).iter().map(|h| h.id).collect();
+            for nprobe in 1..=24 {
+                let found = |ivf: &Ivf, st: &mut QueryStats| ivf.search(q, 10, nprobe, st).iter().filter(|h| truth.contains(&h.id)).count();
+                let (with, without) = (found(&ivf, &mut st), found(&plain, &mut st));
+                assert!(with >= without, "query {qi}, nprobe {nprobe}: {with} < {without}");
+                gained += with - without;
+            }
+        }
+        assert!(gained > 0, "replication found nothing extra on this data");
+    }
+
+    #[test]
+    fn replicate_on_a_finished_partition_equals_building_with_replication() {
+        let base = skewed_clusters(3000, 32, 12, 39);
+        let plain = Ivf::build(&base, &params(16, 1.2, 4)).unwrap();
+        for second in [SecondList::Closest, SOAR] {
+            let rep = Replication::new(0.1, second);
+            let built = Ivf::build(&base, &IvfParams { replication: Some(rep), ..params(16, 1.2, 4) }).unwrap();
+            let mut added = Ivf::build(&base, &params(16, 1.2, 4)).unwrap();
+            added.replicate(&base, 1.2, Some(&rep)).unwrap();
+            assert_eq!((&added.offsets, &added.ids, added.fingerprint), (&built.offsets, &built.ids, built.fingerprint));
+            assert_eq!(added.stored_rows().data, built.stored_rows().data);
+            let (a, b) = (added.replication.as_ref().unwrap(), built.replication.as_ref().unwrap());
+            assert_eq!((a.copies, a.tau, a.skipped_full, a.not_closest, a.capacity), (b.copies, b.tau, b.skipped_full, b.not_closest, b.capacity));
+            assert_eq!((added.stats.copies, added.stats.capacity, added.stats.max_list), (built.stats.copies, built.stats.capacity, built.stats.max_list));
+            assert_eq!(added.stats.pct_not_top1, plain.stats.pct_not_top1);
+            // Switching the rule on a replicated index, and removing the
+            // copies again, both start from the home partition.
+            let other = Replication::new(0.05, SecondList::Closest);
+            added.replicate(&base, 1.2, Some(&other)).unwrap();
+            let direct = Ivf::build(&base, &IvfParams { replication: Some(other), ..params(16, 1.2, 4) }).unwrap();
+            assert_eq!((&added.ids, added.fingerprint), (&direct.ids, direct.fingerprint));
+            added.replicate(&base, 1.2, None).unwrap();
+            assert_eq!((&added.offsets, &added.ids, added.fingerprint), (&plain.offsets, &plain.ids, plain.fingerprint));
+            assert!(added.replication.is_none() && added.stats.copies == 0);
+            assert_eq!(added.stats.capacity, plain.stats.capacity);
+        }
+    }
+
+    #[test]
+    fn replication_is_deterministic_across_threads() {
+        let base = skewed_clusters(3000, 32, 12, 40);
+        let build_with = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| Ivf::build(&base, &replicated(16, 1.05, 42, 0.15, SOAR)).unwrap())
+        };
+        let a = build_with(1);
+        for threads in [2, 7] {
+            let b = build_with(threads);
+            assert_eq!((&a.offsets, &a.ids, a.fingerprint), (&b.offsets, &b.ids, b.fingerprint));
+            assert_eq!(a.replication, {
+                // Times differ; everything else must not.
+                let mut r = b.replication.clone().unwrap();
+                r.select_time = a.replication.as_ref().unwrap().select_time;
+                Some(r)
+            });
+        }
+    }
+
+    #[test]
+    fn bad_replication_parameters_are_clear_errors() {
+        let base = random_unit(200, 8, 41);
+        let err = |rep: Replication| Ivf::build(&base, &IvfParams { replication: Some(rep), ..params(4, 1.2, 1) }).err().unwrap();
+        for beta in [0.0, -0.1, 1.5, f64::NAN] {
+            assert!(matches!(err(Replication::new(beta, SecondList::Closest)), IvfError::BadReplication(_)), "beta {beta}");
+        }
+        for lambda in [-1.0, f32::NAN, f32::INFINITY] {
+            assert!(matches!(err(Replication::new(0.1, SecondList::Soar { lambda })), IvfError::BadReplication(_)));
+        }
+        assert!(err(Replication::new(2.0, SecondList::Closest)).to_string().contains("beta must be in (0, 1]"));
+        // A single list has no second list: no copies, no error.
+        let one = Ivf::build(&base, &replicated(1, 1.2, 1, 0.1, SecondList::Closest)).unwrap();
+        assert_eq!(one.copies(), 0);
+        // β = 1: every vector gets a copy when the lists have room.
+        let all = Ivf::build(&base, &replicated(4, f64::INFINITY, 1, 1.0, SOAR)).unwrap();
+        assert_eq!(all.copies(), 200);
+    }
+
+    #[test]
+    fn build_memory_estimate_with_replication() {
+        let codes = CodeParams { tier2_bits: 6, ..CodeParams::default() };
+        let plain = IvfParams { store_rows: false, codes: Some(codes), ..IvfParams::new(2200, 1.2) };
+        let with = IvfParams { replication: Some(Replication::new(0.1, SecondList::Closest)), ..plain.clone() };
+        let (n, copies) = (8_841_823u64, 884_182u64);
+        let (a, b) = (estimate_build_memory(n as usize, 256, &plain), estimate_build_memory(n as usize, 256, &with));
+        // Per copy: an id, a 32-byte code and a scale. Tier 2 does not grow.
+        assert_eq!(b.finished - a.finished, copies * (4 + 32 + 2));
+        // While encoding: the row-major code, its block, both scales, the id.
+        assert_eq!(b.encode_tier1 - a.encode_tier1, copies * (4 + 32 + 32 + 6));
+        // Ranking the margins: 8 B per vector and 8 B per copy next to the top-8.
+        assert_eq!(b.assign - a.assign, 8 * n + 8 * copies);
+        assert_eq!(b.train, a.train);
     }
 }
