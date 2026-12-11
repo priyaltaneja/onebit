@@ -49,6 +49,18 @@
 //! **`--w1`**: the same queries one at a time, `search` vs `search_round`
 //! with a round of one, to show that the single-query path is unchanged.
 //!
+//! **`--rerank-profile`** (with `--group G` to cut every round into the
+//! consecutive groups of `G` a worker is handed): instead of the tables
+//! above, profile the tier-2 rerank of each group, to decide whether a
+//! *shared* rerank would pay (docs/engine/batch.md §12). Per group it counts
+//! the tier-2 records the group's queries ask for and how many of them more
+//! than one query asks for, and times (a) the round, (b) the per-query
+//! rerank of the group's candidates, cold (right after a scan) and hot
+//! (again at once), and (c) a prototype of the shared rerank: sort the
+//! (id, query) pairs, fetch and prefetch each distinct record once, score it
+//! for every query that asked. The prototype's hits are checked against the
+//! round's, bit for bit.
+//!
 //! Appends one JSON line per (tasks file, arm) to `--out` (default
 //! results/t4/roundbench.jsonl). `--machine JSON` is copied into every line:
 //! the caller's record of AC power, Low Power Mode and caffeinate.
@@ -57,7 +69,7 @@ use onebit::batch::{RoundLoop, RoundScratch, RoundStats};
 use onebit::budget::Budget;
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{F16Matrix, Matrix};
-use onebit::search::{Scratch, SearchParams, Searcher};
+use onebit::search::{Rerank, Scratch, SearchParams, Searcher, Tier2Kind, prefetch_read};
 use onebit::topk::Hit;
 use serde_json::{Value, json};
 use std::fs::OpenOptions;
@@ -232,6 +244,223 @@ fn bits(hits: &[Hit]) -> Vec<(u32, u32)> {
     hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
 }
 
+/// Buffers of the shared-rerank prototype (`--rerank-profile`), reused for
+/// every group: nothing in the timed part allocates after the first group.
+struct SharedRerank {
+    /// `(id << 16) | query`, sorted: the union of the group's candidates
+    /// with, for each record, the queries that asked for it.
+    pairs: Vec<u64>,
+    keys: Vec<Vec<u64>>,
+    /// Per query: `⟨q, anchor⟩` by list, NaN = not computed yet.
+    anchor: Vec<Vec<f32>>,
+    touched: Vec<Vec<u32>>,
+    q_sum: Vec<f32>,
+    hits: Vec<Vec<Hit>>,
+}
+
+impl SharedRerank {
+    fn new(w: usize, nlist: usize) -> Self {
+        Self {
+            pairs: Vec::new(),
+            keys: vec![Vec::new(); w],
+            anchor: vec![vec![f32::NAN; nlist]; w],
+            touched: vec![Vec::new(); w],
+            q_sum: vec![0.0; w],
+            hits: vec![Vec::new(); w],
+        }
+    }
+
+    /// Rerank the candidates of every query of a group in one pass over the
+    /// union of their ids: each distinct tier-2 record is prefetched once
+    /// and read once, and scored for each query that has it among its
+    /// candidates, with the operations of `Searcher::rerank_stage` (the same
+    /// scorer on the same record and query, plus the same `⟨q, anchor⟩`), so
+    /// the keys are the same bits. Returns (union build ns, scoring and
+    /// selection ns).
+    fn run(&mut self, searcher: &Searcher, queries: &[&[f32]], cands: &[Vec<Hit>], k: usize, prefetch: usize) -> (u64, u64) {
+        let (ivf, codes) = (searcher.ivf(), searcher.codes());
+        let t0 = Instant::now();
+        self.pairs.clear();
+        for (i, c) in cands.iter().enumerate() {
+            self.pairs.extend(c.iter().map(|h| (h.id as u64) << 16 | i as u64));
+        }
+        self.pairs.sort_unstable();
+        let t1 = Instant::now();
+        let kind = codes.params.tier2.expect("these codes were built without tier 2");
+        let (bits, scorer) = (codes.params.tier2_bits, codes.tier2_scorer);
+        for (i, q) in queries.iter().enumerate() {
+            for &list in &self.touched[i] {
+                self.anchor[i][list as usize] = f32::NAN;
+            }
+            self.touched[i].clear();
+            self.keys[i].clear();
+            self.q_sum[i] = q.iter().sum();
+        }
+        let pairs = &self.pairs;
+        for (j, &pair) in pairs.iter().enumerate() {
+            if prefetch > 0
+                && let Some(&ahead) = pairs.get(j + prefetch)
+                && ahead >> 16 != pairs[j + prefetch - 1] >> 16
+            {
+                // Once per distinct record.
+                let id = (ahead >> 16) as u32;
+                prefetch_read(codes.tier2_record(id));
+                if kind == Tier2Kind::Residual {
+                    prefetch_read(std::slice::from_ref(&ivf.list_of[id as usize]));
+                }
+            }
+            let (id, i) = ((pair >> 16) as u32, (pair & 0xffff) as usize);
+            let q = queries[i];
+            let mut score = scorer.score(q, self.q_sum[i], bits, codes.tier2_record(id));
+            if kind == Tier2Kind::Residual {
+                let list = ivf.list_of[id as usize];
+                let anchor = &mut self.anchor[i];
+                if anchor[list as usize].is_nan() {
+                    anchor[list as usize] = onebit::flat::dot(ivf.anchors.row(list as usize), q);
+                    self.touched[i].push(list);
+                }
+                score += anchor[list as usize];
+            }
+            self.keys[i].push(onebit::collect::key(score, id));
+        }
+        for (keys, hits) in self.keys.iter_mut().zip(&mut self.hits).take(queries.len()) {
+            let k = k.min(keys.len());
+            hits.clear();
+            if k > 0 {
+                if k < keys.len() {
+                    onebit::collect::select_best(keys, k);
+                }
+                keys[..k].sort_unstable_by(|a, b| b.cmp(a));
+                hits.extend(keys[..k].iter().map(|&key| onebit::collect::unkey(key)));
+            }
+        }
+        (t1.duration_since(t0).as_nanos() as u64, t1.elapsed().as_nanos() as u64)
+    }
+}
+
+/// `--rerank-profile`: see the module docs. One JSON line per tasks file.
+#[allow(clippy::too_many_arguments)]
+fn rerank_profile(
+    searcher: Searcher,
+    queries: &Matrix,
+    params: SearchParams<'static>,
+    groups: &[Vec<usize>],
+    reps: usize,
+    path: &str,
+    g: usize,
+    machine: &Value,
+    out: &mut std::fs::File,
+) {
+    let (ivf, codes) = (searcher.ivf(), searcher.codes());
+    let (nprobe, kprime, k) = (params.budget.cap(ivf.nlist), params.kprime, params.k);
+    let max_w = groups.iter().map(Vec::len).max().unwrap();
+    let mut round = RoundScratch::new(&searcher, max_w, nprobe, kprime, k);
+    let mut single = Scratch::with_capacity(&searcher, kprime, k);
+    let mut shared = SharedRerank::new(max_w, ivf.nlist);
+    // The cache state a rerank starts from in the round path: right after
+    // the group's shared scan. A round without a rerank reproduces it.
+    let scan_only = SearchParams { rerank: Rerank::None, ..params };
+
+    // Per group: the counts (deterministic) and the per-repeat times.
+    let mut counts: Vec<[f64; 3]> = Vec::with_capacity(groups.len()); // requests, distinct, asked for by >= 2
+    let mut times: Vec<Vec<[u64; 7]>> = vec![Vec::with_capacity(reps); groups.len()];
+    let mut cands: Vec<Vec<Vec<Hit>>> = Vec::with_capacity(groups.len());
+    for rows in groups {
+        let local: Vec<&[f32]> = rows.iter().map(|&r| queries.row(r)).collect();
+        searcher.search_round(&local, &params, &mut round);
+        let c: Vec<Vec<Hit>> = (0..rows.len()).map(|i| round.query(i).candidates().to_vec()).collect();
+        // The prototype must return the round's hits, bit for bit.
+        shared.run(&searcher, &local, &c, k, params.prefetch);
+        for i in 0..rows.len() {
+            if bits(&shared.hits[i]) != bits(round.hits(i)) {
+                die(&format!("{path}: the shared-rerank prototype differs from the round on query {i} of group {rows:?}"));
+            }
+            if bits(searcher.rerank(local[i], &c[i], &params, &mut single)) != bits(round.hits(i)) {
+                die(&format!("{path}: Searcher::rerank differs from the round on query {i} of group {rows:?}"));
+            }
+        }
+        let mut ids: Vec<u32> = c.iter().flatten().map(|h| h.id).collect();
+        ids.sort_unstable();
+        let requests = ids.len();
+        let (mut distinct, mut multi, mut at) = (0usize, 0usize, 0usize);
+        while at < ids.len() {
+            let run = ids[at..].iter().take_while(|&&x| x == ids[at]).count();
+            distinct += 1;
+            multi += (run > 1) as usize;
+            at += run;
+        }
+        counts.push([requests as f64, distinct as f64, multi as f64]);
+        cands.push(c);
+    }
+    for _ in 0..reps {
+        for (gi, rows) in groups.iter().enumerate() {
+            let local: Vec<&[f32]> = rows.iter().map(|&r| queries.row(r)).collect();
+            let c = &cands[gi];
+            // (0, 1) the round as built, and the rerank stage inside it.
+            let t = Instant::now();
+            searcher.search_round(black_box(&local), &params, &mut round);
+            black_box(round.hits(0));
+            let total = t.elapsed().as_nanos() as u64;
+            let in_round: u64 = (0..rows.len()).map(|i| round.query_stats(i).rerank_ns).sum();
+            // (2) per-query rerank, cold: after a scan of the group.
+            searcher.search_round(&local, &scan_only, &mut round);
+            let t = Instant::now();
+            for (q, c) in local.iter().zip(c) {
+                black_box(searcher.rerank(q, c, &params, &mut single));
+            }
+            let cold = t.elapsed().as_nanos() as u64;
+            // (3) the same again at once: every record is in cache.
+            let t = Instant::now();
+            for (q, c) in local.iter().zip(c) {
+                black_box(searcher.rerank(q, c, &params, &mut single));
+            }
+            let hot = t.elapsed().as_nanos() as u64;
+            // (4, 5) the shared prototype, cold.
+            searcher.search_round(&local, &scan_only, &mut round);
+            let (union_ns, score_ns) = shared.run(&searcher, black_box(&local), c, k, params.prefetch);
+            black_box(&shared.hits);
+            // (6) and hot.
+            let (_, score_hot) = shared.run(&searcher, black_box(&local), c, k, params.prefetch);
+            times[gi].push([total, in_round, cold, hot, union_ns, score_ns, score_hot]);
+        }
+    }
+    let col = |j: usize| -> f64 { mean(&times.iter().map(|s| median_u64(&mut s.iter().map(|x| x[j]).collect::<Vec<_>>()) / 1e6).collect::<Vec<_>>()) };
+    let [round_ms, in_round, cold, hot, union_ms, score_ms, score_hot] = [col(0), col(1), col(2), col(3), col(4), col(5), col(6)];
+    let cnt = |j: usize| mean(&counts.iter().map(|c| c[j]).collect::<Vec<_>>());
+    let (requests, distinct, multi) = (cnt(0), cnt(1), cnt(2));
+    // Means over groups of the per-group fractions.
+    let multi_records = mean(&counts.iter().map(|c| c[2] / c[1].max(1.0)).collect::<Vec<_>>());
+    let dup_requests = mean(&counts.iter().map(|c| 1.0 - c[1] / c[0].max(1.0)).collect::<Vec<_>>());
+    let w_mean = groups.iter().map(Vec::len).sum::<usize>() as f64 / groups.len() as f64;
+    println!(
+        "\n{path} (groups of {g}): {} groups, mean size {w_mean:.2}\n  tier-2 requests/group {requests:.0}, distinct records {distinct:.0}, asked for by >= 2 queries {multi:.0} \
+         ({:.1}% of the records); requests a shared fetch saves {:.1}%\n  round {round_ms:.3} ms; rerank inside it {in_round:.3} ms ({:.1}% of the round)\n  \
+         per-query rerank of the group: cold {cold:.3} ms, hot {hot:.3} ms (memory wait {:.0}% of cold)\n  \
+         shared prototype: union build {union_ms:.3} ms + score {score_ms:.3} ms (hot {score_hot:.3})\n  \
+         round time saved: {:+.2}% as built (union build included), {:+.2}% if the union were free",
+        groups.len(),
+        100.0 * multi_records,
+        100.0 * dup_requests,
+        100.0 * in_round / round_ms,
+        100.0 * (1.0 - hot / cold),
+        100.0 * (cold - union_ms - score_ms) / round_ms,
+        100.0 * (cold - score_ms) / round_ms,
+    );
+    let line = json!({
+        "bench": "rerank-profile", "tasks": path, "group": g, "groups": groups.len(), "mean_group_size": w_mean,
+        "nprobe": nprobe, "kprime": kprime, "k": k, "reps": reps, "tier2_bytes": codes.tier2_bytes, "prefetch": params.prefetch,
+        "requests_per_group": requests, "distinct_records_per_group": distinct, "multi_requested_records_per_group": multi,
+        "multi_requested_record_fraction": multi_records, "duplicate_request_fraction": dup_requests,
+        "round_ms": round_ms, "rerank_in_round_ms": in_round, "rerank_share_of_round": in_round / round_ms,
+        "per_query_rerank_ms": {"cold": cold, "hot": hot},
+        "shared_rerank_ms": {"union_build": union_ms, "score": score_ms, "score_hot": score_hot},
+        "round_saving": {"as_built": (cold - union_ms - score_ms) / round_ms, "union_free": (cold - score_ms) / round_ms},
+        "kernel": onebit::kernel::Kernel::detect().name(), "arch": std::env::consts::ARCH,
+        "machine": machine, "git": index::git_sha(),
+    });
+    writeln!(out, "{line}").unwrap_or_else(|e| die(&format!("--out: {e}")));
+}
+
 fn main() {
     let args = Args(std::env::args().skip(1).collect());
     let dir = args.str("index").unwrap_or_else(|| die("--index DIR is required"));
@@ -267,7 +496,9 @@ fn main() {
         die("the first arm must be 'unbatched' (it is the reference for the bit-identity check and the savings)");
     }
 
-    let params = SearchParams::new(Budget::Fixed(nprobe), kprime, k);
+    let mut params = SearchParams::new(Budget::Fixed(nprobe), kprime, k);
+    // Tier-2 prefetch distance (0 = none): only to show what the rerank costs without it.
+    params.prefetch = args.or("prefetch", params.prefetch);
     println!(
         "roundbench: {dir} (n {} + {} copies, nlist {}, dim {}), nprobe {nprobe}, k' {kprime}, k {k}, {reps} reps, kernel {}",
         ivf.n(),
@@ -285,9 +516,19 @@ fn main() {
 
     for path in tasks {
         let mut rounds = read_rounds(path, queries.len());
-        rounds.truncate(max_rounds);
+        if !args.has("rerank-profile") {
+            rounds.truncate(max_rounds);
+        }
         if rounds.is_empty() {
             die(&format!("{path}: no rounds"));
+        }
+        if args.has("rerank-profile") {
+            let g: usize = args.or("group", usize::MAX).max(1);
+            let mut groups: Vec<Vec<usize>> = rounds.iter().flat_map(|r| r.chunks(g).map(<[usize]>::to_vec)).collect();
+            groups.truncate(max_rounds);
+            let g = groups.iter().map(Vec::len).max().unwrap();
+            rerank_profile(searcher, &queries, params, &groups, reps, path, g, &machine, &mut out);
+            continue;
         }
         let max_w = rounds.iter().map(Vec::len).max().unwrap();
         let mut bench = Bench {

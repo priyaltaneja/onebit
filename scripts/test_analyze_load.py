@@ -724,6 +724,124 @@ def test_grouped_trace_is_simulated_as_groups_and_reports_its_sharing():
     assert one_width["metrics_ns"]["ratio_round_p95"]["value"] == pytest.approx(1.0)  # one width: SRPT is FIFO
 
 
+# --- T4, idea 1: cross-round groups (--group-scope queue) ---------------------
+
+
+def test_queue_scope_simulator_by_hand():
+    # One server, g = 3. A (1 sub-query, 2 units) at 0; B (2 sub-queries, 1
+    # unit each) at 1; C (1 sub-query, 1 unit) at 1.5; D (1, 1 unit) at 9.
+    #   t = 0: only A is released -> a group of one (never waits), done 2
+    #   t = 2: B0, B1, C0 are queued -> one group across two rounds, 3 units, done 5
+    #   t = 9: D alone
+    arr, svc, rnd = [0, 1, 1, 1.5, 9], [2, 1, 1, 1, 1], [0, 1, 1, 2, 3]
+    start, done, job = al.simulate_queue_scope(arr, svc, rnd, 1, 3)
+    assert start.tolist() == [0, 2, 2, 2, 9] and done.tolist() == [2, 5, 5, 5, 10] and job.tolist() == [0, 1, 1, 1, 2]
+    # g = 2 cuts the queue in runs of two: (B0, B1) then (C0).
+    assert al.simulate_queue_scope(arr, svc, rnd, 1, 2)[1].tolist() == [2, 4, 4, 5, 10]
+    # g = 1 is the plain FIFO queue.
+    assert np.array_equal(al.simulate_queue_scope(arr, svc, rnd, 1, 1)[1], al.simulate_fifo(arr, svc, 1)[1])
+    # The group's service: a saving only for groups of two or more, a
+    # smaller one when the group spans rounds. (B0, B1, C0) spans: 3 x 0.9.
+    saving = lambda total, n, spans: total * (1 - (0 if n == 1 else 0.1 if spans else 0.2))  # noqa: E731
+    assert al.simulate_queue_scope(arr, svc, rnd, 1, 3, saving)[1].tolist() == pytest.approx([2, 4.7, 4.7, 4.7, 10])
+    assert al.simulate_queue_scope(arr, svc, rnd, 1, 2, saving)[1].tolist() == pytest.approx([2, 3.6, 3.6, 4.6, 10])
+    # Two servers: the second one takes B at its release, without waiting for C.
+    start, done, job = al.simulate_queue_scope(arr, svc, rnd, 2, 3)
+    assert start.tolist() == [0, 1, 1, 2, 9] and done.tolist() == [2, 3, 3, 3, 10]
+
+
+def _cross_round_run(seed: int, w: int = 5, g: int = 4, n_rounds: int = 3000, c: int = 3, rho: float = 0.85) -> pd.DataFrame:
+    """An ideal trace of cross-round grouped service (`simulate_queue_scope`):
+    a free server takes the next up to g released sub-queries of any round.
+    Each sub-query probes 10 lists; a group of n loads 10 + 5 (n - 1)."""
+    rng = np.random.default_rng(seed)
+    n = n_rounds * w
+    service = rng.exponential(60_000, n).round()
+    release = np.repeat(np.cumsum(rng.exponential(w * 60_000 / (rho * c), n_rounds)), w).round()
+    rnd = np.repeat(np.arange(n_rounds), w)
+    start, done, job = al.simulate_queue_scope(release, service, rnd, c, g)
+    size = np.bincount(job)[job]
+    rows = [_row(int(rnd[i]), 0, i % w, int(release[i]), int(start[i]), int(done[i]), worker=int(job[i]) % c)
+            + [int(size[i]), int(10 + 5 * (size[i] - 1))] for i in range(n)]
+    df = pd.DataFrame(rows, columns=COLS + ["group", "group_list_loads"])
+    df["lists_probed"] = 10
+    return df
+
+
+def test_cross_round_groups_are_simulated_and_rounds_keep_their_own_latency():
+    # Rounds of 5 served in groups of up to 4: the fifth sub-query of a round
+    # is left in the queue and joins whatever is released next.
+    w, g, c = 5, 4, 3
+    df = _cross_round_run(41, w, g, c=c)
+    # The trace has what the scope is for: groups that span rounds. (Workers
+    # are numbered by job here, so (worker, dequeue) can merge two groups
+    # that started at the same instant only if they share job % c: they do not.)
+    jobs = df.groupby(["worker", "t_dequeue_ns"])
+    spans = jobs["task"].nunique() > 1
+    assert spans.sum() > 100 and (jobs.size() <= g).all()
+    res = al.analyze(_meta(workers=c, group=g, group_scope="queue"), df, n_boot=30)
+    m, gr = res["metrics_ns"], res["grouping"]
+    # Round latency is each member's own round: last completion of the
+    # round's sub-queries minus the round's release, whatever groups served them.
+    rounds = df.assign(response=df["t_done_ns"] - df["t_intended_ns"]).groupby("task")["response"].max()
+    for p in (50, 95, 99):
+        assert m[f"round_p{p}"]["value"] == al.pct(rounds.to_numpy(), p)
+    # The simulation serves the recorded groups, each from its last member's
+    # release: an ideal cross-round trace has ratio 1.
+    for p in al.ROUND_PCTS:
+        assert m[f"ratio_round_p{p}"]["value"] == pytest.approx(1.0), p
+    assert gr["group_scope"] == "queue" and gr["grouped"]
+    multi = jobs.size() > 1
+    assert (gr["n_multi_member_groups"], gr["n_cross_round_groups"]) == (int(multi.sum()), int((spans & multi).sum()))
+    assert 0 < gr["cross_round_group_fraction"] <= 1
+    assert gr["mean_group_size"] == pytest.approx(len(df) / len(jobs))
+    assert gr["shared_scan_fraction"] == pytest.approx(1 - (10 + 5 * (jobs.size() - 1)).sum() / (10 * len(df)))
+    # A group's time is counted once.
+    first = df.drop_duplicates(["worker", "t_dequeue_ns"])
+    busy = (first["t_done_ns"] - first["t_dequeue_ns"]).sum()
+    span = df["t_intended_ns"].max() - df["t_intended_ns"].min()
+    assert res["utilisation"] == pytest.approx(busy / (c * span))
+    md = al.render_markdown(res)
+    assert "group scope: queue" in md and "span more than one round" in md
+
+    # Round-scope groups report no cross-round group, and their scope.
+    rs = al.analyze(_meta(workers=3, group=4), _grouped_run(31, 8, 4), n_boot=30)["grouping"]
+    assert (rs["group_scope"], rs["n_cross_round_groups"], rs["cross_round_group_fraction"]) == ("round", 0, 0.0)
+    assert "group scope" not in al.render_markdown(al.analyze(_meta(workers=3, group=4), _grouped_run(31, 8, 4), n_boot=30))
+
+    # Pooled runs, and a second seed.
+    a, b = _cross_round_run(42, 6, 4, n_rounds=800), _cross_round_run(43, 6, 4, n_rounds=800)
+    meta = _meta(workers=3, group=4, group_scope="queue")
+    pooled = al.analyze(*al.pool_runs([(meta, a), (meta, b)]), n_boot=30)
+    assert pooled["metrics_ns"]["ratio_round_p95"]["value"] == pytest.approx(1.0)
+    assert pooled["grouping"]["n_cross_round_groups"] > 0
+
+
+def test_a_cross_round_job_cannot_start_before_its_last_member_is_released():
+    # One server, measured slower than ideal. A (released at 0) is recorded
+    # as served 0-100. A cross-round group {B (released at 10), C (released
+    # at 500)} is recorded as dequeued at 600 and done at 650 (50 of service).
+    # D and E only make the trace long enough to analyse.
+    #   Ideal queue handed these groups: A 0-100; the group cannot start
+    #   before C exists, so 500-550: B's round takes 540, C's 50.
+    #   (Started at A's completion it would be 100-150, and C's round would
+    #   have finished 350 before it was released.)
+    rows = [_row(0, 0, 0, 0, 0, 100) + [1, 0],
+            _row(1, 0, 0, 10, 600, 650) + [2, 0],
+            _row(2, 0, 0, 500, 600, 650) + [2, 0],
+            _row(3, 0, 0, 5000, 5000, 5100) + [1, 0],
+            _row(4, 0, 0, 9000, 9000, 9100) + [1, 0]]
+    df = pd.DataFrame(rows, columns=COLS + ["group", "group_list_loads"])
+    res = al.analyze(_meta(workers=1, group=2, group_scope="queue"), df, n_boot=20)
+    m = res["metrics_ns"]
+    # Simulated round latencies: 100, 540, 50, 100, 100 -> the largest is B's.
+    assert max(m[k]["value"] for k in m if k.startswith("sim_round_p")) == 540
+    assert min(m[k]["value"] for k in m if k.startswith("sim_round_p")) >= 50
+    # Measured: A 100, B 640, C 150.
+    assert max(m[k]["value"] for k in m if k.startswith("round_p")) == 640
+    assert res["grouping"]["n_cross_round_groups"] == 1
+
+
 def test_ungrouped_records_are_unchanged_by_the_group_columns():
     # A run without --group: adding the two columns as the generator writes
     # them (group = 1, loads = lists probed) changes no number.

@@ -308,6 +308,37 @@ fn build_then_bench_then_load_from_the_saved_index() {
             assert!(y[loads].parse::<u32>().unwrap() <= 8);
         }
     }
+    // ---- --group-scope queue: groups across rounds, the same answers --------
+    // The default scope leaves the config (and so the hash) as it was.
+    assert!(batched["config"].get("group_scope").is_none());
+    assert_eq!((&batched["run"]["group_scope"], &batched["run"]["cross_round_groups"]), (&serde_json::json!("round"), &serde_json::json!(0)));
+    // Overloaded on purpose (one worker, a rate far above its capacity), so
+    // that sub-queries of several rounds are queued at every dequeue.
+    let (queue, queue_csv) = grouped("g3q", &["--engine", "batched", "--group", "3", "--group-scope", "queue", "--workers", "1", "--rate", "200000"]);
+    assert_eq!((&queue["config"]["group"], &queue["config"]["group_scope"]), (&serde_json::json!(3), &serde_json::json!("queue")));
+    assert_ne!(queue["config_hash"], batched["config_hash"]);
+    assert_eq!(queue["run"]["group_buffers_grew"], false);
+    assert!(queue["run"]["cross_round_groups"].as_u64().unwrap() > 0, "no group spanned two rounds: {}", queue["run"]);
+    assert!(queue["run"]["mean_group_size"].as_f64().unwrap() > 1.4, "queue scope should fill groups beyond a round's remainder");
+    let c = rows(&queue_csv);
+    assert_eq!(a.len(), c.len());
+    let mut members: std::collections::HashMap<(&str, &str), Vec<usize>> = std::collections::HashMap::new();
+    for (i, (x, y)) in a.iter().zip(&c).enumerate() {
+        for col in [task_id, round, pos, qidx, results, codes, lists] {
+            assert_eq!(x[col], y[col], "queue scope, row {i}, column {col}");
+        }
+        members.entry((&y[worker], &y[tdeq])).or_default().push(i);
+    }
+    for rows_of in members.values() {
+        let first = &c[rows_of[0]];
+        assert!(rows_of.len() <= 3 && first[group] == rows_of.len().to_string(), "a group of {} recorded as {}", rows_of.len(), first[group]);
+        assert!(rows_of.iter().all(|&i| c[i][tdone] == first[tdone] && c[i][loads] == first[loads]));
+    }
+    let err = run_refused(dir, load, &["--engine", "null", "--group-scope", "queue", "--rate", "100", "--tasks", "5"]);
+    assert!(err.contains("--group-scope queue is for --group"), "{err}");
+    let err = run_refused(dir, load, &["--engine", "null", "--group", "2", "--group-scope", "window", "--rate", "100", "--tasks", "5"]);
+    assert!(err.contains("--group-scope must be round or queue"), "{err}");
+
     let err = run_refused(dir, load, &["--engine", "null", "--group", "2", "--mode", "dispersed", "--rate", "100", "--tasks", "5"]);
     assert!(err.contains("--group") && err.contains("burst"), "{err}");
     let err = run_refused(dir, load, &["--engine", "null", "--max-union-lists", "9", "--rate", "100", "--tasks", "5"]);

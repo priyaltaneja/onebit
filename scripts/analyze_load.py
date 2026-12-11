@@ -85,6 +85,27 @@ members of a group share `worker`, `t_dequeue_ns` and `t_done_ns`.
 - Per run: **mean group size** and the **shared-scan fraction realised**,
   `1 − Σ group_list_loads ÷ Σ lists_probed` (0 for an engine that shares
   nothing, and for `g = 1`).
+
+Cross-round groups (`load --group g --group-scope queue`). A group may then
+hold sub-queries of several rounds (the next g in the queue, in discipline
+order). Nothing in the CSV changes; what changes is what a group *is*:
+
+- **Round latency still uses each member's own round**: the round of a
+  sub-query is its (task, round_idx), whatever group served it.
+- **The simulated job of a group becomes available when its last member is
+  released** (`max` of the members' release times; for a one-round group that
+  is the round's release, as before). It then holds one server for the
+  group's recorded service time and every member completes with it; a
+  member's simulated response is that completion minus its *own* release.
+- Unlike the groups of a burst, cross-round groups **depend on timing** (on
+  what was queued at each dequeue), so the simulation is an ideal queue
+  *handed the recorded groups*, not one that forms its own. Under round-SRPT
+  or EDF a cross-round job is ordered by the round of its first member (the
+  discipline's pick); the T4 grid is FIFO, where the order is by release.
+  `simulate_queue_scope` is the ideal queue that does form its own groups
+  (used for predictions and by the tests).
+- Per run: `group_scope` and the **share of multi-member groups that span
+  more than one round**.
 """
 
 from __future__ import annotations
@@ -266,6 +287,47 @@ def simulate_policy(arrival, service, group, c: int, sched: str = "fifo", age_ns
             top[0] = key(top[4], top[5], top[1])  # falls or stays: still the top
     out = [np.empty(n, dtype=np.float64), np.empty(n, dtype=np.float64), np.empty(n, dtype=bool)]
     out[0][order], out[1][order], out[2][order] = start, done, shed
+    return tuple(out)
+
+
+def simulate_queue_scope(arrival, service, rnd, c: int, g: int, group_service=None):
+    """Ideal c-server FIFO queue with **cross-round grouped dequeue**
+    (`load --group g --group-scope queue`): whenever a server is free and
+    something is queued, it takes the next up to `g` released sub-queries in
+    release order (ties keep input order), whatever their rounds, and holds
+    them for one group service time; all of them complete together. It never
+    waits for a sub-query that has not been released.
+
+    `group_service(total, n, spans)` gives the group's service time from the
+    sum of its members' service times, its size and whether it spans more
+    than one round; the default is the sum (grouping without a saving).
+
+    Returns (start, done, job) in the input order; `job` numbers the groups
+    in the order they were served.
+    """
+    arrival = np.asarray(arrival, dtype=np.float64)
+    order = np.argsort(arrival, kind="stable")
+    a = arrival[order].tolist()
+    s = np.asarray(service, dtype=np.float64)[order].tolist()
+    r = np.asarray(rnd)[order].tolist()
+    n = len(a)
+    free = [-math.inf] * c
+    start, done, job = [0.0] * n, [0.0] * n, [0] * n
+    i = j_id = 0
+    while i < n:
+        t = max(free[0], a[i])
+        j = i + 1
+        while j < n and j - i < g and a[j] <= t:
+            j += 1
+        total = sum(s[i:j])
+        spans = any(r[m] != r[i] for m in range(i + 1, j))
+        d = t + (total if group_service is None else group_service(total, j - i, spans))
+        heapq.heapreplace(free, d)
+        for m in range(i, j):
+            start[m], done[m], job[m] = t, d, j_id
+        i, j_id = j, j_id + 1
+    out = [np.empty(n, dtype=np.float64), np.empty(n, dtype=np.float64), np.empty(n, dtype=np.int64)]
+    out[0][order], out[1][order], out[2][order] = start, done, job
     return tuple(out)
 
 
@@ -622,7 +684,12 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
     adm = (df["shed"] == 0).to_numpy()
     t_int = df["t_intended_ns"].to_numpy()[adm]
     _, j_first, j_of, j_size = np.unique(df["job"].to_numpy()[adm], return_index=True, return_inverse=True, return_counts=True)
-    j_arr, j_svc = t_int[j_first], df["service"].to_numpy()[adm][j_first]
+    j_svc = df["service"].to_numpy()[adm][j_first]
+    # A job can start once its last member is released. Members of a
+    # one-round group share one release; a cross-round group (`--group-scope
+    # queue`) has several.
+    j_arr = np.full(len(j_first), -np.inf)
+    np.maximum.at(j_arr, j_of, t_int)
     if pol["sched"] == "fifo":
         _, j_done = simulate_fifo(j_arr, j_svc, c)
     else:
@@ -731,6 +798,16 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
     list_loads = float((q["group_list_loads"].to_numpy()[served] / gsize[served]).sum())
     is_grouped = bool((gsize > 1).any())
     g_cfg = int(cfg.get("group", 1))
+    # Groups of two or more served members, and those whose members come from
+    # more than one round (possible only with `--group-scope queue`).
+    multi = q[served & (gsize > 1)]
+    if len(multi):
+        # One number per round; a job spans rounds when its members' differ.
+        rid_of = multi["task"].to_numpy() * (int(q["round_idx"].max()) + 1) + multi["round_idx"].to_numpy()
+        span = pd.Series(rid_of).groupby(multi["job"].to_numpy()).agg(["min", "max"])
+        n_multi, n_cross = int(len(span)), int((span["min"] != span["max"]).sum())
+    else:
+        n_multi = n_cross = 0
     q_attr = q
     if is_grouped:
         # Tail attribution regresses service on work: give it the group's work.
@@ -805,6 +882,9 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
             "list_scans": list_scans, "list_loads": list_loads,
             "shared_scan_fraction": float(1.0 - list_loads / list_scans) if list_scans > 0 else None,
             "service_per_query_mean_ns": float(busy.mean()), "service_per_query_p50_ns": float(pct(busy, 50)),
+            "group_scope": cfg.get("group_scope", "round"), "n_multi_member_groups": n_multi,
+            "n_cross_round_groups": n_cross,
+            "cross_round_group_fraction": float(n_cross / n_multi) if n_multi else 0.0,
         },
         "policy": {**pol, "age_ns": None if math.isinf(pol["age_ns"]) else pol["age_ns"], "label": policy_label(pol)},
         "n_queries": int(len(q)),
@@ -1005,6 +1085,12 @@ def render_markdown(res: dict) -> str:
             f"({gr['list_loads']:.0f} list loads for {gr['list_scans']:.0f} list scans); the service times above are per "
             f"group, per sub-query: mean {_ms(gr['service_per_query_mean_ns'])}, p50 {_ms(gr['service_per_query_p50_ns'])} ms. "
             "Members of a group complete together (no streaming); the simulation serves the recorded groups.")
+        if gr.get("group_scope", "round") != "round" or gr.get("n_cross_round_groups"):
+            lines.append(
+                f"- **group scope: {gr.get('group_scope')}** (groups may hold sub-queries of several rounds): "
+                f"{gr['n_cross_round_groups']} of {gr['n_multi_member_groups']} multi-member groups "
+                f"({100 * gr['cross_round_group_fraction']:.0f}%) span more than one round. Round latency is each "
+                "member's own round's; a simulated group starts no earlier than its last member's release.")
     lines += [
         "",
         f"| metric | value (ms) | 95% CI ({_boot_label(res)}, B = {res['n_boot']}) |",

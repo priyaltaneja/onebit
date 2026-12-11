@@ -8,6 +8,10 @@ Milestone T4. Spec: [PLAN.md](../../PLAN.md) §5 (the T4 paragraph: gate, design
 - `src/engine.rs`: `Engine::search_round` (default: a loop over `search`) and `BatchedEngine`.
 - `src/bin/roundbench.rs`, `scripts/t4_roundbench.py`: the microbenchmark.
 - `tests/zero_alloc.rs`: the round path does not allocate.
+- `src/loadgen.rs`: `GroupScope`, `SchedQueue::pop_group_any`, `serve_cross_round_group`: cross-round groups (§11).
+- `roundbench --rerank-profile`, `scripts/t4_report.py rerank-profile`: the shared-rerank profile (§12).
+
+Two follow-up ideas were tried after the kernel, each as a separately labelled variant: **cross-round groups** (§11: built, tested, in the timed grid, predicted not to help) and a **shared tier-2 rerank** (§12: profiled, below its gate, not built).
 
 Every time in this document was taken on an Apple M5 laptop **on battery**, with another build and test job running on the machine. Times are **provisional** (`ONEBIT_ALLOW_DIRTY_MACHINE=1`; the run records it). Work counters, sharing fractions and the bit-identity are deterministic.
 
@@ -149,7 +153,7 @@ trait Engine {
 - **`BatchedEngine { searcher, params, max_w, max_union_lists }`** overrides it with `Searcher::search_round`. Its scratch is a `RoundScratch`; its `search` is `Searcher::search` on slot 0. It is a second adapter rather than an override on `CodedEngine` because the per-worker state has another type, and a trait's associated type cannot differ per method.
 - The two engines return the same results and the same per-query work counters for the same calls, so a run with one and a run with the other differ in the scan and in nothing else. `recs[i].scan_ns` of a batched round is the query's share of the shared scan by codes scored; the shares add up to the scan time.
 
-What the load generator (T1's `src/loadgen.rs`) needs. **All five are now built** (`load --group G --engine batched`; design, tests, prediction and run commands in docs/eval.md §7c). The timed grid is still to run. The list as it was written before the integration:
+What the load generator (T1's `src/loadgen.rs`) needs. **All five are now built** (`load --group G --engine batched`; design, tests, prediction and run commands in docs/eval.md §7c). Item 1 says "of the same round"; `--group-scope queue` lifts that (§11). The timed grid is still to run. The list as it was written before the integration:
 
 1. **Hand a worker several sub-queries of one round at once.** Today a worker pops one sub-query. For T4 it pops up to `g` sub-queries *of the same round that are already in the queue* and calls `engine.search_round`. It must not wait for more to arrive: no window (PLAN §5). With burst arrival all `w` are in the queue at the same instant, so this is a pop-many, not a timer.
 2. **Choose `g`, the group size per worker.** This is the real design question, and it is a scheduling one. Handing the whole round to one worker maximises sharing and serialises the round: with idle workers, eight sub-queries on four workers finish in two service times unbatched, and in about seven on one worker batched (eight, less the saving). Batching only pays when workers are scarce, which is exactly the regime E3 found the tail in (queue wait 96 to 100% of the slowest 0.1%). A reasonable first rule: `g = ⌈w / workers⌉` when the queue is empty, the whole round when it is not; or simply sweep `g ∈ {1, 2, 4, 8, w}`. `max_union_lists` is the same knob expressed in lists.
@@ -216,7 +220,7 @@ How to read it:
 - **No AVX2 interleaved nest**, and the AVX2 block-outer nest is compiled for x86_64 but **has not been run** (this machine has no Rosetta): the kernel tests iterate `Kernel::available()`, so the first `cargo test` on the Linux box covers it.
 - **No clean-machine timing.** Battery, another job running.
 - **Groups are consecutive runs**, not chosen by overlap. Sorting the queries of a round so that neighbours share most would raise the sharing of a capped round; uncapped it changes nothing.
-- **The per-query stages are not batched**: routing (2,200 dot products per query, 3% of the round) and the rerank (4%) run once per query. Scoring the centroids for several queries per pass is the same idea one level up.
+- **The per-query stages are not batched**: routing (2,200 dot products per query, 3% of the round) and the rerank (4.6 to 4.8%) run once per query. Scoring the centroids for several queries per pass is the same idea one level up. Sharing the rerank was profiled and does not pay (§12).
 - **Tables for a wider group** (eight queries per pass) would need the accumulators in memory.
 
 ## 10. Questions an interviewer might ask
@@ -255,4 +259,109 @@ It is not measured; it is attributed. Reading a clock per block per query would 
 Nothing special. The inversion takes each query's own probe list, whatever its length; the rank-major walk simply runs out of ranks for the shorter ones. The property test draws ε budgets as often as fixed ones.
 
 **Is the shared scan cache-friendlier for the tier-2 rerank too?**
-No, and it was not expected to be. Tier 2 is read by id, `k′` records per query, and sub-queries of a round rarely share candidates in the way they share lists. The rerank is per query, unchanged.
+No. Tier 2 is read by id, `k′` records per query. Sub-queries of a real round do share candidates (a group of 8 repeats 22 to 30% of its tier-2 requests, §12), but sharing the *reads* saves nothing measurable: the prefetch already hides them, and each record must still be scored once per query that wants it. The rerank is per query, unchanged.
+
+**Why not batch across rounds? Unrelated queries share half their lists anyway.**
+They do (45 to 53% at w = 8, nprobe 220), and it is built: `--group-scope queue` (§11). Three things limit it. (1) A round already fills a group: with widths that are multiples of `g` and FIFO, "the next `g` in the queue" *is* "the next `g` of the head round", so the scope changes nothing until `g` exceeds the round. (2) Adding a second, unrelated round to a group adds only 0.2 to 1.1 points of saving, because the first round's members already shared with each other and the newcomers share at the chance rate. (3) A group completes together, so the first round now waits for the second round's scan. The replay of E3's traces predicts a worse tail than round scope (§11). Where it would pay is traffic with no rounds at all (w = 1): there the round scope has nothing to batch, and the queue scope batches exactly when a queue exists.
+
+**Does taking a group across rounds break the queue discipline, or starve anyone?**
+No. `pop_group_any(g)` returns what `g` consecutive `pop`s would return, in that order (a property test compares the two under random interleavings for FIFO, pure and aged round-SRPT, and EDF). The *sequence* in which sub-queries leave the queue is the discipline's; grouping only cuts it into runs. Round-SRPT's ageing bound is a statement about that sequence, so it holds unchanged, and a test replays T1's starvation scenario with grouped service.
+
+**The tier-2 reads are random access. Isn't the rerank waiting on memory, and wouldn't fetching a shared record once fix that?**
+It would be, without the prefetch: with it off the rerank is 13.9% of a round instead of 4.8%, and 1.8× as slow cold as hot. But the candidate list is known before the first record is touched, so the loop asks for the record eight candidates ahead, and the miss overlaps the scoring of the ones in between. What is left of the memory wait is at most 0.4% of a round. A shared fetch can only remove that, and it has to pay for finding the duplicates first (a sort of the group's `(id, query)` pairs: 1.3% of a round). Measured, §12.
+
+## 11. Cross-round groups (`--group-scope queue`): built, a separately labelled variant
+
+**The idea.** §8 found that the shuffled control gains 9 to 10% at w = 8: at nprobe 220 a query probes a tenth of all lists, so even unrelated queries share 45 to 53% of their list visits. Under load the queue holds sub-queries of several rounds. So let a free worker take up to `g` queued sub-queries **from any rounds**, not only from the round the discipline picked: the batch then grows with the queue, which is where the tail is.
+
+**Design** (`src/loadgen.rs`; the kernel and `search_round` are untouched, a group is a group):
+
+- `GroupScope::Round` (the default) is §7 as it was: same code path, same records, and `group_scope` enters the run's config, and so its hash, only when it is `queue`.
+- `GroupScope::Queue`: `SchedQueue::pop_group_any(g)` takes **the next `g` sub-queries the discipline would serve**, i.e. exactly what `g` consecutive `pop`s return, in that order, under one lock.
+
+  | discipline | members of a group, in order |
+  |---|---|
+  | FIFO | the next `g` records in the queue |
+  | round-SRPT (pure or aged) | the unserved records of the root round (the discipline's pick); when it is exhausted, those of the new root; … |
+  | EDF | the same, rounds by deadline |
+
+  Taking from a round only lowers (SRPT) or keeps (EDF) its key, so within one call a round is never left for another before it is empty: a group is whole remainders of rounds in discipline order plus at most one partial round at its end.
+- **No waiting window.** The group is what is queued at the instant of the dequeue; one record queued is a group of one, at once.
+- **No round starves.** The sequence in which sub-queries leave the queue is the discipline's, cut into runs of up to `g`. Round-SRPT's ageing bound (a round released at `t` with `r` unserved can only be passed by rounds released before `t + (r − 1)·age`) is a statement about that sequence and holds unchanged; FIFO and EDF serve in release order as before.
+- **Round latency is each member's own round's.** Every member is booked to its own round (`finish_member`); a round completes at the last `t_done` of its own members and releases its task's next round then.
+- **Timestamps.** All members share `t_dequeue` and `t_done`, the instant the group returns. That is §7's known pessimism, and here it has a second edge: a round's last member can sit in a group with another round's sub-queries and complete only when those are answered too.
+- **Deadline drops are per member**, because members now have different releases: a member dequeued past its own round's deadline is dropped alone (not searched, `t_done = t_dequeue`, `group = 1`); the rest are answered together and record the number actually answered.
+- **Bounded work**: at most `g` sub-queries per call; `max_union_lists` applies to the group as to any round. `g = 1` never enters the grouped worker.
+- **Zero allocation**: the worker's buffers (record indices, the dropped members, query references, work records, counts) are sized for `g` before the clock starts; `pop_group_any` drains the ring or advances heap roots in place.
+
+**Correctness of the results.** Nothing new is needed: `search_round` is bit-identical to `search` for *any* set of queries (§4 never uses that the queries belong together; the property test draws unrelated and repeated queries as often as neighbours). The load-generator test compares the ids every sub-query got under both scopes with the plain coded run.
+
+**What the scope can and cannot change.** A burst enqueues a whole round. With FIFO and every width a multiple of `g`, the queue always starts at a round boundary *and* at a group boundary, so "the next `g` of any round" is "the next `g` of the head round": **queue scope forms exactly the groups of round scope, at any load**. On the T4 grid (w = 4 and 8) that makes `g = 4, scope = queue` a replicate of `g = 4` by construction (a test asserts the identity; the replay shows 0% cross-round groups). The scope changes the groups only when `g` is larger than what round scope would take (`g > w`, or widths that are not multiples of `g`), under a discipline that reorders, or with drops. The arm that tests the idea is therefore **`g = 2w, scope = queue`**: one round when one is queued (the groups of round-scope `g = w`), two whole rounds when two or more are.
+
+**What a second round is worth** (`uv run scripts/t4_report.py savings-cross`: roundbench on consecutive rounds joined in pairs, one thread, nprobe 220, k′ 2,000; AC power, provisional):
+
+| rounds | group | shared-scan fraction | service saved | one round alone |
+|---|---|---:|---:|---:|
+| trecrag, real | 2 rounds of 4 | 0.562 | 12.0% | 10.9% |
+| bcp, real | 2 rounds of 4 | 0.581 | 10.9% | 10.6% |
+| trecrag, real | 2 rounds of 8 | 0.724 | 15.3% | 14.5% |
+| bcp, real | 2 rounds of 8 | 0.738 | 15.2% | 14.8% |
+| trecrag, shuffled | 2 rounds of 4 | 0.452 | 8.7% | 5.9% |
+| bcp, shuffled | 2 rounds of 8 | 0.665 | 11.8% | 10.4% |
+
+A second, unrelated round adds 0.2 to 1.1 points for real rounds. The shared fraction rises (0.44 → 0.56 at w = 4), but two real rounds of 4 save far less than one real round of 8 (13.6%, §8): the two rounds share lists with each other only at the chance rate.
+
+**Prediction** (`results/t4/whatif.md`, a replay of E3's traces through an ideal queue that forms cross-round groups, `analyze_load.simulate_queue_scope`; not a measurement). Change of round latency against the unbatched replay, median of the ten per-seed changes, real rounds:
+
+| w | arm | ρ 0.5: Δp95 / Δp99 | ρ 0.7 | ρ 0.8 | ρ 0.9 | groups that span rounds at ρ 0.9 |
+|---:|---|---|---|---|---|---:|
+| 4 | g = 4, round | +33% / +20% | +11% / −3% | −5% / −17% | −17% / −26% | – |
+| 4 | g = 4, queue | the same rows: the same groups | | | | 0% |
+| 4 | **g = 8, queue** | +33% / +64% | +47% / +33% | +30% / +5% | +4% / −8% | 18% |
+| 8 | g = 8, round | +35% / +21% | +8% / −6% | −3% / −16% | −23% / −29% | – |
+| 8 | **g = 16, queue** | +36% / +56% | +44% / +30% | +35% / +9% | +5% / −12% | 13% |
+
+So the prediction is that cross-round batching **does not help and costs tail latency** on fan-out rounds: the extra saving is about one point, and the price is that two rounds complete together on one worker. The timed grid has the arms (docs/eval.md §7c); the replay cannot credit the lighter memory traffic of fewer, longer scans, so the measurement decides.
+
+**Tests** (`cargo test --release --lib loadgen`, `--test zero_alloc`, `--test cli`, `uv run scripts/test_analyze_load.py`):
+
+- `a_cross_round_group_is_the_next_g_pops_under_every_discipline`: random interleavings, four disciplines, g ∈ {1, 2, 4, 8}; a group is short only when the queue is (never waits); queue capacity unchanged.
+- `cross_round_groups_take_the_picked_round_first_then_the_global_order`, `aged_srpt_with_cross_round_groups_cannot_starve_a_wide_round`, `fifo_cross_round_groups_of_aligned_widths_are_whole_rounds`.
+- `groups_span_rounds_only_with_queue_scope`: whole runs, 3 group sizes × 5 policies; groups span rounds with `queue` and never with `round`; every round's successor is released at its *own* members' last completion; capacities unchanged.
+- `cross_round_groups_drop_late_members_one_by_one`; `a_grouped_worker_never_waits_for_a_companion` (both scopes); `the_grouped_worker_with_groups_of_one_is_the_plain_worker` (both scopes); `grouped_and_batched_runs_return_the_results_of_the_plain_coded_run` (both scopes: per-member ids equal the coded engine's).
+- `the_grouped_dequeue_path_allocates_nothing` (both scopes, both engines); the CLI test (`--group-scope queue`: config key only when set, row-for-row results).
+- The analysis: `test_queue_scope_simulator_by_hand`, `test_cross_round_groups_are_simulated_and_rounds_keep_their_own_latency`, `test_a_cross_round_job_cannot_start_before_its_last_member_is_released`.
+
+Two deliberate bugs were used to check that the tests can fail: stopping `pop_group_any` after the first round (three tests fail) and booking a member's completion one nanosecond early (two fail).
+
+## 12. A shared tier-2 rerank: profiled, below its gate, not built
+
+**The idea.** After the shared scan each query reranks its own `k′` candidates: 2,000 random reads of 196-byte tier-2 records. Queries of one group have candidates in common. Build the union of the group's candidate ids, fetch (and prefetch) each record once, and score it for every query that has it. Each query's score for a record would be computed exactly as before, so the results would stay bit-identical.
+
+**The gate** was set before measuring: implement only if the profile shows a plausible saving of at least 2% of round time.
+
+**The profile** (`uv run scripts/t4_report.py rerank-profile`: `roundbench --rerank-profile` on the real index, nprobe 220, k′ 2,000, the first 105 rounds of each file cut into the groups a worker is handed, one thread; AC power, Low Power Mode off, **provisional** like every time in this document; the counts are deterministic; all 13 rows in `results/t4/rerank_profile.md`):
+
+| rounds | w | group of | records asked for by ≥ 2 queries | requests a shared fetch saves | rerank share of the round | per-query rerank ms: cold / hot | shared prototype ms: union + score | round saved: as built / union free |
+|---|---:|---:|---:|---:|---:|---|---|---|
+| trecrag, real | 8 | 4 | 17.1% | 18.2% | 4.7% | 0.205 / 0.195 | 0.055 + 0.207 | −1.32% / −0.05% |
+| trecrag, real | 8 | 8 | 23.9% | 29.9% | 4.8% | 0.410 / 0.391 | 0.116 + 0.419 | −1.50% / −0.10% |
+| bcp, real | 8 | 4 | 9.9% | 9.7% | 4.8% | 0.210 / 0.198 | 0.055 + 0.209 | −1.28% / +0.03% |
+| bcp, real | 8 | 8 | 21.3% | 22.0% | 4.8% | 0.417 / 0.396 | 0.115 + 0.421 | −1.49% / −0.05% |
+| trecrag, shuffled | 8 | 8 | 1.3% | 1.3% | 4.6% | 0.425 / 0.393 | 0.115 + 0.420 | −1.26% / +0.06% |
+| bcp, shuffled | 8 | 8 | 1.3% | 1.3% | 4.7% | 0.430 / 0.400 | 0.115 + 0.423 | −1.29% / +0.08% |
+| trecrag, real, **prefetch off** | 8 | 8 | 23.9% | 29.9% | 13.9% | 0.855 / 0.486 | 0.115 + 0.658 | +0.89% / +2.15% |
+
+- *records asked for by ≥ 2 queries*: share of the group's distinct tier-2 records that more than one of its queries has among its candidates. *requests saved*: 1 − distinct records ÷ (group size × k′).
+- *cold*: `Searcher::rerank` on each query's candidates right after a scan of the group (the state the rerank starts from in a round). *hot*: the same again at once, every record in cache. The difference is all the memory wait there is.
+- *shared prototype*: sort the group's `(id, query)` pairs (the union build), prefetch and read each distinct record once, score it with the NEON tier-2 scorer for every query that asked. Its hits are checked against the round's, bit for bit, before timing.
+
+**Decision: not built.**
+
+1. **The ceiling is below the gate.** The rerank is 4.6 to 4.8% of a batched round and real groups repeat at most 30% of their requests: if a repeated request cost nothing at all, the round would gain at most 1.4%.
+2. **A repeated request does not cost nothing.** A record's score depends on the query, so a shared record is still scored once per query that wants it, and scoring is where the time is.
+3. **The stage is compute-bound, not latency-bound, once the prefetch is on.** The reads are random, but the candidate list is known in advance, so the loop requests the record eight candidates ahead and the miss overlaps the scoring in between. Cold is 5 to 8% slower than hot: at most 0.4% of a round is memory wait. With the prefetch off (last row) the same rerank is 1.8× as slow cold as hot and 13.9% of the round, and a shared fetch with a free union would just reach 2%; but that is a slower configuration than the one that runs.
+4. **Finding the duplicates costs more than they save.** The sort of 8,000 to 16,000 pairs takes 0.055 to 0.116 ms, 1.3 to 1.4% of the round, and the scoring pass is no faster than the per-query one. The prototype is 1.1 to 1.5% of a round *slower*.
+5. **Cross-round groups have nothing to share**: unrelated queries ask for the same record about 1% of the time.
+
+The prototype stays in `roundbench` as the measuring tool; nothing in the library changed.

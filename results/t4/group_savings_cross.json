@@ -1,0 +1,113 @@
+{
+ "machine": {
+  "platform": "darwin",
+  "checked": true,
+  "on_ac": true,
+  "low_power_mode": false,
+  "caffeinated": true
+ },
+ "nprobe": 220,
+ "kprime": 2000,
+ "reps": 5,
+ "threads": 1,
+ "provisional": true,
+ "rows": [
+  {
+   "src": "trecrag",
+   "kind": "real",
+   "w": 4,
+   "rounds_per_group": 2,
+   "g": 8,
+   "groups": 52,
+   "unbatched_ms": 9.581472769230773,
+   "batched_ms": 8.430707423076925,
+   "saving": 0.12010317973760054,
+   "shared": 0.5618990384615383
+  },
+  {
+   "src": "trecrag",
+   "kind": "real",
+   "w": 8,
+   "rounds_per_group": 2,
+   "g": 16,
+   "groups": 52,
+   "unbatched_ms": 19.03231405769231,
+   "batched_ms": 16.114859730769233,
+   "saving": 0.15328952212954516,
+   "shared": 0.7241422639860139
+  },
+  {
+   "src": "trecrag",
+   "kind": "shuffled",
+   "w": 4,
+   "rounds_per_group": 2,
+   "g": 8,
+   "groups": 52,
+   "unbatched_ms": 9.607090499999996,
+   "batched_ms": 8.766907903846153,
+   "saving": 0.087454427139397,
+   "shared": 0.45238199300699306
+  },
+  {
+   "src": "trecrag",
+   "kind": "shuffled",
+   "w": 8,
+   "rounds_per_group": 2,
+   "g": 16,
+   "groups": 52,
+   "unbatched_ms": 19.178133115384618,
+   "batched_ms": 16.80410976923077,
+   "saving": 0.1237880314976757,
+   "shared": 0.62731097027972
+  },
+  {
+   "src": "bcp",
+   "kind": "real",
+   "w": 4,
+   "rounds_per_group": 2,
+   "g": 8,
+   "groups": 105,
+   "unbatched_ms": 9.391592447619047,
+   "batched_ms": 8.37123256190476,
+   "saving": 0.1086460993069358,
+   "shared": 0.5809469696969698
+  },
+  {
+   "src": "bcp",
+   "kind": "real",
+   "w": 8,
+   "rounds_per_group": 2,
+   "g": 16,
+   "groups": 105,
+   "unbatched_ms": 18.73208737142857,
+   "batched_ms": 15.879503523809518,
+   "saving": 0.15228328755128506,
+   "shared": 0.7377002164502159
+  },
+  {
+   "src": "bcp",
+   "kind": "shuffled",
+   "w": 4,
+   "rounds_per_group": 2,
+   "g": 8,
+   "groups": 105,
+   "unbatched_ms": 9.229406409523808,
+   "batched_ms": 8.389821019047618,
+   "saving": 0.09096851446587328,
+   "shared": 0.5110497835497837
+  },
+  {
+   "src": "bcp",
+   "kind": "shuffled",
+   "w": 8,
+   "rounds_per_group": 2,
+   "g": 16,
+   "groups": 105,
+   "unbatched_ms": 18.540000780952383,
+   "batched_ms": 16.35115785714285,
+   "saving": 0.11806056265425313,
+   "shared": 0.6645968614718617
+  }
+ ],
+ "note": "a group = two consecutive whole rounds of w (different tasks) answered together; saving = 1 - (interleaved ms / unbatched ms), mean over groups of the median repeat"
+}

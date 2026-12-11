@@ -33,12 +33,13 @@
 //! grouped worker (T4, `--group`) with the threads taken away: pop a group
 //! off a `SchedQueue`, refill the reused query-reference buffer, call
 //! `Engine::search_round_counted`. No allocator call for either engine,
-//! any group size or discipline.
+//! any group size or discipline, with groups of one round (`GroupScope::Round`)
+//! or across rounds (`GroupScope::Queue`).
 
 use onebit::batch::{RoundLoop, RoundScratch};
 use onebit::budget::Budget;
 use onebit::engine::{BatchedEngine, CodedEngine, Engine, WorkRecord};
-use onebit::loadgen::{Sched, SchedQueue};
+use onebit::loadgen::{GroupScope, Sched, SchedQueue};
 use onebit::index::{self, LoadOptions, Provenance, Verify};
 use onebit::io::Matrix;
 use onebit::ivf::{Ivf, IvfParams, QueryStats, Replication, SecondList, SplitMix64};
@@ -851,6 +852,7 @@ fn grouped_step<'q, E: Engine>(
     engine: &E,
     queue: &mut SchedQueue,
     g: usize,
+    scope: GroupScope,
     round_of: &[u32],
     queries: &'q Matrix,
     scratch: &mut E::Scratch,
@@ -859,7 +861,11 @@ fn grouped_step<'q, E: Engine>(
     works: &mut [WorkRecord],
     counts: &mut [u32],
 ) -> usize {
-    let n = queue.pop_group(g, |a, b| round_of[a as usize] == round_of[b as usize], recs);
+    let n = match scope {
+        GroupScope::Round => queue.pop_group(g, |a, b| round_of[a as usize] == round_of[b as usize], recs),
+        // Cross-round groups: the next g in discipline order, any rounds.
+        GroupScope::Queue => queue.pop_group_any(g, recs),
+    };
     if n > 0 {
         qrefs.clear();
         qrefs.extend(recs.iter().map(|&r| queries.row(r as usize % queries.len())));
@@ -890,7 +896,7 @@ fn the_grouped_dequeue_path_allocates_nothing() {
             let mut qrefs: Vec<&[f32]> = Vec::with_capacity(g);
             let mut works = vec![WorkRecord::default(); g];
             let mut counts = vec![0u32; g];
-            for batched_arm in [true, false] {
+            for (batched_arm, scope) in [(true, GroupScope::Round), (false, GroupScope::Round), (true, GroupScope::Queue), (false, GroupScope::Queue)] {
                 let mut queue = SchedQueue::with_capacity(sched, round_of.len(), widths.len(), 1_000, 5_000);
                 let capacity = queue.capacity();
                 let mut first = 0;
@@ -898,21 +904,30 @@ fn the_grouped_dequeue_path_allocates_nothing() {
                     queue.push_round(10 * r as u64, first, w);
                     first += w;
                 }
+                let (mut dequeues, mut spanning) = (0, 0);
                 let (served, allocations, frees) = counted(|| {
                     let mut served = 0;
                     loop {
                         let n = if batched_arm {
-                            grouped_step(&batched, &mut queue, g, &round_of, &queries, &mut s_batched, &mut recs, &mut qrefs, &mut works, &mut counts)
+                            grouped_step(&batched, &mut queue, g, scope, &round_of, &queries, &mut s_batched, &mut recs, &mut qrefs, &mut works, &mut counts)
                         } else {
-                            grouped_step(&coded, &mut queue, g, &round_of, &queries, &mut s_coded, &mut recs, &mut qrefs, &mut works, &mut counts)
+                            grouped_step(&coded, &mut queue, g, scope, &round_of, &queries, &mut s_coded, &mut recs, &mut qrefs, &mut works, &mut counts)
                         };
                         if n == 0 {
                             break served;
                         }
                         served += n;
+                        dequeues += 1;
+                        spanning += (round_of[recs[0] as usize] != round_of[recs[n - 1] as usize]) as usize;
                     }
                 });
-                let what = format!("g = {g}, {sched:?}, {}", if batched_arm { "batched" } else { "coded" });
+                let what = format!("g = {g}, {sched:?}, {scope:?}, {}", if batched_arm { "batched" } else { "coded" });
+                // Round scope never spans rounds; queue scope fills every
+                // group but the last (27 records queued at once).
+                match scope {
+                    GroupScope::Round => assert_eq!(spanning, 0, "{what}"),
+                    GroupScope::Queue => assert_eq!((dequeues, spanning > 0), (round_of.len().div_ceil(g), g > 1), "{what}"),
+                }
                 assert_eq!((served, allocations, frees), (round_of.len(), 0, 0), "{what}");
                 assert_eq!((recs.capacity(), qrefs.capacity(), queue.capacity()), (g, g, capacity), "{what}");
             }

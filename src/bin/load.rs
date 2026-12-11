@@ -75,6 +75,11 @@
 //!                                                      sub-query and up to G-1 more queued sub-queries of
 //!                                                      the same round, and answers them in one call. Never
 //!                                                      waits for one to arrive. Burst mode only. 1 = off)
+//!           --group-scope round|queue [round]         (with --group: `queue` fills the group with the next
+//!                                                      queued sub-queries of ANY round, in the discipline's
+//!                                                      order: the picked round's first, then the next
+//!                                                      round's. Still never waits. A separately labelled
+//!                                                      variant; `round` is the T4 baseline)
 //! modes     --saturate [--sat-secs S [2]]             (closed loop: report max throughput and exit)
 //! output    --out PREFIX   writes PREFIX.json, and the records to --csv PATH
 //!           [results/raw/<basename of PREFIX>.csv]
@@ -94,7 +99,7 @@ use onebit::engine::{BatchedEngine, CodedEngine, Engine, FlatEngine, IvfEngine, 
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{self, F16Matrix, Matrix};
 use onebit::ivf::{Ivf, IvfParams};
-use onebit::loadgen::{self, Admit, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Sched, Think};
+use onebit::loadgen::{self, Admit, GroupScope, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Sched, Think};
 use onebit::search::{CodeParams, SearchParams, Searcher};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -282,6 +287,12 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
         die("--serve-late is for --deadline-ms");
     }
     let group = group_size(args);
+    let group_scope = match args.str("group-scope").unwrap_or("round") {
+        "round" => GroupScope::Round,
+        "queue" if group > 1 => GroupScope::Queue,
+        "queue" => die("--group-scope queue is for --group G with G > 1"),
+        other => die(&format!("--group-scope must be round or queue, got '{other}'")),
+    };
     let mut cfg = RunCfg {
         workers,
         k: args.or("k", 50),
@@ -293,6 +304,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
         admit,
         service_init_ns: (args.or("service-est-ms", 0.0f64) * 1e6) as u64,
         group,
+        group_scope,
         idle: match args.str("idle").unwrap_or("park") {
             "park" => Idle::Park,
             "spin" => Idle::Spin,
@@ -466,6 +478,11 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     if group > 1 {
         config["group"] = json!(group);
     }
+    // And the scope only when it is not the default: a `--group G` run
+    // hashes as it did before cross-round groups existed.
+    if group_scope != GroupScope::Round {
+        config["group_scope"] = json!(group_scope.as_str());
+    }
     println!(
         "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed} sched={} admit={} group={group}",
         mode.as_str(),
@@ -495,6 +512,17 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     let list_scans: u64 = served.iter().map(|r| r.work.lists_probed as u64).sum();
     let list_loads = served.iter().map(|r| r.group_list_loads as f64 / r.group.max(1) as f64).sum::<f64>();
     let mean_group = if n_groups > 0.0 { served.len() as f64 / n_groups } else { 0.0 };
+    // Groups whose members come from more than one round (only possible
+    // with --group-scope queue). A group is its worker and dequeue instant.
+    let cross_round_groups = {
+        let mut rounds_of: std::collections::HashMap<(u32, u64), (u32, bool)> = std::collections::HashMap::new();
+        for (i, r) in out.records.iter().enumerate().filter(|(_, r)| !r.shed && !r.dropped && r.group > 1) {
+            let round = plan.queries[i].round_gid;
+            let e = rounds_of.entry((r.worker, r.t_dequeue_ns)).or_insert((round, false));
+            e.1 |= e.0 != round;
+        }
+        rounds_of.values().filter(|e| e.1).count()
+    };
     let shared = if list_scans > 0 { 1.0 - list_loads / list_scans as f64 } else { 0.0 };
     let elapsed_s = out.elapsed_ns as f64 / 1e9;
     let utilisation = busy_ns as f64 / (out.elapsed_ns as f64 * workers as f64);
@@ -518,9 +546,10 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     }
     if group > 1 {
         println!(
-            "  groups: {:.0} of mean size {mean_group:.2} (--group {group}); shared-scan fraction realised {shared:.3}; \
-             'service' below is the group's, on each member{}",
+            "  groups: {:.0} of mean size {mean_group:.2} (--group {group}, scope {}; {cross_round_groups} span more than one round); \
+             shared-scan fraction realised {shared:.3}; 'service' below is the group's, on each member{}",
             n_groups,
+            group_scope.as_str(),
             if out.group_buffers_grew { "; WARNING: a group buffer grew (allocation in the timed path)" } else { "" }
         );
     }
@@ -563,6 +592,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
             "queue_capacity_before_after": [out.queue_capacity.0, out.queue_capacity.1],
             "group": group, "groups": n_groups.round() as u64, "mean_group_size": mean_group,
             "shared_scan_fraction": shared, "group_buffers_grew": out.group_buffers_grew,
+            "group_scope": group_scope.as_str(), "cross_round_groups": cross_round_groups,
         },
         "quick_us": { "response": response, "wait": wait, "service": service, "generator_lag": lag },
     });

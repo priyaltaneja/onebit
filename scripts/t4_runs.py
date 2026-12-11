@@ -26,12 +26,39 @@ Cells (one tasks file each; a task is one round, tasks are cycled as in E3):
 Arms (the innermost loop, so the ones being compared run back to back; the
 order is rotated from seed to seed so no arm always runs first):
 
-    coded        --engine coded                 baseline: one sub-query per dequeue
-    coded@b      the baseline again, same seed and schedule: the A/A pair (key cells)
-    coded-g4     --engine coded --group 4       control on the key cells: grouped
-                                                dequeue *without* a shared scan (what
-                                                serialising a round costs by itself)
-    batched-gG   --engine batched --group G     G in {2, 4, 8}, G <= w: the shared scan
+    coded              --engine coded                 baseline: one sub-query per dequeue
+    batched-g4         --engine batched --group 4     the shared scan, groups of one round
+  on the w = 4 cells also:
+    batched-g8-queue   --engine batched --group 8 --group-scope queue
+                                                      CROSS-ROUND groups (a separately labelled
+                                                      variant): a free worker takes the next 8
+                                                      queued sub-queries of any round, i.e. one
+                                                      round of 4 when one is queued (= batched-g4)
+                                                      and two when two are: the batch grows under load
+  on the two key cells (trecrag and bcp, real, w = 8) also:
+    coded@b            the baseline again, same seed and schedule: the A/A pair
+    coded-g4           --engine coded --group 4       control: grouped dequeue *without* a shared
+                                                      scan (what serialising a round costs by itself)
+    batched-g2, -g8    --engine batched --group G     the other round-scope group sizes
+    batched-g4-queue   --group 4 --group-scope queue  cross-round with the group size of batched-g4.
+                                                      With FIFO and widths that are multiples of 4
+                                                      this forms exactly the groups of batched-g4
+                                                      (the queue always starts at a round boundary):
+                                                      a replicate of that arm, and the check that
+                                                      the scope alone changes nothing here
+    batched-g16-queue  --group 16 --group-scope queue cross-round where it can differ at w = 8: one
+                                                      round when one is queued (= batched-g8), two
+                                                      when two are
+
+The round-scope sizes 2 and 8 were on every cell before the cross-round arms
+existed; they are now on the key cells only, so the grid is still 32 runs per
+(seed, rho) and takes the same time (`eta`). The prediction says g = 4 is the
+round-scope size to test everywhere, and that the cross-round arms will not
+beat it (results/t4/whatif.md).
+
+There is no shared-rerank arm: the profile (results/t4/rerank_profile.md)
+measured at most 1.4% of a round to gain even if repeated tier-2 reads were
+free, below the 2% gate, so it was not built.
 
 **Equal offered load.** rho is a fraction of the saturation QPS of the
 *coded* engine, measured once (`sat`) and frozen in results/t4/saturation.json.
@@ -55,6 +82,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -77,7 +105,8 @@ ROUNDS = 2100  # per run after warm-up; 5 seeds -> >= 10k rounds per point
 SOURCES = ("trecrag", "bcp")
 WIDTHS = (4, 8)
 KINDS = ("real", "shuffled")
-GROUPS = (2, 4, 8)
+GROUP = 4  # the round-scope group size run on every cell
+KEY_GROUPS = (2, 8)  # the other round-scope sizes, on the key cells only
 # A/A pairs (the baseline twice with the same seed) and the grouped-unbatched control.
 KEY_CELLS = {("trecrag", "real", 8), ("bcp", "real", 8)}
 CONTROL_GROUP = 4
@@ -102,20 +131,26 @@ def cell_name(src: str, kind: str, w: int) -> str:
 
 
 def arms_of(cell: tuple[str, str, int]) -> list[str]:
-    """The arms of a cell, baseline first."""
+    """The arms of a cell, baseline first (see the module docs)."""
     w = cell[2]
-    arms = ["coded"]
     if cell in KEY_CELLS:
-        arms += ["coded@b", f"coded-g{CONTROL_GROUP}"]
-    return arms + [f"batched-g{g}" for g in GROUPS if g <= w]
+        return (["coded", "coded@b", f"coded-g{CONTROL_GROUP}"]
+                + [f"batched-g{g}" for g in sorted({GROUP, *KEY_GROUPS}) if g <= w]
+                + [f"batched-g{GROUP}-queue", f"batched-g{2 * w}-queue"])
+    # Cross-round groups of two rounds on the narrow cells; at w = 8 they are on the key cells.
+    return ["coded", f"batched-g{GROUP}"] + ([f"batched-g{2 * w}-queue"] if w == 4 else [])
+
+
+ARM = re.compile(r"(coded|batched)(?:-g(\d+))?(-queue)?")
 
 
 def arm_args(arm: str) -> list[str]:
-    """`coded`, `coded-gG` or `batched-gG` -> the engine and group flags."""
-    engine, _, g = arm.partition("-g")
-    if engine not in ("coded", "batched") or (engine == "batched" and not g):
+    """`coded`, `coded-gG`, `batched-gG` or `…-gG-queue` -> the engine, group and scope flags."""
+    m = ARM.fullmatch(arm)
+    if not m or (m.group(1) == "batched" and not m.group(2)) or (m.group(3) and not m.group(2)):
         raise ValueError(arm)
-    return ["--engine", engine] + (["--group", g] if g else [])
+    engine, g, queue = m.groups()
+    return ["--engine", engine] + (["--group", g] if g else []) + (["--group-scope", "queue"] if queue else [])
 
 
 def common_args() -> list[str]:
@@ -321,8 +356,9 @@ def phase_list() -> None:
     print("uv run scripts/t4_report.py analyze && uv run scripts/t4_report.py tables")
     if not FULL.sat.exists():
         print("# the grid's commands depend on results/t4/saturation.json (phase sat); with SAT = that QPS, each run is:")
-        for arm in ("coded", f"coded-g{CONTROL_GROUP}", "batched-g2", "batched-g4", "batched-g8"):
-            print(f"#   {arm:10s}: target/release/load {' '.join(arm_args(arm))} {' '.join(common_args())} --mode burst "
+        for arm in ("coded", f"coded-g{CONTROL_GROUP}", "batched-g2", f"batched-g{GROUP}", "batched-g8",
+                    f"batched-g{GROUP}-queue", "batched-g8-queue", "batched-g16-queue"):
+            print(f"#   {arm:17s}: target/release/load {' '.join(arm_args(arm))} {' '.join(common_args())} --mode burst "
                   "--tasks-file <cell>.tasks.jsonl --rho <rho> --sat-qps <SAT> --tasks <n> --warmup-secs 1 --seed <seed>")
         print(f"# {sum(1 for _ in plan())} runs:")
         for name, *_ in plan():
