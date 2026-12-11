@@ -1,0 +1,95 @@
+{
+  "config": {
+    "deadline_ms": null,
+    "engine": "null(service_us=100)",
+    "idle": "park",
+    "k": 50,
+    "mode": "burst",
+    "n_queries": 103295,
+    "n_tasks": 103295,
+    "pin_base": null,
+    "qos_requested": true,
+    "query_rate_qps": 10329.5,
+    "rho": 0.5,
+    "seed": 1,
+    "think_dist": "fixed",
+    "think_ms": 0.0,
+    "warmup_secs": 1.0,
+    "workers": 3,
+    "workload": {
+      "rounds": 1,
+      "source": "synthetic",
+      "width": 1
+    }
+  },
+  "config_hash": "7967cc973e059a8e",
+  "csv": "results/raw/null_w1.csv",
+  "git": "c09a0e5-dirty",
+  "kind": "load",
+  "loadavg_after": [
+    49.4296875,
+    34.49560546875,
+    21.6884765625
+  ],
+  "loadavg_before": [
+    55.32568359375,
+    35.078125,
+    21.73876953125
+  ],
+  "machine": {
+    "arch": "aarch64",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "os": "macos",
+    "performance_cores": 4
+  },
+  "name": "null_w1",
+  "placement_ok": true,
+  "provisional": true,
+  "quick_us": {
+    "generator_lag": {
+      "max": 45905.2,
+      "mean": 1222.8,
+      "p50": 0.2,
+      "p99": 26914.5,
+      "p99_9": 40318.7
+    },
+    "response": {
+      "max": 170239.9,
+      "mean": 12627.6,
+      "p50": 138.0,
+      "p99": 136702.9,
+      "p99_9": 153383.2
+    },
+    "service": {
+      "max": 44188.4,
+      "mean": 140.8,
+      "p50": 100.2,
+      "p99": 543.5,
+      "p99_9": 9712.5
+    },
+    "wait": {
+      "max": 154765.8,
+      "mean": 12486.8,
+      "p50": 35.6,
+      "p99": 136529.7,
+      "p99_9": 153105.5
+    }
+  },
+  "run": {
+    "completed_qps": 10328.310264382519,
+    "dropped": 0,
+    "elapsed_secs": 10.001151917,
+    "measured_records": 92979,
+    "queue_capacity_before_after": [
+      103295,
+      103295
+    ],
+    "records": 103295,
+    "utilisation": 0.47816685064759024
+  },
+  "saturation": {
+    "measured": false,
+    "qps": 20659.0
+  }
+}

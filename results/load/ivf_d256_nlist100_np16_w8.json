@@ -1,0 +1,99 @@
+{
+  "config": {
+    "deadline_ms": null,
+    "engine": "ivf(nlist=100,dim=256,nprobe=16)",
+    "idle": "park",
+    "k": 50,
+    "mode": "burst",
+    "n_queries": 4896,
+    "n_tasks": 612,
+    "pin_base": null,
+    "qos_requested": true,
+    "query_rate_qps": 408.15257459358554,
+    "rho": 0.5,
+    "seed": 1,
+    "think_dist": "fixed",
+    "think_ms": 0.0,
+    "warmup_secs": 1.0,
+    "workers": 3,
+    "workload": {
+      "rounds": 1,
+      "source": "synthetic",
+      "width": 8
+    }
+  },
+  "config_hash": "4337445841725cd3",
+  "csv": "results/raw/ivf_d256_nlist100_np16_w8.csv",
+  "git": "c09a0e5-dirty",
+  "kind": "load",
+  "loadavg_after": [
+    33.61181640625,
+    32.22802734375,
+    21.43896484375
+  ],
+  "loadavg_before": [
+    37.6015625,
+    32.8486328125,
+    21.46044921875
+  ],
+  "machine": {
+    "arch": "aarch64",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "os": "macos",
+    "performance_cores": 4
+  },
+  "name": "ivf_d256_nlist100_np16_w8",
+  "placement_ok": true,
+  "provisional": true,
+  "quick_us": {
+    "generator_lag": {
+      "max": 43858.2,
+      "mean": 834.6,
+      "p50": 0.1,
+      "p99": 20783.1,
+      "p99_9": 43858.2
+    },
+    "response": {
+      "max": 138801.9,
+      "mean": 10587.2,
+      "p50": 5443.7,
+      "p99": 107940.3,
+      "p99_9": 128166.2
+    },
+    "service": {
+      "max": 48969.8,
+      "mean": 2480.9,
+      "p50": 1914.3,
+      "p99": 12741.0,
+      "p99_9": 43146.0
+    },
+    "wait": {
+      "max": 123218.8,
+      "mean": 8106.3,
+      "p50": 3521.6,
+      "p99": 104063.7,
+      "p99_9": 119473.9
+    }
+  },
+  "run": {
+    "completed_qps": 394.6033240212134,
+    "dropped": 0,
+    "elapsed_secs": 12.40739675,
+    "measured_records": 4512,
+    "queue_capacity_before_after": [
+      4896,
+      4896
+    ],
+    "records": 4896,
+    "utilisation": 0.34253296193390986
+  },
+  "saturation": {
+    "mean_service_us": 3675.090169387755,
+    "measured": true,
+    "qps": 816.3051491871711,
+    "queries": 2450,
+    "secs": 3.0013236383333335,
+    "workers": 3
+  }
+}

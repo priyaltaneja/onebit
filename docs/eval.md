@@ -1,0 +1,173 @@
+# The load harness (E1): how latency under load is measured
+
+This explains `src/engine.rs`, `src/loadgen.rs`, `src/bin/load.rs` and `scripts/analyze_load.py`: what they do, why each choice was made, and how to run them. PLAN.md §4 is the spec.
+
+The one-line version: **tasks arrive on a precomputed schedule, latency is measured from the scheduled time, rounds are scored by their slowest sub-query, and every number comes with a simulated baseline, a confidence interval and a noise floor.**
+
+## 1. What is being measured
+
+An agent task is a sequence of **rounds**. A round is `w` searches issued together; the agent cannot continue until all `w` have answered. So:
+
+- **round latency** = the slowest of its `w` sub-queries;
+- **task latency** = the sum of its round latencies plus the think times between rounds.
+
+That is why the tail matters. If a round has 8 sub-queries and each independently has a 1% chance of being slow, the round is slow with probability 1 − 0.99⁸ ≈ 7.7%. The single-query p99 has become roughly the round's p92.
+
+Three times are recorded per sub-query, all in nanoseconds from the start of the run:
+
+| Timestamp | Meaning |
+|---|---|
+| `t_intended` | when the schedule said the query should enter the system |
+| `t_dequeue` | when a worker took it off the queue |
+| `t_done` | when the worker finished it |
+
+From these: **wait** = dequeue − intended, **service** = done − dequeue, **response** = done − intended. Response is what a client experiences. (`t_enqueue`, when the generator actually pushed it, is also kept; enqueue − intended is the generator's own lateness.)
+
+## 2. Open loop, closed loop, and coordinated omission
+
+A **closed-loop** benchmark sends a query, waits for the answer, then sends the next. `bench.rs` works this way, and it is the right tool for measuring *service time*. It is the wrong tool for latency under load, for one reason:
+
+> When the server stalls, a closed-loop client stops sending. The requests that *would have arrived* during the stall are never issued, so they are never measured.
+
+Suppose the server freezes for 50 ms while requests are meant to arrive every 0.5 ms. In reality about 100 users waited between 0 and 50 ms. The closed-loop client records one 50 ms sample and 99 fast ones that it sent after the stall ended. The load generator and the server have *coordinated* to *omit* the bad samples. Gil Tene named this coordinated omission; `wrk2` was written to fix it.
+
+The fix has two parts, and the harness does both:
+
+1. **Open loop.** Arrival times are fixed before the run starts and do not depend on how the server is doing.
+2. **Measure from the intended time.** Latency is `t_done − t_intended`, not `t_done − (time the generator got around to sending)`. If the generator itself is late, that lateness counts as latency.
+
+The unit test `a_server_stall_shows_up_in_the_latency_of_queries_scheduled_during_it` (in `loadgen.rs`) checks this directly. A null engine stalls one call for 50 ms on a single worker. The test finds the ~100 queries scheduled inside the stall and asserts that their response times contain the wait (the worst is at least 25 ms), while their *service* times, which is what a coordinated-omission-prone measurement would report, stay ordinary.
+
+## 3. The semi-open task model
+
+Fully open arrivals are wrong for agents in one respect: an agent cannot issue round 2 before round 1 has answered. So the model is **semi-open**:
+
+- **Tasks** arrive as a Poisson process (open: independent of the server). Poisson means the gaps between arrivals are independent exponentials; it is the standard model for many independent users.
+- **Within a task** the loop is closed. Round `r+1` is released at `completion(round r) + think`, where completion is the largest `t_done` in round `r`.
+
+For the first round of a task, `t_intended` is the Poisson arrival time. For a later round it is the release time just defined. In both cases it is a time the *workload* determines, never the generator. If the dispatcher is slow to notice a completed round, that delay lands in the next round's wait.
+
+Think times are presampled from the seed (`--think-ms`, `--think-dist fixed|exp`). DeepResearchGym's measured gaps replace this in E2.
+
+**Load is set as ρ.** `--saturate` runs the workers closed-loop, back to back, and reports the maximum throughput. `--rho 0.5` then offers half of that, in sub-queries per second. Tasks arrive at that rate divided by the mean number of sub-queries per task.
+
+## 4. Burst versus dispersed
+
+The same tasks can hit a node in two ways (`--mode`):
+
+**Burst.** The whole round lands on this node. All `w` sub-queries are enqueued at the same instant with the same intended time. With `c` workers and `w > c`, the sub-queries must queue behind each other, so even on an idle node:
+
+> round latency ≥ ⌈w / c⌉ × service time
+
+At `w = 8`, `c = 3` that floor is 3 service times. This models a single-node deployment, or one shard that receives every sub-query.
+
+**Dispersed.** The round's sub-queries go to different nodes, so this node sees no bursts. It receives one Poisson stream of single sub-queries at the same total rate. In the implementation, all sub-queries are laid out, one Poisson arrival time is drawn per sub-query, and a seeded random permutation assigns times to sub-queries. Each sub-query is measured from its own arrival. Rounds are **reassembled afterwards** in the analysis: round latency is the largest response among the round's members, wherever in the run they landed. There is no feedback in this mode, so task latency is the sum of reassembled round latencies and think times.
+
+Dispersed mode is the setting in which the textbook order-statistics rule holds. If the `w` responses are independent draws from the query latency distribution F, then P(max ≤ x) = F(x)^w, so:
+
+> round quantile q = query quantile q^(1/w)
+
+For w = 8, the round p95 is the query p99.36, and the round p99 is the query p99.87.
+
+## 5. Why a simulation instead of the closed form
+
+In burst mode the `w` responses of a round are **not** independent. They share one queue at one instant: the eighth sub-query waits behind the first seven. The q^(1/w) rule assumes independence and would be badly wrong here, so the analysis does not print it for burst runs. It prints the ⌈w/c⌉ floor instead.
+
+What replaces it is a **trace-driven simulation**. The script takes the run's own intended arrival times and its own recorded per-query service times, and pushes them through an ideal `c`-server first-come-first-served queue. The simulator is a few lines: keep the time each server next becomes free in a min-heap; each job starts at `max(its arrival, earliest free time)`.
+
+The ideal queue has no wake-up cost, no lock, and a generator that is never late. Therefore:
+
+- **measured ÷ simulated ≈ 1** means queueing explains the round latency. To reduce it you must cut service time or its variance.
+- **measured ÷ simulated > 1** means something beyond ideal queueing: worker wake-up latency, generator lag, lock contention, or the OS descheduling a thread while work was queued.
+
+One subtlety: the simulation reuses the *recorded* service times. If interference made a query slow while it was being served, that slowness is in both numerator and denominator. The ratio isolates overhead *between* services, not inflation *of* them. The null engine covers the second kind: its service time should be exactly 100 µs, so any excess in its recorded service times is machine noise.
+
+The simulator is tested against queueing theory in `scripts/test_analyze_load.py`: it reproduces the mean wait of M/M/1 (ρ/(μ−λ)), M/D/1 (ρ/(2μ(1−ρ)), exactly half of M/M/1 because constant service removes half the variability), and M/M/3 (Erlang C) to within a few percent on 600k-job traces.
+
+## 6. Bootstrap confidence intervals, resampled over rounds
+
+A percentile from one run is an estimate. The bootstrap gives it an interval without assuming a distribution: resample the data with replacement many times (1,000 by default), recompute the percentile each time, and report the middle 95% of those values.
+
+**The resampling unit is the round, not the query.** Sub-queries of one round share a burst and a queue state; they are strongly correlated. Treating 80,000 correlated sub-queries as 80,000 independent samples would make every interval far too narrow. So the script draws rounds with replacement and carries each round's sub-queries along with it (a cluster bootstrap). Task metrics resample tasks. The same resample feeds the measured and simulated percentiles, which is how the measured ÷ simulated ratio gets its own interval.
+
+**What the interval does not cover.** It captures sampling error *within* one run. It assumes rounds are independent of each other, which fails when one long stall hits thousands of consecutive rounds, and it knows nothing about the machine being in a different state on the next run. That is what the A/A check is for.
+
+## 7. The A/A noise floor
+
+Run the identical configuration twice and compare (`--aa`). The true difference is zero, so whatever difference appears is noise: thermal state, background processes, scheduler luck. The rule from PLAN §4.4: **no claimed improvement may be smaller than the A/A spread.**
+
+The script reports, for each percentile, B − A with a bootstrap interval on the difference, and whether that interval excludes zero. On a quiet machine it should not. If it does, as in the provisional runs taken on a loaded laptop, between-run variation is larger than within-run sampling error, the bootstrap intervals alone are too optimistic, and comparisons need several interleaved runs per configuration.
+
+Two runs count as an A/A pair when their `config_hash` matches. Pass `--sat-qps` to both so they offer exactly the same rate (otherwise each measures its own saturation and the rates differ slightly).
+
+## 8. How the generator is built
+
+```text
+ dispatcher ──push──▶ Mutex<VecDeque<u32>> + Condvar ──pop──▶ worker 0 … c−1
+     ▲                                                          │
+     └──── inbox: Mutex<Vec<(release_ns, round)>> ◀─────────────┘
+```
+
+- **One dispatcher thread** on its own core. It walks the precomputed schedule and **spin-waits** to each instant. It never sleeps, because a sleeping thread wakes up late by an amount the OS chooses.
+- **`c` worker threads**, one shared FIFO queue, one query per worker at a time, one scratch per worker allocated before the clock starts. On the Mac c = 3: the M5 has 4 performance cores and the dispatcher needs one.
+- **Round chaining (burst).** Each worker publishes its `t_done` into a per-round atomic maximum, then decrements the round's remaining count. Whoever takes the count to zero reads the maximum (the exact completion time) and posts "release the next round at completion + think" to the dispatcher's inbox. The dispatcher polls the inbox while it spins and keeps pending releases in a min-heap.
+- **Queue choice.** A `std::sync::Mutex` + `Condvar`, not a lock-free queue. The critical section is a pointer bump, there are 4 threads, and it is trivially FIFO, which the simulation assumes. Its real cost is waking a parked worker; `--idle spin` makes workers busy-poll instead, to measure how much of the null-engine tail is wake-up latency.
+- **No allocation in the timed path.** Record slots (one per sub-query, 128-byte aligned so two workers never write the same cache line), the queue, the inbox and the heap are all sized before the run. A test checks the queue capacity is unchanged afterwards. The *engines* at B1 still allocate inside `flat::search` / `Ivf::search`; B4's `Scratch` removes that.
+- **Thread priority.** macOS has no core pinning on Apple silicon. The harness sets `QOS_CLASS_USER_INTERACTIVE` on every thread, which keeps them on performance cores. On Linux, `--pin BASE` pins worker `i` to core `BASE + i` and the dispatcher to `BASE + c`.
+- **Warm-up.** Records whose intended time falls inside `--warmup-secs` are flagged. The analysis drops them (a round with any warm-up member, a task with any warm-up round) but still feeds them to the simulation, because the backlog they leave is real.
+- **Deadline (optional).** With `--deadline-ms`, a query dequeued after its deadline is dropped unserved and flagged. The round still completes. This is the hook for T1's admission control.
+
+### The `Engine` trait
+
+```rust
+pub trait Engine: Sync {
+    type Scratch: Send;
+    fn describe(&self) -> String;
+    fn new_scratch(&self) -> Self::Scratch;
+    fn search(&self, q: &[f32], k: usize, scratch: &mut Self::Scratch, rec: &mut WorkRecord) -> usize;
+}
+```
+
+- `NullEngine` busy-spins for a fixed time (100 µs by default). Whatever tail it shows under load belongs to the harness and the machine, not to any index. No engine result below that floor means anything.
+- `FlatEngine` and `IvfEngine` are thin adapters over `flat::search` and `Ivf::search`. `WorkRecord` carries the same fields as the index's `QueryStats` (lists probed, codes scanned, largest list, stage times) into each CSV row, so a slow query can later be attributed to queue wait or to large work.
+
+## 9. How to run everything
+
+```sh
+# Tests
+cargo test --release                      # Rust: schedules, coordinated omission, round logic
+uv run scripts/test_analyze_load.py       # Python: simulator vs queueing theory, bootstrap, aggregation
+
+# 1. Capacity of the null engine on 3 workers (closed loop)
+cargo run --release --bin load -- --engine null --workers 3 --saturate --out results/load/null_saturation
+
+# 2. Harness tail: null engine, bursts of 1 and 8, at half of saturation.
+#    Pass the QPS from step 1 as --sat-qps so repeated runs offer the same rate.
+cargo run --release --bin load -- --engine null --null-us 100 --workers 3 --mode burst \
+    --width 8 --rho 0.5 --sat-qps <QPS> --duration 10 --warmup-secs 1 --out results/load/null_w8_a
+
+# 3. Analyse one run; compare an A/A pair; draw the CCDF
+uv run scripts/analyze_load.py results/load/null_w8_a.json
+uv run scripts/analyze_load.py results/load/null_w8_a.json --aa results/load/null_w8_b.json
+uv run scripts/analyze_load.py results/load/null_w8_a.json --plot results/load/null_w8_a_ccdf.png
+
+# 4. A real index under the same load shape (saturation measured first, in-process)
+cargo run --release --bin load -- --engine ivf --data data/dbpedia100k --dims 256 \
+    --nlist 100 --slack 1.2 --nprobe 16 --workers 3 --mode burst --width 8 \
+    --rho 0.5 --duration 12 --out results/load/ivf_d256_nlist100_np16_w8
+
+# Real workloads (E2) use a tasks file instead of --width/--rounds:
+#   {"task_id": "t1", "source": "drg", "rounds": [[12, 40, 7], [3]]}
+cargo run --release --bin load -- ... --tasks-file tasks.jsonl --think-ms 50 --think-dist exp
+```
+
+Each run writes `<out>.json` (config, config hash, git SHA with `-dirty` if the tree is modified, machine, load average before and after, saturation, a quick summary) and one CSV row per sub-query under `results/raw/` (gitignored). The analysis writes `<out>.analysis.json` or `<out>.aa.json`. The full option list is at the top of `src/bin/load.rs`.
+
+## 10. Limitations and open points
+
+- **Records are CSV, not Parquet.** PLAN §4.2 says Parquet; CSV avoids a heavy dependency for now and holds the same columns. At 10⁶ sub-queries the file is about 85 MB.
+- **The simulation replays recorded release times.** For multi-round burst tasks, later rounds' release times already contain the measured delay of earlier rounds. A stricter version would re-derive them inside the simulator. For single-round tasks the two are identical.
+- **Dispersed mode drops a whole round if any member is in the warm-up window.** With w = 8 and 10% warm-up that keeps about 43% of rounds. It is unbiased, because the permutation is random, but wasteful; use a short warm-up relative to the run.
+- **Bootstrap intervals assume independent rounds.** A block bootstrap over time would be more honest when stalls span many rounds. Until then the A/A spread is the number to trust.
+- **The Mac is not a latency instrument.** QoS is a hint, there is no pinning, and background work preempts the dispatcher (visible as generator lag). PLAN §4.4 limits Mac claims to work metrics, query p99 and round p95 at w ≤ 8; p99.9 comes from pinned bare-metal Linux.
+- **`--pin` is written but untested** (no Linux machine yet).

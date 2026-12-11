@@ -1,0 +1,33 @@
+{
+  "engine": "null(service_us=100)",
+  "git": "c09a0e5-dirty",
+  "k": 50,
+  "kind": "saturation",
+  "loadavg_after": [
+    55.32568359375,
+    35.078125,
+    21.73876953125
+  ],
+  "loadavg_before": [
+    58.1396484375,
+    35.2822265625,
+    21.7314453125
+  ],
+  "machine": {
+    "arch": "aarch64",
+    "cpu": "Apple M5",
+    "logical_cpus": 10,
+    "os": "macos",
+    "performance_cores": 4
+  },
+  "provisional": true,
+  "qos_requested": true,
+  "saturation": {
+    "mean_service_us": 145.2142528754174,
+    "measured": true,
+    "qps": 20659.175344195966,
+    "queries": 61991,
+    "secs": 3.000658916666667,
+    "workers": 3
+  }
+}
