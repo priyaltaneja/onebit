@@ -262,9 +262,9 @@ Why one generic stream instead of a layout per width: one encoder, one reader an
 - Tier 1 is in list order so that a probe is one sequential read.
 - Tier 2 is in id order because the rerank reads a few hundred records chosen by id, wherever they are; and when boundary replication (T2) puts a vector in two lists, it should still have one tier-2 record.
 - At 8.8M vectors: hot 336 MB; tier 2 1.17 / 1.45 / 1.73 / 2.30 GB at b = 4 / 5 / 6 / 8.
-- **Pairing check.** `Codes` and `Ivf` are separate values, so that several encoders can share one partition. Position `j` of `tier1` only means something with that index's `ids` and `offsets`, so `Ivf` carries a `fingerprint` (FNV-1a over `nlist`, `offsets` and `ids`, hashed once at build time), `Codes` remembers the one it was encoded for, and `scan` and `rerank` assert that it matches and that the array length is `N × 32`. Two integer comparisons per call.
+- **Pairing check.** `Codes` and `Ivf` are separate values, so that several encoders can share one partition. Position `j` of `tier1` only means something with that index's `ids` and `offsets`, so `Ivf` carries a `fingerprint` (FNV-1a over `nlist`, `offsets` and `ids`, hashed once at build time), `Codes` remembers the one it was encoded for, and `scan` and `rerank` assert that it matches and that there is one scale per vector of the index. Two integer comparisons per call.
 
-**The B3 seam.** `tier1` is row-major: code `j` is bytes `32j..32j+32`. B3's kernel wants 32-code transposed blocks. Three places know the row-major layout: `Codes::code` (read), pass 1 of `Codes::encode` (write), and `Codes::scan_list` (the only loop that scores codes). B3 replaces those; the routing, the heap and the rerank do not move.
+**Tier-1 layout since B3.** `tier1` is no longer row-major: each list is stored as 32-code *transposed* blocks, padded to a whole block, with `block_offsets` marking where each list starts ([kernel.md](kernel.md) §4 has the bit map). Three places know that layout: pass 1 of `Codes::encode` (write, via `kernel::pack_blocks`), `Codes::read_code` (un-transpose one code, for the scalar reference paths and tests), and `Codes::scan_list` (the only loop that scores codes). The routing, the heap and the rerank did not move.
 
 ## 9. The query path
 
@@ -289,7 +289,9 @@ Why one generic stream instead of a layout per width: one encoder, one reader an
 
 **Stats** (`QueryStats`): `kprime` (candidates handed to the rerank), `tier2_reads`, `scan_ns` (includes the per-list anchor dots and query preparation), `rerank_ns`, next to B1's `lists_probed`, `codes_scanned`, `largest_list`, `centroid_ns`.
 
-**Not done yet:** the scan is the scalar reference estimator (about 100 ns per code on the loaded laptop; B3's kernel targets 1–2 ns), and `search` allocates its heaps and buffers per call (B4's `Scratch`).
+**Since B3** the scan of every f32-query encoder runs the u8 lookup-table kernel by default (`Codes::tier1_scan`; about 2 ns per code against about 100 for the scalar estimator, see [kernel.md](kernel.md)), and `QueryStats` has `lut_ns` for the table build, which `scan_ns` no longer includes. The numbers in this document are from the scalar estimator; the kernel changes recall@50 by at most 0.02 points on this data.
+
+**Not done yet:** `search` allocates its heaps and buffers per call (B4's `Scratch`).
 
 ## 10. Encoder variants as four axes
 
@@ -337,11 +339,11 @@ Why one generic stream instead of a layout per width: one encoder, one reader an
 - **The 4-bit tier-2 ceiling test fails** (0.915 direct, 0.930 residual, target 0.97). PLAN §2.2 anticipated this. Fallback 1 (residual) is not enough on its own. PLAN's fallback 2 was "8-bit"; the code has a configurable width instead (4, 5, 6, 8), and on dbpedia 6 bits is the smallest that passes. The default stays the 4-bit residual code until the MS MARCO test (B5) picks the smallest passing width.
 - **The default tier 2 is the residual code**, not PLAN's code of `x`: it is better at every width for the same bytes.
 - **`search.rs` exists already.** PLAN schedules it for B4. B2 needs somewhere to put the code store and the coded path; B4 grows this file (`Scratch`, zero allocation, partial sort).
-- **Tier-1 codes are row-major**, not 32-code transposed blocks, and nothing is padded or 64-byte aligned. That layout arrives with the kernel that needs it (B3).
+- **Tier-1 codes were row-major in B2.** B3 replaced that with 32-code transposed blocks, padded per list ([kernel.md](kernel.md)). Nothing is 64-byte aligned yet.
 - **Three Hamming rows instead of one**, and a `raw-scaled` row. They separate "binarising the query" from "which reference the query is binarised against".
 - **"No scale" means one constant scale**, not scale 1 (section 10).
 - **The rotation is 3 × (sign flips + FWHT)**, a structured stand-in for RaBitQ's dense random rotation.
-- **`scan_ns` includes the anchor dots.** PLAN §2.5 lists "anchors and lookup table" as its own stage; there is no lookup table before B3.
+- **`scan_ns` includes the anchor dots.** PLAN §2.5 lists "anchors and lookup table" as its own stage. Since B3 the table build is timed separately (`lut_ns`); the anchor dots are still inside `scan_ns`.
 - **`Ivf` gained `list_of`** (id → list, 4 bytes per vector, warm), needed by residual tier 2.
 
 ## 13. Likely interview questions
@@ -386,4 +388,4 @@ Access pattern. A probe reads every code of a list: sequential, prefetcher-frien
 At nprobe 32 on this index: 32,105 codes × 38 B ≈ 1.2 MB for the scan, plus `k′` × 132 B (66 KB at `k′` = 500; 98 KB with 6-bit records) for the rerank, against 32.9 MB for exact rows in the same lists.
 
 **What is the "seam" for B3?**
-`Codes::scan_list`: given a list, `⟨q, m⟩`, and the query, push one estimate per code. The SIMD kernel does the same from transposed 32-code blocks with u8 lookup tables. The scalar version stays as the reference it is tested against.
+`Codes::scan_list`: given a list, `⟨q, m⟩`, and the query, push one estimate per code. Since B3 it hands f32-query encoders to the SIMD kernel, which does the same from transposed 32-code blocks with u8 lookup tables ([kernel.md](kernel.md)). The scalar version stays (`Tier1Scan::Estimator`) as the reference the kernel is tested against, and as the Hamming path.

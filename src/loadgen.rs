@@ -520,6 +520,7 @@ struct Slot {
     t_dequeue: AtomicU64,
     t_done: AtomicU64,
     centroid_ns: AtomicU64,
+    lut_ns: AtomicU64,
     scan_ns: AtomicU64,
     worker: AtomicU32,
     n_results: AtomicU32,
@@ -631,6 +632,7 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
         slot.codes_scanned.store(work.codes_scanned, Ordering::Relaxed);
         slot.largest_list.store(work.largest_list, Ordering::Relaxed);
         slot.centroid_ns.store(work.centroid_ns, Ordering::Relaxed);
+        slot.lut_ns.store(work.lut_ns, Ordering::Relaxed);
         slot.scan_ns.store(work.scan_ns, Ordering::Relaxed);
 
         if plan.mode == Mode::Burst {
@@ -795,6 +797,7 @@ pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -
                     codes_scanned: s.codes_scanned.load(Ordering::Relaxed),
                     largest_list: s.largest_list.load(Ordering::Relaxed),
                     centroid_ns: s.centroid_ns.load(Ordering::Relaxed),
+                    lut_ns: s.lut_ns.load(Ordering::Relaxed),
                     scan_ns: s.scan_ns.load(Ordering::Relaxed),
                 },
             }
@@ -874,7 +877,7 @@ pub fn saturate<E: Engine>(engine: &E, queries: &Matrix, cfg: &RunCfg, dur: Dura
 
 pub const CSV_HEADER: &str = "task,task_id,round_idx,pos,query_idx,worker,warmup,dropped,\
 t_intended_ns,t_enqueue_ns,t_dequeue_ns,t_done_ns,think_before_ns,n_results,\
-lists_probed,codes_scanned,largest_list,centroid_ns,scan_ns";
+lists_probed,codes_scanned,largest_list,centroid_ns,scan_ns,lut_ns";
 
 /// One CSV row per sub-query. `task` is the run-unique task instance;
 /// `task_id` is the id from tasks.jsonl (instances repeat it when the task
@@ -888,7 +891,7 @@ pub fn write_csv<W: Write>(w: &mut W, plan: &Plan, tasks: &[Task], records: &[Re
         let id: String = id.chars().map(|ch| if matches!(ch, ',' | '"' | '\n' | '\r') { '_' } else { ch }).collect();
         writeln!(
             w,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             qp.task,
             id,
             qp.round_idx,
@@ -907,7 +910,8 @@ pub fn write_csv<W: Write>(w: &mut W, plan: &Plan, tasks: &[Task], records: &[Re
             r.work.codes_scanned,
             r.work.largest_list,
             r.work.centroid_ns,
-            r.work.scan_ns
+            r.work.scan_ns,
+            r.work.lut_ns
         )?;
     }
     Ok(())

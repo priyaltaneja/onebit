@@ -230,3 +230,77 @@ The full sweep (every encoder, k′ ∈ {50, 100, 200, 500, 1000}) is in `result
 - **One seed, no confidence intervals.** Treat differences under about a point between encoders as unresolved.
 - **No latency numbers.** The scan is the scalar reference (about 100 ns per code on a loaded machine; B3 targets 1–2 ns), and the embedding job was running throughout.
 - Recall here is agreement with exact 256-d search, not search quality.
+
+### B3: SIMD lookup-table scan kernel
+
+`src/kernel.rs` replaces the scalar tier-1 scan. Codes are stored as 32-code transposed blocks (1 KB each); per query the 256 dimensions become 64 sixteen-entry u8 lookup tables; one `TBL` instruction then scores a 4-bit group of 16 codes, sums go into u16 lanes, and a float stage (two fused multiply-adds, a compare against the heap threshold, a bitmask) pushes only the survivors. Line-by-line explainer with the derivations and every `unsafe` justified: [docs/engine/kernel.md](docs/engine/kernel.md).
+
+```sh
+cargo run --release --bin kernelbench                                   # microbenchmark
+cargo run --release --bin bench -- data/dbpedia100k ivfk 100 256 1.2    # f32 estimator vs u8 kernel, end to end
+```
+
+**All timings in this section are provisional.** The machine was loaded throughout (embedding job on the GPU and some CPU, plus desktop applications keeping three to four cores busy), and cycles per code assume a 4.4 GHz clock that was not measured.
+
+**Correctness ladder** (125 tests, 30 of them new):
+
+| rung | implementation | agreement with the rung above | status |
+|---|---|---|---|
+| 1 | f32 estimator, per dimension (`quant::asym_score_scalar`) | — | B2 |
+| 2 | f32 lookup tables | to float rounding (1e-4) | tested |
+| 3 | scalar u8 tables, u16 sums | within α′·32Δ per code; RMS 2.3Δα′ (limit 3Δα′) | tested |
+| 4 | NEON | **bit-identical** scores, survivor masks and scan results | tested |
+| 5 | AVX2 (`avx2` + `fma` + `f16c`, runtime-detected, scalar fallback) | same tests | **UNTESTED: compiles for x86_64, has never executed** (no x86 emulation on this machine; first run is P2, on Linux) |
+
+**NaN never enters.** The kernel's survivor test `score ≥ threshold` drops a NaN, while the heap (`total_cmp`) would keep one, so NaN is refused at the inputs instead: non-finite vectors (and scales beyond f16) panic at encode time, non-finite queries panic at query time, and with finite inputs the float stage cannot produce NaN. Details and tests: kernel.md §8.
+
+**Microbenchmark** (`kernelbench`; one thread, D = 256, lists of 1,024 codes = 32 full blocks, 31 short runs per row, G codes/s/core as median (best run)):
+
+| data | workload | f32 estimator | scalar u8 | NEON | NEON, GB/s of codes | NEON, cycles/code at 4.4 GHz |
+|---|---|---:|---:|---:|---:|---:|
+| L2 (32 lists, 1 MB) | kernel only (nothing survives the threshold) | 0.011 | 0.051 (0.055) | **0.496 (0.496)** | 15.9 | 8.9 |
+| L2 | scan into a k′ = 500 heap, new heap per pass over the 32 distinct lists | | 0.041 (0.045) | 0.201 (0.201) | 6.4 | 21.9 |
+| DRAM (4,000 lists, 4.1 M codes, 131 MB) | kernel only | | 0.049 (0.053) | 0.494 (0.558) | 17.9 | 7.9 |
+| DRAM | scan into a k′ = 500 heap, one heap per pass | | 0.049 (0.052) | 0.478 (0.479) | 15.3 | 9.2 |
+
+GB/s and cycles are from the best run. Read-only pass over the same 131 MB (the memory roofline): 57 GB/s median, 63.5 best. Table build: 1.4 µs per query. All rows, the roofline and the table build are in `results/runs.jsonl` under `"index":"kernelbench"`, with the git revision.
+
+- **Exit target (≥ 0.5 G codes/s/core in L2): not established.** The kernel alone sits at the line. It lands on one of two levels, about 0.496 and about 0.56 (a 9/8 ratio that looks like a clock step, not noise); over four invocations the L2 median was 0.496, 0.496, 0.512 and 0.552. The 1 G stretch is not met. A verdict needs a quiet machine.
+- **The scan is compute-bound.** From DRAM the kernel consumes about 16 GB/s of codes where the core can read 57 GB/s, and it is as fast from DRAM as from L2.
+- **The heap now costs more than the kernel in short scans.** In an nprobe-32-shaped scan (fresh k′ = 500 heap, 32,768 distinct codes) the rate drops from 0.50 to 0.20. That is B4's partial-sort work.
+- **Half the instruction-count ceiling.** About 18 SIMD instructions per code should take 4.6 cycles at four per cycle; we see 8–9 at the assumed clock. Unexplained until measured on a quiet machine with a cycle counter.
+
+**Recall equivalence** (`bench … ivfk`; dbpedia-100k, 256-d, nlist 100, slack 1.2, default encoder, residual tier 2, 1,000 queries, recall@50 vs the 256-d truth):
+
+| nprobe | k′ | tier 2 | f32 estimator | u8 kernel | difference (points) |
+|---:|---:|---|---:|---:|---:|
+| 16 | 200 | 4-bit | 0.8353 | 0.8354 | +0.01 |
+| 16 | 200 | 6-bit | 0.8497 | 0.8497 | +0.00 |
+| 16 | 500 | 4-bit | 0.8785 | 0.8786 | +0.02 |
+| 16 | 500 | 6-bit | 0.9093 | 0.9094 | +0.01 |
+| 32 | 200 | 4-bit | 0.8609 | 0.8609 | +0.00 |
+| 32 | 200 | 6-bit | 0.8787 | 0.8788 | +0.01 |
+| 32 | 500 | 4-bit | 0.9091 | 0.9092 | +0.01 |
+| 32 | 500 | 6-bit | 0.9486 | 0.9488 | +0.01 |
+| 64 | 200 | 4-bit | 0.8694 | 0.8695 | +0.01 |
+| 64 | 200 | 6-bit | 0.8892 | 0.8891 | −0.01 |
+| 64 | 500 | 4-bit | 0.9192 | 0.9191 | −0.01 |
+| 64 | 500 | 6-bit | 0.9630 | 0.9629 | −0.01 |
+
+- **Largest difference: 0.02 points** (limit 0.5). On this data the table rounding is about 0.0005 RMS in score units (mean Δ = 0.0032, mean α′ = 0.067) and at most 0.0134 for any code and query of the run (max α′ · max Δ · 32), against an estimator RMSE of 0.04.
+- The NEON candidates equalled the scalar-u8 candidates (ids and score bits) on every query at every nprobe.
+- **Mean tier-1 scan time per query** in the same run (one thread, provisional): 2,020 / 3,667 / 7,032 µs with the f32 estimator and 128 / 156 / 227 µs with the kernel at nprobe 16 / 32 / 64, plus 2 µs for the tables. The kernel figures include the anchor dots, the heap and the final sort.
+- Side result: with the 6-bit residual tier 2, nprobe 64 and k′ = 500 reach 0.963, above B4's 0.95 line (0.949 at nprobe 32). Before this run the 6-bit code had only been through the ceiling test.
+
+**Changes outside the kernel**
+- `Codes::tier1` is now the transposed blocks, padded per list; there is no row-major copy. The scalar reference and the Hamming presets un-transpose one code at a time.
+- The kernel is the default scan for every f32-query encoder (rotated ones included); Hamming presets stay scalar. `Codes::tier1_scan` switches, and `bench … ivfq` pins the estimator so the B2 tables are unchanged.
+- `QueryStats::lut_ns` times the table build; `scan_ns` no longer includes it. `engine::WorkRecord` carries it and the load generator's CSV has a new last column `lut_ns` (older CSVs lack it; the analysis script does not read it).
+- Non-finite vectors and queries are now refused (see above); `quant::alpha_prime` returns NaN, not 0, for a residual containing NaN.
+- `Cargo.toml` declares `rust-version = "1.87"`, the floor `kernel.rs` needs. Only 1.100 has actually been used to build.
+- `TopK::push` overwrites the worst hit in place (one heap sift instead of two).
+
+**Caveats**
+- **AVX2 is untested**, as above: it has never executed. It will first run in P2 (Linux bare metal).
+- Padded slots are masked by the list length rather than given id `u32::MAX` and score −∞ as PLAN words it; the effect is the same and `ids` stays unpadded.
+- Synthetic codes in the microbenchmark are random bits in whole-block lists; real lists (with partial last blocks) were only timed end to end.

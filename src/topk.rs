@@ -57,10 +57,14 @@ impl TopK {
         let cand = Worst(Hit { score, id });
         if self.heap.len() < self.k {
             self.heap.push(cand);
-        } else if cand < *self.heap.peek().unwrap() {
+        } else if let Some(mut worst) = self.heap.peek_mut() {
             // `Worst` orders the worst hit greatest, so "less than the top" = better.
-            self.heap.pop();
-            self.heap.push(cand);
+            if cand < *worst {
+                // Overwrite the worst hit in place. `PeekMut` restores the
+                // heap order when it is dropped, with one sift-down; `pop`
+                // followed by `push` would sift twice.
+                *worst = cand;
+            }
         }
     }
 

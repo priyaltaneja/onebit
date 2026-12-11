@@ -40,6 +40,9 @@ pub struct WorkRecord {
     pub largest_list: u32,
     /// Time to score centroids and choose lists.
     pub centroid_ns: u64,
+    /// Time to build the per-query lookup tables of the tier-1 kernel (0 for
+    /// engines that build none). Not included in `scan_ns`.
+    pub lut_ns: u64,
     /// Time to scan the chosen lists.
     pub scan_ns: u64,
 }
@@ -51,6 +54,7 @@ impl From<QueryStats> for WorkRecord {
             codes_scanned: s.codes_scanned,
             largest_list: s.largest_list,
             centroid_ns: s.centroid_ns,
+            lut_ns: s.lut_ns,
             scan_ns: s.scan_ns,
         }
     }
@@ -165,6 +169,7 @@ impl Engine for FlatEngine<'_> {
             codes_scanned: self.base.len() as u32,
             largest_list: self.base.len() as u32,
             centroid_ns: 0,
+            lut_ns: 0,
             scan_ns: t.elapsed().as_nanos() as u64,
         };
         hits.len()

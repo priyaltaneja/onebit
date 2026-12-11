@@ -2,6 +2,10 @@
 name = "onebit"
 version = "0.1.0"
 edition = "2024"
+# 1.87: `std::arch` intrinsics that take no pointers are safe to call inside
+# `#[target_feature]` functions (kernel.rs relies on it; safe
+# `#[target_feature]` functions themselves are 1.86, edition 2024 is 1.85).
+rust-version = "1.87"
 
 [dependencies]
 half = "2.7.1"

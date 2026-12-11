@@ -149,14 +149,17 @@ pub fn sign_agreement(h: u32, dim: usize) -> f32 {
 /// Sums are accumulated in f64, so the result is correctly rounded for any
 /// realistic input. A zero residual (the vector *is* its anchor) has no
 /// direction; its scale is 0 and the estimate degrades to exactly `⟨q, m⟩`,
-/// which is then the true score.
+/// which is then the true score. A residual containing NaN or infinity gives
+/// NaN, so the caller can tell it from a zero residual.
 pub fn alpha_prime(r: &[f32]) -> f32 {
     let (mut sq, mut abs) = (0f64, 0f64);
     for &x in r {
         sq += x as f64 * x as f64;
         abs += x.abs() as f64;
     }
-    if abs > 0.0 { (sq / abs) as f32 } else { 0.0 }
+    // `abs == 0.0`, not `abs > 0.0`: a NaN in `r` makes both sums NaN, and
+    // the result must then be NaN (which `encode_tier1` refuses), not 0.
+    if abs == 0.0 { 0.0 } else { (sq / abs) as f32 }
 }
 
 /// `‖r‖₁ / D`: the least-squares reconstruction scale (ablation row 4b).
@@ -281,12 +284,20 @@ impl Encoder {
 ///
 /// For [`Scale::Constant`] this returns `α′`; the caller averages those over
 /// the collection to get the single constant.
+///
+/// Panics if the scale is not finite, i.e. if `r` contains NaN or infinity.
+/// A non-finite scale would turn every score of this vector into NaN, and
+/// the scan kernel and the heap disagree about where NaN sorts; refusing it
+/// here keeps NaN out of the index altogether. A zero residual is fine: its
+/// scale is 0, not 0/0 ([`alpha_prime`]).
 pub fn encode_tier1(r: &[f32], scale: Scale, code: &mut [u8]) -> f32 {
     binarize(r, code);
-    match scale {
+    let scale = match scale {
         Scale::AlphaPrime | Scale::Constant => alpha_prime(r),
         Scale::MeanAbs => mean_abs(r),
-    }
+    };
+    assert!(scale.is_finite(), "tier-1 scale is not finite ({scale}): the residual contains NaN or infinity");
+    scale
 }
 
 // ---------------------------------------------------------------------------
@@ -714,6 +725,32 @@ mod tests {
         assert_eq!(code, [0; 4]);
         // The estimate is then exactly the reference term.
         assert_eq!(estimate(0.25, 0.0, asym_score_scalar(&[0.5; 32], &code)), 0.25);
+    }
+
+    #[test]
+    fn non_finite_residuals_are_refused_at_encode_time() {
+        // NaN, ±∞ anywhere in the residual, for both scale formulas.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for scale in [Scale::AlphaPrime, Scale::MeanAbs, Scale::Constant] {
+                let mut r = [0.25f32; 32];
+                r[17] = bad;
+                let refused = std::panic::catch_unwind(|| encode_tier1(&r, scale, &mut [0u8; 4])).is_err();
+                assert!(refused, "{bad} with {scale:?} was accepted");
+            }
+        }
+        // `alpha_prime` itself reports them as NaN, not as a zero scale.
+        assert!(alpha_prime(&[1.0, f32::NAN]).is_nan() && alpha_prime(&[1.0, f32::INFINITY]).is_nan());
+        assert_eq!(alpha_prime(&[0.0, -0.0]), 0.0);
+        // The extremes of finite f32 are accepted (sums are in f64).
+        let mut code = [0u8; 4];
+        assert!(encode_tier1(&[f32::MAX; 32], Scale::AlphaPrime, &mut code).is_finite());
+        assert!(encode_tier1(&[f32::MIN_POSITIVE; 32], Scale::AlphaPrime, &mut code).is_finite());
+    }
+
+    #[test]
+    #[should_panic(expected = "tier-1 scale is not finite")]
+    fn a_nan_residual_names_the_problem() {
+        encode_tier1(&[f32::NAN; 32], Scale::AlphaPrime, &mut [0u8; 4]);
     }
 
     #[test]

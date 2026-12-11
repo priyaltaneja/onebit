@@ -148,7 +148,7 @@ The stored copy is f32, not f16. With f32 rows, `nprobe = nlist` is bit-identica
 3. **Pack:** `group_by_list`, compute anchors with `list_means`, and (if `store_rows`) copy rows into list order (parallel; each destination row is written by one task). An empty list gets its centroid as its anchor.
 4. **Encode** (only if `IvfParams::codes` is set): `Codes::encode` in `src/search.rs` computes tier-1 codes in list order and tier-2 records in id order. It needs only the finished partition, so it can also be called afterwards on an existing `Ivf`; the bench does that to put ten encoders on one partition.
 
-Tier-1 codes are row-major for now (32 bytes per vector, in CSR order). B3 will transpose them into 32-code padded blocks with their own block offsets and a padded id array (`u32::MAX` in padding slots); the seam is marked in `src/search.rs`.
+Tier-1 codes are stored as 32-code transposed blocks, each list padded to a whole block, with their own block offsets (`Codes::block_offsets`; B3, see [kernel.md](kernel.md)). `ids` and the scales are not padded: the kernel masks the unused slots of a list's last block by the list length, so a padded slot has no id at all rather than a `u32::MAX` placeholder.
 
 ### `Ivf::route` and `Ivf::search`
 

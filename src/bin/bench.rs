@@ -5,12 +5,13 @@
 //!   cargo run --release --bin bench -- data/dbpedia100k flat [DIMS]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivf <NLIST> [DIMS] [SLACK]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]
+//!   cargo run --release --bin bench -- data/dbpedia100k ivfk <NLIST> [DIMS] [SLACK]
 //!
 //! Expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
 //!
 //! - DIMS: Matryoshka-truncate base and queries to DIMS and renormalise.
 //!   Omitted, `full`, or equal to the stored dimension = no truncation.
-//! - SLACK (ivf, ivfq): capacity slack, default 1.2; `inf` = unconstrained.
+//! - SLACK (ivf, ivfq, ivfk): capacity slack, default 1.2; `inf` = unconstrained.
 //! - ENCODERS (ivfq): `all` (default) or a comma-separated list of the preset
 //!   names in `quant::Encoder::PRESETS`, e.g. `residual,rabitq`.
 //!
@@ -19,6 +20,11 @@
 //! variants, (2) the exact-rows reference and (3) the tier-1 encoder
 //! ablation; see `bench_ivfq`. It needs the same-dimension truth file
 //! described below.
+//!
+//! **The `ivfk` arm (B3)** compares the two tier-1 scans on one partition and
+//! the default encoder: the scalar f32 estimator and the u8 lookup-table
+//! kernel. Recall after the tier-2 rerank must agree within 0.5 points; see
+//! `bench_ivfk`. It needs the same-dimension truth file too.
 //!
 //! **Same work for every index.** Both arms fetch the top `K` = 50 per query,
 //! so their QPS columns are comparable; recall@10 is read off the first 10 of
@@ -51,7 +57,8 @@
 use onebit::io::{self, Matrix};
 use onebit::ivf::{Ivf, IvfParams, QueryStats};
 use onebit::quant::{self, Encoder};
-use onebit::search::{CodeParams, Codes, Rerank, Tier2Kind};
+use onebit::kernel::{Kernel, LutU8};
+use onebit::search::{CodeParams, Codes, Rerank, Tier1Scan, Tier2Kind};
 use onebit::topk::Hit;
 use onebit::{flat, metrics};
 use std::collections::HashMap;
@@ -60,7 +67,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]";
+const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]";
 
 /// Hits fetched per query by every index.
 const K: usize = 50;
@@ -348,8 +355,11 @@ impl EstimatorFit {
     }
 }
 
-/// B2 experiments on one partition (PLAN §5 row B2). Recall only: the scan is
-/// the scalar reference estimator, so its timings say nothing about B3.
+/// B2 experiments on one partition (PLAN §5 row B2). Recall only: every
+/// tier-1 scan here is pinned to the scalar reference estimator
+/// (`Tier1Scan::Estimator`), so that all encoders, Hamming included, are
+/// compared on the same footing and the B2 tables stay reproducible. Its
+/// timings therefore say nothing about the B3 kernel; `ivfk` measures that.
 ///
 /// 1. **Tier-2 ceiling test.** Rerank the *exact* top-500 with tier 2 and
 ///    measure recall@50, for every bit width and both variants (code of `x`,
@@ -519,7 +529,8 @@ fn bench_ivfq(
     let mut summary: Vec<String> = Vec::new();
     for &(name, label, encoder) in encoders {
         // Tier-1 only: the rerank tiers come from `tier2` above.
-        let codes = Codes::encode(&ivf, base, &CodeParams { encoder, tier2: None, ..CodeParams::default() });
+        let mut codes = Codes::encode(&ivf, base, &CodeParams { encoder, tier2: None, ..CodeParams::default() });
+        codes.tier1_scan = Tier1Scan::Estimator;
         // The default encoder gets the nprobe sweep, the others one point.
         let nprobes: &[usize] = if encoder == Encoder::DEFAULT { &NPROBES } else { &[ABLATION_NPROBE] };
 
@@ -629,6 +640,153 @@ fn bench_ivfq(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// B3: the u8 kernel against the f32 estimator, end to end
+// ---------------------------------------------------------------------------
+
+/// Probe counts and candidate budgets of the `ivfk` comparison.
+const EQ_NPROBES: [usize; 3] = [16, 32, 64];
+const EQ_KPRIMES: [usize; 2] = [200, 500];
+/// Largest recall difference (in points, i.e. hundredths) the kernel may
+/// cause (PLAN §5 row B3).
+const EQ_TOLERANCE_PT: f64 = 0.5;
+
+/// B3 exit check (PLAN §5 row B3): does scanning with the u8 lookup-table
+/// kernel change the answers?
+///
+/// One partition, the default encoder. For each nprobe the tier-1 scan runs
+/// twice per query, once with the f32 estimator and once with the kernel,
+/// and both candidate lists go through the same tier-2 rerank (4-bit and
+/// 6-bit residual). Reported: recall@50 against the same-dimension truth for
+/// both, their difference in points, and the mean scan time of both (one
+/// thread, closed loop; the estimator path un-transposes every code, so its
+/// time is an upper bound on what a row-major scalar scan would take).
+///
+/// Also checked on every query: the detected SIMD kernel returns exactly the
+/// candidates (ids and score bits) of the scalar u8 kernel.
+fn bench_ivfk(base: &Matrix, queries: &Matrix, gt_same: &[Vec<u32>], nlist: usize, slack: f64) -> std::io::Result<()> {
+    let ivf = match Ivf::build(base, &IvfParams::new(nlist, slack)) {
+        Ok(ivf) => ivf,
+        Err(e) => {
+            eprintln!("ivf build failed: {e}");
+            std::process::exit(2);
+        }
+    };
+    println!("{}", ivf.stats);
+    let sha = git_sha();
+    let nq = queries.len();
+    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+
+    // Same tier 1 in both; they differ in the tier-2 bit width only.
+    let encode = |bits: u8| Codes::encode(&ivf, base, &CodeParams { tier2_bits: bits, ..CodeParams::default() });
+    let mut tiers = [(4u8, encode(4)), (6u8, encode(6))];
+    let detected = Kernel::detect();
+    assert_eq!(tiers[0].1.tier1_scan, Tier1Scan::Kernel(detected), "the kernel should be the default scan here");
+    println!("default encoder, tier-2 residual; default tier-1 scan = the {} kernel", detected.name());
+
+    // How large is the table rounding on this data? Mean step Δ over the
+    // queries and mean scale α′ over the vectors, then the two error figures
+    // of PLAN §2.4 in final-score units.
+    let positions = (base.dim / 4) as f64;
+    let deltas: Vec<f64> = (0..nq).map(|qi| LutU8::new(queries.row(qi)).delta() as f64).collect();
+    let alphas: Vec<f64> = tiers[0].1.scale.iter().map(|a| a.to_f32() as f64).collect();
+    let (delta, alpha) = (mean(&deltas), mean(&alphas));
+    let (max_delta, max_alpha) = (deltas.iter().copied().fold(0.0, f64::max), alphas.iter().copied().fold(0.0, f64::max));
+    println!(
+        "table step Δ: mean {delta:.5}, max {max_delta:.5}; scale α′: mean {alpha:.4}, max {max_alpha:.4}\n\
+         u8 score error: ≈ {:.5} RMS (mean α′ · mean Δ · {:.2}); hard bound at the means {:.5}; \
+         hard bound for any code and query here {:.5} (max α′ · max Δ · {:.0})",
+        alpha * delta * (positions / 12.0).sqrt(),
+        (positions / 12.0).sqrt(),
+        alpha * delta * positions / 2.0,
+        max_alpha * max_delta * positions / 2.0,
+        positions / 2.0
+    );
+
+    let max_kprime = *EQ_KPRIMES.last().unwrap();
+    let mut st = QueryStats::default();
+    let mut worst_pt = 0f64;
+    let mut simd_identical = true;
+    println!(
+        "\n{:>6} {:>4} {:>6} | {:>9} {:>9} {:>8} | {:>10} {:>10} {:>8} {:>7}",
+        "nprobe", "k'", "tier2", "r50 f32", "r50 u8", "diff pt", "f32 scan", "u8 scan", "u8 LUT", "speedup"
+    );
+    for nprobe in EQ_NPROBES {
+        // recall[scan][tier][k′], scan 0 = estimator, 1 = kernel.
+        let mut recall = [[[0f64; EQ_KPRIMES.len()]; 2]; 2];
+        let mut tier1_only = [0f64; 2];
+        let (mut scan_ns, mut lut_ns) = ([0f64; 2], 0f64);
+        for qi in 0..nq {
+            let (q, truth) = (queries.row(qi), &gt_same[qi]);
+            for (s, scan) in [Tier1Scan::Estimator, Tier1Scan::Kernel(detected)].into_iter().enumerate() {
+                // Tier 1 is the same in both `Codes`; scan with the first.
+                tiers[0].1.tier1_scan = scan;
+                let candidates = tiers[0].1.scan(&ivf, q, nprobe, max_kprime, &mut st);
+                scan_ns[s] += st.scan_ns as f64 / nq as f64;
+                if s == 1 {
+                    lut_ns += st.lut_ns as f64 / nq as f64;
+                    tiers[0].1.tier1_scan = Tier1Scan::Kernel(Kernel::SCALAR);
+                    let scalar = tiers[0].1.scan(&ivf, q, nprobe, max_kprime, &mut st);
+                    let bits = |h: &[Hit]| h.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>();
+                    simd_identical &= bits(&scalar) == bits(&candidates);
+                }
+                tier1_only[s] += metrics::recall_at_k(&ids_of(&candidates[..K.min(candidates.len())]), truth, K) / nq as f64;
+                for (t, (_, codes)) in tiers.iter().enumerate() {
+                    for (i, &kprime) in EQ_KPRIMES.iter().enumerate() {
+                        let prefix = &candidates[..kprime.min(candidates.len())];
+                        let hits = codes.rerank(&ivf, q, prefix, K, &Rerank::Tier2, &mut st);
+                        recall[s][t][i] += metrics::recall_at_k(&ids_of(&hits), truth, K) / nq as f64;
+                    }
+                }
+            }
+        }
+        for (i, &kprime) in EQ_KPRIMES.iter().enumerate() {
+            for (t, (bits, _)) in tiers.iter().enumerate() {
+                let (f32_recall, u8_recall) = (recall[0][t][i], recall[1][t][i]);
+                let diff_pt = 100.0 * (u8_recall - f32_recall);
+                worst_pt = worst_pt.max(diff_pt.abs());
+                println!(
+                    "{nprobe:>6} {kprime:>4} {:>6} | {f32_recall:>9.4} {u8_recall:>9.4} {diff_pt:>+8.2} | {:>7.0} us {:>7.0} us {:>5.1} us {:>6.1}x",
+                    format!("{bits}-bit"),
+                    scan_ns[0] / 1e3,
+                    scan_ns[1] / 1e3,
+                    lut_ns / 1e3,
+                    scan_ns[0] / (scan_ns[1] + lut_ns)
+                );
+                append_result(&format!(
+                    concat!(
+                        r#"{{"index":"ivfk","encoder":"residual","kernel":"{}","n":{},"dim":{},"queries":{},"k":{},"nlist":{},"slack":{},"nprobe":{},"kprime":{},"tier2_bits":{},"#,
+                        r#""recall_at_50_f32":{:.5},"recall_at_50_u8":{:.5},"diff_pt":{:.3},"recall_at_50_tier1_only_f32":{:.5},"recall_at_50_tier1_only_u8":{:.5},"#,
+                        r#""scan_ns_mean_f32":{:.0},"scan_ns_mean_u8":{:.0},"lut_ns_mean":{:.0},"git":"{}"}}"#
+                    ),
+                    detected.name(), base.len(), base.dim, nq, K, nlist, slack_json, nprobe, kprime, bits,
+                    f32_recall, u8_recall, diff_pt, tier1_only[0], tier1_only[1],
+                    scan_ns[0], scan_ns[1], lut_ns, sha
+                ))?;
+            }
+        }
+        let diff_pt = 100.0 * (tier1_only[1] - tier1_only[0]);
+        worst_pt = worst_pt.max(diff_pt.abs());
+        println!(
+            "{nprobe:>6} {:>4} {:>6} | {:>9.4} {:>9.4} {diff_pt:>+8.2} |   (tier 1 alone, top {K} by estimate)",
+            "-", "none", tier1_only[0], tier1_only[1]
+        );
+    }
+    println!(
+        "\nlargest |recall difference| = {worst_pt:.2} pt (limit {EQ_TOLERANCE_PT}): {}",
+        if worst_pt <= EQ_TOLERANCE_PT { "PASS" } else { "FAIL" }
+    );
+    println!(
+        "{} candidates == scalar-u8 candidates (ids and score bits) on every query and nprobe: {}",
+        detected.name(),
+        if simd_identical { "yes" } else { "NO" }
+    );
+    if worst_pt > EQ_TOLERANCE_PT || !simd_identical {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -648,7 +806,7 @@ fn main() -> std::io::Result<()> {
             let (base, queries) = maybe_truncate(args.get(3), base, queries);
             bench_flat(&base, &queries, &gt)
         }
-        arm @ ("ivf" | "ivfq") => {
+        arm @ ("ivf" | "ivfq" | "ivfk") => {
             let Some(nlist) = args.get(3).and_then(|s| s.parse::<usize>().ok()) else {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -683,11 +841,14 @@ fn main() -> std::io::Result<()> {
                 return bench_ivf(&base, &queries, &gt, gt_same.as_deref(), nlist, slack);
             }
 
-            // ivfq: every number it reports is against the same-dimension truth.
+            // ivfq, ivfk: every number they report is against the same-dimension truth.
             let Some(gt_same) = gt_same else {
-                eprintln!("ivfq needs the same-dimension truth file (see the header of bench.rs)");
+                eprintln!("{arm} needs the same-dimension truth file (see the header of bench.rs)");
                 std::process::exit(2);
             };
+            if arm == "ivfk" {
+                return bench_ivfk(&base, &queries, &gt_same, nlist, slack);
+            }
             let encoders: Vec<(&str, &str, Encoder)> = match args.get(6).map(String::as_str) {
                 None | Some("all") => Encoder::PRESETS.to_vec(),
                 Some(list) => list
@@ -704,7 +865,7 @@ fn main() -> std::io::Result<()> {
             bench_ivfq(&base, &queries, &gt, &gt_same, nlist, slack, &encoders)
         }
         other => {
-            eprintln!("unknown index '{other}' (implemented: flat, ivf, ivfq)\n{USAGE}");
+            eprintln!("unknown index '{other}' (implemented: flat, ivf, ivfq, ivfk)\n{USAGE}");
             std::process::exit(2);
         }
     }

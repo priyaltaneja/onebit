@@ -684,8 +684,13 @@ pub struct QueryStats {
     pub tier2_reads: u32,
     /// Time to score all centroids and select the lists to probe.
     pub centroid_ns: u64,
+    /// Time to build the per-query lookup tables of the tier-1 kernel
+    /// ([`crate::kernel::LutU8`]). 0 on paths that build none (exact rows,
+    /// the scalar estimator, Hamming).
+    pub lut_ns: u64,
     /// Time to scan the probed lists. On the coded path this includes the
-    /// per-query preparation and the `⟨q, anchor⟩` dot of each probed list.
+    /// rest of the per-query preparation (rotation, query sign code) and the
+    /// `⟨q, anchor⟩` dot of each probed list, but not `lut_ns`.
     pub scan_ns: u64,
     /// Time to re-rank the candidates.
     pub rerank_ns: u64,

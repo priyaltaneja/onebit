@@ -109,11 +109,11 @@ def test_gather_expands_rounds_to_their_queries():
 
 COLS = ["task", "task_id", "round_idx", "pos", "query_idx", "worker", "warmup", "dropped", "t_intended_ns",
         "t_enqueue_ns", "t_dequeue_ns", "t_done_ns", "think_before_ns", "n_results", "lists_probed",
-        "codes_scanned", "largest_list", "centroid_ns", "scan_ns"]
+        "codes_scanned", "largest_list", "centroid_ns", "scan_ns", "lut_ns"]
 
 
 def _row(task, rnd, pos, t_int, t_deq, t_done, think=0, warmup=0, worker=0):
-    return [task, str(task), rnd, pos, 0, worker, warmup, 0, t_int, t_int, t_deq, t_done, think, 0, 0, 0, 0, 0, 0]
+    return [task, str(task), rnd, pos, 0, worker, warmup, 0, t_int, t_int, t_deq, t_done, think, 0, 0, 0, 0, 0, 0, 0]
 
 
 def tiny_trace() -> pd.DataFrame:

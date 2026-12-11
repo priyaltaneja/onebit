@@ -13,7 +13,8 @@
 //!   4-bit tier-2 records (B2). Pure per-vector maths.
 //! - [`search`]  — tier-1 / tier-2 storage for an IVF partition and the coded query path:
 //!   route → tier-1 scan → rerank (B2).
-//! - [`kernel`]  — scalar + NEON scoring kernels.             (TODO: Day 4–5)
+//! - [`kernel`]  — the tier-1 scan kernel: 32-code transposed blocks, u8 lookup tables,
+//!   scalar / NEON / AVX2 block scorers with a float + threshold stage (B3).
 
 pub mod engine;
 pub mod flat;

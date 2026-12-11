@@ -7,7 +7,9 @@
 //!   route          score all centroids, pick nprobe lists        (Ivf::route)
 //!   tier-1 scan    per probed list: s_m = ⟨q, anchor⟩ once, then
 //!                  estimate = s_m + α′ · Σ q_i·(2b_i − 1) per 32-byte code,
-//!                  into a bounded heap of k′ candidates           (Codes::scan)
+//!                  32 codes at a time with the lookup-table kernel
+//!                  (crate::kernel), into a bounded heap of k′
+//!                  candidates                                     (Codes::scan)
 //!   rerank         re-score the k′ candidates with the b-bit
 //!                  tier-2 record (or exact rows, or not at all),
 //!                  return the best k                              (Codes::rerank)
@@ -17,7 +19,7 @@
 //!
 //! | array    | order      | bytes per vector | touched by |
 //! |----------|------------|------------------|------------|
-//! | `tier1`  | list (CSR) | D/8 = 32         | the scan: every vector of every probed list |
+//! | `tier1`  | list (CSR), 32-code transposed blocks | D/8 = 32 (+ padding) | the scan: every vector of every probed list |
 //! | `scale`  | list (CSR) | 2 (f16)          | the scan |
 //! | `tier2`  | **id**     | D·b/8 + 4 = 132 at b = 4 (164 / 196 / 260 at b = 5 / 6 / 8) | the rerank: k′ records per query |
 //!
@@ -26,15 +28,29 @@
 //! by id; and once boundary replication (T2) stores a vector in two lists, its
 //! tier-2 record must still exist only once.
 //!
-//! **Seam for B3.** `tier1` is row-major here: code `j` is bytes
-//! `j·32..(j+1)·32`. The SIMD kernel wants 32-code *transposed* blocks. The
-//! only code that knows the row-major layout is [`Codes::code`] (read) and
-//! the tier-1 pass of [`Codes::encode`] (write), and the only loop that scores
-//! codes is `Codes::scan_list`. B3 replaces those three; nothing else moves.
+//! **Tier-1 layout (B3).** There is one copy of the sign codes, in the layout
+//! the kernel reads: each list is cut into blocks of 32 codes and every block
+//! is stored *transposed* ([`kernel::write_code`] has the exact bit map). A
+//! list whose length is not a multiple of 32 ends in a partly empty block;
+//! its unused slots are zero bits, have no scale and no id, and are masked
+//! out by the kernel before anything is pushed. `block_offsets` says where
+//! each list's blocks start. Scales (and `Ivf::ids`) are *not* padded: slot
+//! `t` of a list's block `b` is that list's position `32b + t`.
+//!
+//! The scalar paths that need a row-major code (the f32 reference estimator
+//! and the Hamming presets) un-transpose one code at a time
+//! ([`Codes::read_code`]). That costs them about as much again as the
+//! scoring itself; they are reference and ablation paths, and a second,
+//! row-major copy would double the hot memory to make them faster.
+//!
+//! **Which scan runs** is [`Codes::tier1_scan`]: the u8 kernel for every
+//! encoder with an f32 query (rotated or not), the scalar estimator
+//! otherwise.
 
 use crate::flat::dot;
 use crate::io::Rows;
 use crate::ivf::{Ivf, QueryStats};
+use crate::kernel::{self, Kernel, LutU8};
 use crate::quant::{self, Encoder, QueryMode, Reference, Rotation, Scale};
 use crate::topk::{Hit, TopK};
 use half::f16;
@@ -96,17 +112,39 @@ pub enum Rerank<'a> {
     Exact(&'a dyn Rows),
 }
 
+/// How the tier-1 scan turns codes into estimates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier1Scan {
+    /// The scalar f32 estimator, one code at a time
+    /// ([`quant::asym_score_scalar`]): the reference, rung 1 of the kernel's
+    /// correctness ladder. Also what the Hamming presets always use.
+    Estimator,
+    /// The u8 lookup-table kernel, 32 codes at a time ([`crate::kernel`]).
+    /// Its scores differ from the estimator's by the table rounding, at most
+    /// `α′·Δ·D/8` per code. Only for f32 queries; a Hamming preset ignores
+    /// this and uses the estimator path.
+    Kernel(Kernel),
+}
+
 /// Tier-1 codes and tier-2 records for one [`Ivf`] partition.
 pub struct Codes {
     pub params: CodeParams,
     pub dim: usize,
     /// Bytes per tier-1 code (`dim / 8`).
     pub code_bytes: usize,
-    /// Tier-1 sign codes in list order, row-major: position `j` (the same `j`
-    /// that indexes `Ivf::ids`) owns bytes `j·code_bytes..(j+1)·code_bytes`.
-    /// With replication off every vector has exactly one code.
+    /// Tier-1 sign codes as transposed 32-code blocks, list after list.
+    /// List `l` owns blocks `block_offsets[l]..block_offsets[l+1]`, each
+    /// `32 · code_bytes` bytes; slot `t` of its block `b` is the code of
+    /// list position `Ivf::offsets[l] + 32b + t`. With replication off every
+    /// vector has exactly one code.
     pub tier1: Vec<u8>,
-    /// Per-code scale (α′ by default) in list order, as f16.
+    /// `nlist + 1` list boundaries in `tier1`, in blocks.
+    pub block_offsets: Vec<usize>,
+    /// How [`Codes::scan`] scores the codes. [`Codes::encode`] picks the
+    /// fastest kernel the CPU has when the encoder and the dimension allow
+    /// it; set it to [`Tier1Scan::Estimator`] to get the f32 reference.
+    pub tier1_scan: Tier1Scan,
+    /// Per-code scale (α′ by default) in list order, as f16. Not padded.
     pub scale: Vec<f16>,
     /// Mean of all vectors; empty unless the encoder's reference is
     /// [`Reference::GlobalMean`].
@@ -179,10 +217,11 @@ impl Codes {
         }
 
         // --- Pass 1: tier 1, in list order. Position j holds vector ids[j].
-        // (B3 seam: this is the write side of the row-major layout.)
-        let mut tier1 = vec![0u8; n * code_bytes];
+        // Codes are computed row-major first (one per position, in parallel)
+        // and transposed into blocks right after.
+        let mut row_major = vec![0u8; n * code_bytes];
         let mut scale = vec![0f32; n];
-        let per_code = tier1.par_chunks_mut(code_bytes).zip(scale.par_iter_mut()).zip(ivf.ids.par_iter());
+        let per_code = row_major.par_chunks_mut(code_bytes).zip(scale.par_iter_mut()).zip(ivf.ids.par_iter());
         per_code.for_each_init(
             || vec![0f32; dim],
             |r, ((code, scale), &id)| {
@@ -207,6 +246,46 @@ impl Codes {
         // relative error of at most 2^-11 (half a unit in the last place), on
         // a term that is itself a 1-bit estimate.
         let scale: Vec<f16> = scale.into_iter().map(f16::from_f32).collect();
+        // "NaN never enters" (see crate::kernel): `encode_tier1` has already
+        // refused non-finite residuals; what can still go wrong is a finite
+        // scale beyond f16's range (±65504), which rounds to infinity.
+        if let Some(j) = scale.iter().position(|a| !a.is_finite()) {
+            panic!("tier-1 scale of vector {} does not fit in f16 (it rounds to {}): the data is not finite or far from unit scale", ivf.ids[j], scale[j]);
+        }
+
+        // Transpose into 32-code blocks. `tier1` is allocated once at its
+        // final size and cut into one mutable piece per list (the pieces have
+        // different lengths, so this is a loop of `split_at_mut`, not
+        // `par_chunks_mut`); the lists are then transposed in parallel, each
+        // into its own piece. Peak memory is the row-major codes plus the
+        // blocks, 64 B per vector; the row-major copy is dropped right after.
+        let block_bytes = kernel::BLOCK * code_bytes;
+        let mut block_offsets = Vec::with_capacity(ivf.nlist + 1);
+        block_offsets.push(0);
+        for list in 0..ivf.nlist {
+            block_offsets.push(block_offsets[list] + kernel::blocks_for(ivf.list_len(list)));
+        }
+        let mut tier1 = vec![0u8; block_offsets[ivf.nlist] * block_bytes];
+        let mut pieces: Vec<&mut [u8]> = Vec::with_capacity(ivf.nlist);
+        let mut rest = tier1.as_mut_slice();
+        for list in 0..ivf.nlist {
+            let (piece, tail) = rest.split_at_mut((block_offsets[list + 1] - block_offsets[list]) * block_bytes);
+            pieces.push(piece);
+            rest = tail;
+        }
+        pieces.into_par_iter().enumerate().for_each(|(list, piece)| {
+            let rows = &row_major[ivf.offsets[list] * code_bytes..ivf.offsets[list + 1] * code_bytes];
+            kernel::pack_blocks_into(rows, code_bytes, piece);
+        });
+        drop(row_major);
+
+        // The kernel needs an f32 query (Hamming compares bits with bits) and
+        // u16 sums that cannot overflow (dim ≤ 1024).
+        let tier1_scan = if enc.query == QueryMode::Float && dim <= kernel::MAX_DIM {
+            Tier1Scan::Kernel(Kernel::detect())
+        } else {
+            Tier1Scan::Estimator
+        };
 
         // --- Pass 2: tier 2, in id order.
         let bits = params.tier2_bits;
@@ -231,6 +310,8 @@ impl Codes {
             dim,
             code_bytes,
             tier1,
+            block_offsets,
+            tier1_scan,
             scale,
             global_mean,
             rotation,
@@ -247,19 +328,31 @@ impl Codes {
     /// query entry point calls this first. It costs two integer comparisons:
     /// the fingerprint was hashed once, when the index was built.
     fn check_pairing(&self, ivf: &Ivf) {
-        assert_eq!(
-            self.tier1.len(),
-            ivf.ids.len() * self.code_bytes,
-            "these codes hold a different number of vectors than the index"
-        );
+        assert_eq!(self.scale.len(), ivf.ids.len(), "these codes hold a different number of vectors than the index");
         assert_eq!(self.partition, ivf.fingerprint, "these codes were encoded for a different partition");
     }
 
-    /// The tier-1 code at list position `j`. (B3 seam: the read side of the
-    /// row-major layout.)
+    /// The transposed blocks of one list.
     #[inline]
-    pub fn code(&self, j: usize) -> &[u8] {
-        &self.tier1[j * self.code_bytes..(j + 1) * self.code_bytes]
+    fn list_blocks(&self, list: usize) -> &[u8] {
+        let block_bytes = kernel::BLOCK * self.code_bytes;
+        &self.tier1[self.block_offsets[list] * block_bytes..self.block_offsets[list + 1] * block_bytes]
+    }
+
+    /// Un-transpose the tier-1 code at position `t` *of its list* (so the
+    /// global position is `Ivf::offsets[list] + t`) into `code`, row-major:
+    /// dimension `i` at bit `i % 8` of byte `i / 8`.
+    pub fn read_code(&self, list: usize, t: usize, code: &mut [u8]) {
+        let block_bytes = kernel::BLOCK * self.code_bytes;
+        let block = &self.list_blocks(list)[(t / kernel::BLOCK) * block_bytes..][..block_bytes];
+        kernel::read_code(block, t % kernel::BLOCK, code);
+    }
+
+    /// [`Codes::read_code`] into a fresh vector. For tests and diagnostics.
+    pub fn code(&self, list: usize, t: usize) -> Vec<u8> {
+        let mut code = vec![0u8; self.code_bytes];
+        self.read_code(list, t, &mut code);
+        code
     }
 
     /// The tier-2 record of vector `id`.
@@ -269,7 +362,8 @@ impl Codes {
     }
 
     /// Bytes per vector the scan touches: code + scale + id. PLAN §1's "hot
-    /// memory" (target ≤ 40).
+    /// memory" (target ≤ 40). Block padding is not counted: it is at most 31
+    /// codes per list, under 2% at 1,000 codes per list.
     pub fn hot_bytes_per_vector(&self) -> usize {
         self.code_bytes + size_of::<f16>() + size_of::<u32>()
     }
@@ -277,13 +371,26 @@ impl Codes {
     /// Score every code of one list and push the estimates into `top`.
     ///
     /// `reference_dot` is the exact part of the score, `⟨q, reference⟩`, the
-    /// same for the whole list. `query` is the per-code part.
-    ///
-    /// **B3 seam.** This loop is what the block kernel replaces: same inputs,
-    /// same pushes, 32 codes at a time from transposed blocks.
-    fn scan_list(&self, ivf: &Ivf, list: usize, reference_dot: f32, query: &ListQuery, top: &mut TopK) {
-        for j in ivf.offsets[list]..ivf.offsets[list + 1] {
-            let code = self.code(j);
+    /// same for the whole list. `query` is the per-code part, and decides the
+    /// path: the block kernel, or one of the two scalar loops over
+    /// un-transposed codes (`code` is their scratch buffer).
+    fn scan_list(
+        &self,
+        ivf: &Ivf,
+        list: usize,
+        reference_dot: f32,
+        query: &ListQuery,
+        code: &mut [u8],
+        top: &mut TopK,
+    ) {
+        let (start, end) = (ivf.offsets[list], ivf.offsets[list + 1]);
+        if let ListQuery::Lut { kernel, lut } = query {
+            let (scales, ids) = (&self.scale[start..end], &ivf.ids[start..end]);
+            kernel.scan_list(lut, self.list_blocks(list), scales, ids, reference_dot, top);
+            return;
+        }
+        for (t, j) in (start..end).enumerate() {
+            self.read_code(list, t, code);
             // Σ q_i·s_i: from the f32 query, or from a Hamming distance when
             // the query has been reduced to sign bits too.
             let sign_dot = match query {
@@ -291,6 +398,7 @@ impl Codes {
                 ListQuery::Bits { code: q_code, beta } => {
                     beta * quant::sign_agreement(quant::hamming(q_code, code), self.dim)
                 }
+                ListQuery::Lut { .. } => unreachable!("handled above"),
             };
             top.push(quant::estimate(reference_dot, self.scale[j].to_f32(), sign_dot), ivf.ids[j]);
         }
@@ -307,6 +415,12 @@ impl Codes {
     pub fn scan(&self, ivf: &Ivf, q: &[f32], nprobe: usize, kprime: usize, stats: &mut QueryStats) -> Vec<Hit> {
         assert_eq!(q.len(), self.dim, "query dimension mismatch");
         self.check_pairing(ivf);
+        // "NaN never enters" (see crate::kernel). One pass over the query:
+        // a NaN or an infinity anywhere makes the sum of magnitudes
+        // non-finite. A finite ‖q‖₁ also bounds every Σ q_i·s_i, so the
+        // scalar paths cannot overflow into NaN either.
+        let l1: f32 = q.iter().map(|x| x.abs()).sum();
+        assert!(l1.is_finite(), "the query is not finite (NaN or infinity)");
         let enc = self.params.encoder;
 
         let t0 = Instant::now();
@@ -335,6 +449,16 @@ impl Codes {
             quant::binarize(q_scan, &mut q_code);
             beta = quant::mean_abs(q_scan);
         }
+        // The kernel's lookup tables: once per query, from the query as the
+        // codes see it (rotated if they are). Timed on its own.
+        let t_lut = Instant::now();
+        let lut = match self.tier1_scan {
+            Tier1Scan::Kernel(kernel) if enc.query == QueryMode::Float => Some((kernel, LutU8::new(q_scan))),
+            _ => None,
+        };
+        let lut_ns = if lut.is_some() { t_lut.elapsed().as_nanos() as u64 } else { 0 };
+        // Scratch for the scalar paths: one un-transposed code.
+        let mut code = vec![0u8; self.code_bytes];
 
         // --- Scan, most promising list first.
         let mut top = TopK::new(kprime);
@@ -358,13 +482,14 @@ impl Codes {
                 quant::binarize(&centred, &mut q_code);
                 beta = quant::mean_abs(&centred);
             }
-            let query = match enc.query {
-                QueryMode::Float => ListQuery::Float(q_scan),
-                QueryMode::SignRaw | QueryMode::SignCentred => ListQuery::Bits { code: &q_code, beta },
+            let query = match (enc.query, &lut) {
+                (QueryMode::Float, Some((kernel, lut))) => ListQuery::Lut { kernel: *kernel, lut },
+                (QueryMode::Float, None) => ListQuery::Float(q_scan),
+                (QueryMode::SignRaw | QueryMode::SignCentred, _) => ListQuery::Bits { code: &q_code, beta },
             };
 
             let list = list as usize;
-            self.scan_list(ivf, list, reference_dot, &query, &mut top);
+            self.scan_list(ivf, list, reference_dot, &query, &mut code, &mut top);
             scanned += ivf.list_len(list);
             largest = largest.max(ivf.list_len(list));
         }
@@ -379,7 +504,8 @@ impl Codes {
             largest_list: largest as u32,
             kprime: candidates.len() as u32,
             centroid_ns: (t1 - t0).as_nanos() as u64,
-            scan_ns: (t2 - t1).as_nanos() as u64,
+            lut_ns,
+            scan_ns: ((t2 - t1).as_nanos() as u64).saturating_sub(lut_ns),
             ..QueryStats::default()
         };
         candidates
@@ -482,7 +608,11 @@ impl Codes {
 
 /// The query as one list's scan sees it.
 enum ListQuery<'a> {
-    /// f32 query (rotated if the codes are): asymmetric scoring.
+    /// The u8 lookup tables of the f32 query (rotated if the codes are) and
+    /// the kernel that reads them: asymmetric scoring, 32 codes at a time.
+    Lut { kernel: Kernel, lut: &'a LutU8 },
+    /// f32 query (rotated if the codes are): asymmetric scoring, one code at
+    /// a time. The reference for the kernel.
     Float(&'a [f32]),
     /// Sign code of the query and its scale `β`: symmetric (Hamming) scoring,
     /// `Σ q_i s_i ≈ β · (D − 2·hamming)`.
@@ -554,7 +684,11 @@ mod tests {
     fn one_code_per_vector_in_list_order() {
         let (base, _, ivf) = fixture();
         let codes = encode(&ivf, &base, "residual", Tier2Kind::Direct);
-        assert_eq!(codes.tier1.len(), N * DIM / 8);
+        // Every list is padded to whole 32-code blocks; scales are not padded.
+        let blocks: usize = (0..NLIST).map(|l| ivf.list_len(l).div_ceil(32)).sum();
+        assert_eq!(codes.tier1.len(), blocks * 32 * DIM / 8);
+        assert_eq!(*codes.block_offsets.last().unwrap(), blocks);
+        assert!(blocks * 32 > N, "the fixture should have at least one partial block");
         assert_eq!(codes.scale.len(), N);
         assert_eq!(codes.tier2.len(), N * (DIM / 2 + 4));
         assert_eq!(codes.partition, ivf.fingerprint);
@@ -566,12 +700,17 @@ mod tests {
             for j in ivf.offsets[list]..ivf.offsets[list + 1] {
                 let x = base.row(ivf.ids[j] as usize);
                 let r: Vec<f32> = x.iter().zip(ivf.anchors.row(list)).map(|(x, m)| x - m).collect();
+                let code = codes.code(list, j - ivf.offsets[list]);
                 for (i, &ri) in r.iter().enumerate() {
-                    assert_eq!(quant::bit(codes.code(j), i), ri > 0.0, "position {j}, dim {i}");
+                    assert_eq!(quant::bit(&code, i), ri > 0.0, "position {j}, dim {i}");
                 }
                 let l2: f64 = r.iter().map(|&v| v as f64 * v as f64).sum();
                 let l1: f64 = r.iter().map(|&v| v.abs() as f64).sum();
                 assert_eq!(codes.scale[j], f16::from_f32((l2 / l1) as f32), "position {j}");
+            }
+            // The slots after the list's last code are zero bits.
+            for t in ivf.list_len(list)..ivf.list_len(list).div_ceil(32) * 32 {
+                assert!(codes.code(list, t).iter().all(|&b| b == 0), "list {list}, padded slot {t}");
             }
         }
     }
@@ -632,7 +771,11 @@ mod tests {
             (0..DIM).map(|d| ((0..N).map(|i| base.row(i)[d] as f64).sum::<f64>() / N as f64) as f32).collect();
 
         for (name, _, enc) in Encoder::PRESETS {
-            let codes = encode(&ivf, &base, name, Tier2Kind::Direct);
+            let mut codes = encode(&ivf, &base, name, Tier2Kind::Direct);
+            // This test is about the estimator's definition, so use the f32
+            // reference scan. The kernel's (bounded) deviation from it is
+            // `kernel_scan_is_the_default_and_stays_within_its_bound`.
+            codes.tier1_scan = Tier1Scan::Estimator;
             let reference_of = |id: u32| -> Option<&[f32]> {
                 match enc.reference {
                     Reference::Zero => None,
@@ -675,6 +818,134 @@ mod tests {
                 assert_eq!(codes.scan(&ivf, q, NLIST, 100, &mut st), all[..100]);
             }
         }
+    }
+
+    #[test]
+    fn kernel_scan_is_the_default_and_stays_within_its_bound() {
+        let (base, queries, ivf) = fixture();
+        for (name, _, enc) in Encoder::PRESETS {
+            let mut codes = encode(&ivf, &base, name, Tier2Kind::Direct);
+            // Default: the detected kernel for f32 queries, the estimator for
+            // Hamming.
+            let default = codes.tier1_scan;
+            let float = enc.query == QueryMode::Float;
+            assert_eq!(default == Tier1Scan::Kernel(Kernel::detect()), float, "{name}");
+            assert_eq!(default == Tier1Scan::Estimator, !float, "{name}");
+
+            let max_scale = codes.scale.iter().map(|a| a.to_f32().abs()).fold(0f32, f32::max);
+            let mut st = QueryStats::default();
+            for qi in 0..3 {
+                let q = queries.row(qi);
+                // The step Δ of this query's tables (rotated like the scan
+                // rotates it), for the bound α′·Δ·D/8.
+                let mut q_scan = q.to_vec();
+                if let Some(rot) = &codes.rotation {
+                    rot.apply(&mut q_scan);
+                }
+                let bound = max_scale * LutU8::new(&q_scan).delta() * (DIM / 8) as f32 + 1e-4;
+
+                codes.tier1_scan = Tier1Scan::Estimator;
+                let reference = codes.scan(&ivf, q, NLIST, N, &mut st);
+                assert_eq!(st.lut_ns, 0, "{name}: the estimator builds no tables");
+                let by_id: std::collections::HashMap<u32, f32> = reference.iter().map(|h| (h.id, h.score)).collect();
+
+                // Every kernel the CPU has, forced. A Hamming preset ignores
+                // the setting and must return the estimator's bits.
+                for kernel in Kernel::available() {
+                    codes.tier1_scan = Tier1Scan::Kernel(kernel);
+                    let got = codes.scan(&ivf, q, NLIST, N, &mut st);
+                    assert_eq!(got.len(), N, "{name}: padded slots must not add or remove candidates");
+                    if !float {
+                        assert_eq!(got, reference, "{name}");
+                        assert_eq!(st.lut_ns, 0, "{name}");
+                        continue;
+                    }
+                    assert!(st.lut_ns > 0 && st.scan_ns > 0, "{name}: {st:?}");
+                    for hit in &got {
+                        let want = by_id[&hit.id];
+                        assert!(
+                            (hit.score - want).abs() <= bound,
+                            "{name}, {}, query {qi}, id {}: kernel {} vs estimator {want}, bound {bound}",
+                            kernel.name(),
+                            hit.id,
+                            hit.score
+                        );
+                    }
+                    // Every kernel returns the same bits as the scalar u8 one.
+                    codes.tier1_scan = Tier1Scan::Kernel(Kernel::SCALAR);
+                    assert_eq!(got, codes.scan(&ivf, q, NLIST, N, &mut st), "{name}, {}", kernel.name());
+                    // And a partial probe with a small k′ (a live threshold).
+                    let few_scalar = codes.scan(&ivf, q, 5, 40, &mut st);
+                    codes.tier1_scan = Tier1Scan::Kernel(kernel);
+                    assert_eq!(codes.scan(&ivf, q, 5, 40, &mut st), few_scalar, "{name}, {}", kernel.name());
+                }
+                codes.tier1_scan = default;
+            }
+        }
+    }
+
+    // --- NaN never enters -----------------------------------------------------
+
+    /// `encode` on the fixture with one value of one row replaced.
+    fn encode_with(bad: f32, name: &str) -> bool {
+        let (mut base, _, ivf) = fixture();
+        base.data[37 * DIM + 5] = bad;
+        let params = CodeParams::new(Encoder::from_name(name).unwrap());
+        std::panic::catch_unwind(|| Codes::encode(&ivf, &base, &params)).is_ok()
+    }
+
+    #[test]
+    fn non_finite_vectors_are_refused_at_encode_time() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for name in ["residual", "raw", "global", "rabitq", "residual-meanabs", "hamming"] {
+                assert!(!encode_with(bad, name), "{name}: a vector containing {bad} was encoded");
+            }
+        }
+        // Finite, but its scale (about 1e9) is beyond f16's range.
+        assert!(!encode_with(1e9, "residual"));
+        // An ordinary value in the same place is accepted.
+        assert!(encode_with(0.5, "residual"));
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit in f16")]
+    fn a_scale_beyond_f16_names_the_vector() {
+        let (mut base, _, ivf) = fixture();
+        base.data[37 * DIM + 5] = 1e9;
+        Codes::encode(&ivf, &base, &CodeParams::default());
+    }
+
+    #[test]
+    fn non_finite_queries_are_refused_at_query_time() {
+        let (base, queries, ivf) = fixture();
+        // One kernel encoder, one rotated, one Hamming; both scans.
+        for name in ["residual", "rabitq", "hamming"] {
+            for scan in [None, Some(Tier1Scan::Estimator)] {
+                let mut codes = encode(&ivf, &base, name, Tier2Kind::Direct);
+                if let Some(scan) = scan {
+                    codes.tier1_scan = scan;
+                }
+                for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    let mut q = queries.row(0).to_vec();
+                    q[9] = bad;
+                    let refused = std::panic::catch_unwind(|| {
+                        codes.search(&ivf, &q, 10, 4, 50, &Rerank::None, &mut QueryStats::default())
+                    })
+                    .is_err();
+                    assert!(refused, "{name}, {scan:?}: a query containing {bad} was answered");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the query is not finite")]
+    fn a_nan_query_names_the_problem() {
+        let (base, queries, ivf) = fixture();
+        let codes = encode(&ivf, &base, "residual", Tier2Kind::Direct);
+        let mut q = queries.row(0).to_vec();
+        q[0] = f32::NAN;
+        codes.scan(&ivf, &q, 4, 50, &mut QueryStats::default());
     }
 
     #[test]
