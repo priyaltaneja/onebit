@@ -59,6 +59,7 @@
 //! otherwise.
 
 use crate::budget::Budget;
+use crate::buf::Buf;
 use crate::collect::{self, Collector, Sink};
 use crate::flat::dot;
 use crate::io::Rows;
@@ -152,7 +153,7 @@ pub struct Codes {
     /// `32 · code_bytes` bytes; slot `t` of its block `b` is the code of
     /// list position `Ivf::offsets[l] + 32b + t`. With replication off every
     /// vector has exactly one code.
-    pub tier1: Vec<u8>,
+    pub tier1: Buf<u8>,
     /// `nlist + 1` list boundaries in `tier1`, in blocks.
     pub block_offsets: Vec<usize>,
     /// How [`Codes::scan`] scores the codes. [`Codes::encode`] picks the
@@ -160,7 +161,7 @@ pub struct Codes {
     /// it; set it to [`Tier1Scan::Estimator`] to get the f32 reference.
     pub tier1_scan: Tier1Scan,
     /// Per-code scale (α′ by default) in list order, as f16. Not padded.
-    pub scale: Vec<f16>,
+    pub scale: Buf<f16>,
     /// Mean of all vectors; empty unless the encoder's reference is
     /// [`Reference::GlobalMean`].
     pub global_mean: Vec<f32>,
@@ -170,7 +171,7 @@ pub struct Codes {
     pub tier2_bytes: usize,
     /// Tier-2 records **by id**: vector `id` owns bytes
     /// `id·tier2_bytes..(id+1)·tier2_bytes`. Empty when tier 2 was skipped.
-    pub tier2: Vec<u8>,
+    pub tier2: Buf<u8>,
     /// What scores a tier-2 record in the rerank. [`Codes::encode`] picks
     /// the fastest scorer the CPU has. Every scorer returns the same bits
     /// ([`crate::tier2`]), so setting this to [`Tier2Scorer::SCALAR`] changes
@@ -329,14 +330,14 @@ impl Codes {
             params: *params,
             dim,
             code_bytes,
-            tier1,
+            tier1: tier1.into(),
             block_offsets,
             tier1_scan,
-            scale,
+            scale: scale.into(),
             global_mean,
             rotation,
             tier2_bytes,
-            tier2,
+            tier2: tier2.into(),
             tier2_scorer: Tier2Scorer::detect(),
             partition: ivf.fingerprint,
         }

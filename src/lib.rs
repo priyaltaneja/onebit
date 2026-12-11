@@ -19,17 +19,24 @@
 //!   exact top-k′ without a heap (B4).
 //! - [`kernel`]  — the tier-1 scan kernel: 32-code transposed blocks, u8 lookup tables,
 //!   scalar / NEON / AVX2 block scorers with a float + threshold stage (B3).
+//! - [`buf`]     — [`buf::Buf`]: an array that is owned or a checked view of a mapped file (5a).
+//! - [`index`]   — the persistent index: save to a directory of checksummed arrays, load by
+//!   memory-mapping (5a).
+//! - [`mem`]     — peak RSS and physical footprint, for build and load reports (5a).
 //! - [`tier2`]   — the tier-2 scorer of the rerank: sixteen b-bit codes unpacked and scored per
 //!   step, scalar / NEON, bit-identical to the reference in [`quant`] (B4b).
 
 pub mod budget;
+pub mod buf;
 pub mod collect;
 pub mod engine;
 pub mod flat;
+pub mod index;
 pub mod io;
 pub mod ivf;
 pub mod kernel;
 pub mod loadgen;
+pub mod mem;
 pub mod metrics;
 pub mod quant;
 pub mod search;

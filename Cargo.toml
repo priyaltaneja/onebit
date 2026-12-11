@@ -14,6 +14,12 @@ memmap2 = "0.9.12"
 rayon = "1.12.0"
 serde_json = "1.0.157"
 
+# Cargo refuses a binary called `build` (it collides with target/<profile>/build),
+# so src/bin/build.rs is built as `build-index`. The other binaries are auto-discovered.
+[[bin]]
+name = "build-index"
+path = "src/bin/build.rs"
+
 [dev-dependencies]
 proptest = "1.12.0"
 

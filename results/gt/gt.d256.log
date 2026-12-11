@@ -1,0 +1,51 @@
+01:15:23 numpy 2.5.5, BLAS = accelerate
+01:15:23 base data/msmarco/emb/shards_backup (142 shards): 7,100,000 rows available, target 8,841,823 x 256
+01:15:23 queries: 127,077 = dev 6,980, dl19 43, dl20 54, label 20,000, load 100,000
+01:15:23 estimate: 2 x 8,841,823 x 127,077 x 256 = 5.753e+14 flops; at 400 GFLOP/s effective (sgemm + selection) = 24.0 min
+01:17:25 rows   262,144/8,841,823  block 121.9s (read+f32  0.1s)  139.9 GFLOP/s  run avg  139.9  ETA  66.5 min
+01:18:24 rows   524,288/8,841,823  block  58.5s (read+f32  0.2s)  291.7 GFLOP/s  run avg  189.0  ETA  47.7 min
+01:19:16 rows   786,432/8,841,823  block  52.1s (read+f32  0.3s)  327.1 GFLOP/s  run avg  220.0  ETA  39.7 min
+01:20:14 rows 1,048,576/8,841,823  block  58.3s (read+f32  0.2s)  292.6 GFLOP/s  run avg  234.5  ETA  36.0 min
+01:20:58 rows 1,310,720/8,841,823  block  44.3s (read+f32  0.2s)  384.9 GFLOP/s  run avg  254.3  ETA  32.1 min
+01:21:38 rows 1,572,864/8,841,823  block  39.6s (read+f32  0.2s)  430.5 GFLOP/s  run avg  273.0  ETA  28.9 min
+01:22:18 rows 1,835,008/8,841,823  block  39.6s (read+f32  0.1s)  431.2 GFLOP/s  run avg  288.1  ETA  26.4 min
+01:23:04 rows 2,097,152/8,841,823  block  46.5s (read+f32  0.3s)  367.1 GFLOP/s  run avg  296.0  ETA  24.7 min
+01:24:03 rows 2,359,296/8,841,823  block  59.0s (read+f32  0.3s)  289.0 GFLOP/s  run avg  295.2  ETA  23.8 min
+01:24:49 rows 2,621,440/8,841,823  block  45.8s (read+f32  0.0s)  372.7 GFLOP/s  run avg  301.5  ETA  22.4 min
+01:25:36 rows 2,883,584/8,841,823  block  47.0s (read+f32  0.3s)  363.1 GFLOP/s  run avg  306.2  ETA  21.1 min
+01:26:32 rows 3,145,728/8,841,823  block  56.5s (read+f32  0.5s)  301.8 GFLOP/s  run avg  305.8  ETA  20.2 min
+01:27:27 rows 3,407,872/8,841,823  block  54.4s (read+f32  0.4s)  313.3 GFLOP/s  run avg  306.4  ETA  19.2 min
+01:28:11 rows 3,670,016/8,841,823  block  44.2s (read+f32  0.3s)  386.0 GFLOP/s  run avg  310.9  ETA  18.0 min
+01:28:58 rows 3,932,160/8,841,823  block  46.7s (read+f32  0.1s)  365.1 GFLOP/s  run avg  314.0  ETA  17.0 min
+01:29:44 rows 4,194,304/8,841,823  block  46.4s (read+f32  0.3s)  367.2 GFLOP/s  run avg  316.9  ETA  15.9 min
+01:30:34 rows 4,456,448/8,841,823  block  49.7s (read+f32  0.1s)  342.8 GFLOP/s  run avg  318.3  ETA  14.9 min
+01:31:28 rows 4,718,592/8,841,823  block  53.9s (read+f32  0.4s)  316.4 GFLOP/s  run avg  318.2  ETA  14.1 min
+01:32:20 rows 4,980,736/8,841,823  block  51.7s (read+f32  0.5s)  329.8 GFLOP/s  run avg  318.8  ETA  13.1 min
+01:33:07 rows 5,242,880/8,841,823  block  47.5s (read+f32  0.1s)  359.2 GFLOP/s  run avg  320.6  ETA  12.2 min
+01:33:56 rows 5,505,024/8,841,823  block  49.3s (read+f32  0.2s)  346.1 GFLOP/s  run avg  321.7  ETA  11.2 min
+01:34:32 rows 5,767,168/8,841,823  block  35.4s (read+f32  0.1s)  482.4 GFLOP/s  run avg  326.7  ETA  10.2 min
+01:35:15 rows 6,029,312/8,841,823  block  42.7s (read+f32  0.1s)  399.0 GFLOP/s  run avg  329.2  ETA   9.3 min
+01:35:51 rows 6,291,456/8,841,823  block  36.6s (read+f32  0.3s)  466.3 GFLOP/s  run avg  333.3  ETA   8.3 min
+01:36:32 rows 6,553,600/8,841,823  block  40.7s (read+f32  0.2s)  419.3 GFLOP/s  run avg  336.1  ETA   7.4 min
+01:37:20 rows 6,815,744/8,841,823  block  48.0s (read+f32  0.3s)  355.4 GFLOP/s  run avg  336.8  ETA   6.5 min
+01:38:01 rows 7,077,888/8,841,823  block  41.1s (read+f32  0.1s)  414.9 GFLOP/s  run avg  339.1  ETA   5.6 min
+01:38:05 rows 7,100,000/8,841,823  block   3.9s (read+f32  0.0s)  364.6 GFLOP/s  run avg  339.2  ETA   5.6 min
+01:38:05 stopped at row 7,100,000 of 8,841,823: the base is not finished. Checkpoint saved; rerun the same command to carry on.
+02:18:42 numpy 2.5.5, BLAS = accelerate
+02:18:42 base data/msmarco/emb/base256.f16: 8,841,823 rows available, target 8,841,823 x 256
+02:18:42 queries: 127,077 = dev 6,980, dl19 43, dl20 54, label 20,000, load 100,000
+02:18:42 estimate: 2 x 8,841,823 x 127,077 x 256 = 5.753e+14 flops; at 400 GFLOP/s effective (sgemm + selection) = 24.0 min
+02:18:42 resuming from .ckpt.d256.c2253cd364f4.npz: 7,100,000 rows done, 22.7 min spent so far
+02:18:53 rows 7,362,144/8,841,823  block  11.8s (read+f32  0.1s) 1439.7 GFLOP/s  run avg 1439.7  ETA   1.1 min
+02:19:06 rows 7,624,288/8,841,823  block  12.2s (read+f32  0.1s) 1396.5 GFLOP/s  run avg 1417.8  ETA   0.9 min
+02:19:18 rows 7,886,432/8,841,823  block  12.1s (read+f32  0.1s) 1404.6 GFLOP/s  run avg 1413.3  ETA   0.7 min
+02:19:30 rows 8,148,576/8,841,823  block  12.0s (read+f32  0.1s) 1417.6 GFLOP/s  run avg 1414.3  ETA   0.5 min
+02:19:42 rows 8,410,720/8,841,823  block  12.0s (read+f32  0.1s) 1416.2 GFLOP/s  run avg 1414.7  ETA   0.3 min
+02:19:54 rows 8,672,864/8,841,823  block  12.1s (read+f32  0.1s) 1412.6 GFLOP/s  run avg 1414.3  ETA   0.1 min
+02:20:02 rows 8,841,823/8,841,823  block   7.8s (read+f32  0.1s) 1408.0 GFLOP/s  run avg 1413.7  ETA   0.0 min
+02:20:02 wrote data/msmarco/gt/dev.d256.top100.{ivecs,fvecs,json}  (6,980 queries)
+02:20:02 wrote data/msmarco/gt/dl19.d256.top100.{ivecs,fvecs,json}  (43 queries)
+02:20:02 wrote data/msmarco/gt/dl20.d256.top100.{ivecs,fvecs,json}  (54 queries)
+02:20:02 wrote data/msmarco/gt/label.d256.top100.{ivecs,fvecs,json}  (20,000 queries)
+02:20:02 wrote data/msmarco/gt/load.d256.top100.{ivecs,fvecs,json}  (100,000 queries)
+02:20:02 done: 127,077 queries x 8,841,823 rows x 256 in 24.0 min (399 GFLOP/s effective)

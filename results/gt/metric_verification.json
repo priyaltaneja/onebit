@@ -1,0 +1,76 @@
+{
+  "dev": {
+    "ndcg@10": {
+      "eval_run": 0.013489218726648206,
+      "pytrec_eval": 0.013489218726648206,
+      "abs_diff": 0.0
+    },
+    "mrr@10": {
+      "eval_run": 0.011232717060080957,
+      "pytrec_eval": 0.011232717060080957,
+      "abs_diff": 0.0
+    },
+    "recall@100": {
+      "eval_run": 0.0291189111747851,
+      "pytrec_eval": 0.0291189111747851,
+      "abs_diff": 0.0
+    }
+  },
+  "dl19": {
+    "ndcg@10": {
+      "eval_run": 0.3392652054744656,
+      "pytrec_eval": 0.3392652054744656,
+      "abs_diff": 0.0
+    },
+    "mrr@10": {
+      "eval_run": 0.508204134366925,
+      "pytrec_eval": 0.508204134366925,
+      "abs_diff": 0.0
+    },
+    "recall@100": {
+      "eval_run": 0.09566263031111867,
+      "pytrec_eval": 0.09566263031111867,
+      "abs_diff": 0.0
+    }
+  },
+  "dl20": {
+    "ndcg@10": {
+      "eval_run": 0.2510499754509899,
+      "pytrec_eval": 0.2510499754509899,
+      "abs_diff": 0.0
+    },
+    "mrr@10": {
+      "eval_run": 0.4398148148148148,
+      "pytrec_eval": 0.4398148148148148,
+      "abs_diff": 0.0
+    },
+    "recall@100": {
+      "eval_run": 0.07778890534703506,
+      "pytrec_eval": 0.07778890534703506,
+      "abs_diff": 0.0
+    }
+  },
+  "random_graded_300q_depth1000": {
+    "ndcg@10": {
+      "eval_run": 0.003997650841720447,
+      "pytrec_eval": 0.003997650841720447,
+      "abs_diff": 0.0
+    },
+    "mrr@10": {
+      "eval_run": 0.011509259259259259,
+      "pytrec_eval": 0.011509259259259259,
+      "abs_diff": 0.0
+    },
+    "recall@100": {
+      "eval_run": 0.05553545713197079,
+      "pytrec_eval": 0.05553545713197079,
+      "abs_diff": 0.0
+    },
+    "recall@1000": {
+      "eval_run": 0.6531748732564454,
+      "pytrec_eval": 0.6531748732564454,
+      "abs_diff": 0.0
+    }
+  },
+  "note": "real sets use the exact 768-d run over the first 1M base rows (gt/sub1m), so the values are low; the point is agreement"
+}

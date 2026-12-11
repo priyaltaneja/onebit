@@ -254,6 +254,7 @@ Notes:
 ## 10. Known limits
 
 - **Fallback cost at scale.** Each fallback point scans `open`. On dbpedia this is negligible (assignment takes about 10 ms). At 8.8M vectors, slack 1.05 and thousands of lists, 1% fallbacks would mean roughly 10⁵ points × thousands of open lists × 256 dims, in serial. If it shows up in the build profile, the fix is to compute a longer candidate list (top-32) for only the points that overflow, in parallel.
+  - **Measured in stage 5a** on the first 2M MS MARCO vectors at slack 1.05 (`BuildStats::fallback_time`): 3.6 s of a 79 s build at 1,000 lists, 6.8 s of 240 s at 2,200 lists; 1.4 to 1.5% of vectors fall through. It is bounded at (fraction beyond top-8) × (threads) of the scoring pass, whatever N and nlist. Left serial; the numbers and the argument are in [index_format.md](index_format.md) §7.
 - **No lower bound on list size.** The cap is one-sided: at slack 1.2 the smallest list on dbpedia (nlist 100) has 265 vectors against a mean of 990.
 - **Sampling noise vs slack.** Centroids are balanced on a sample of 64 rows per list. A list's share of the full data differs from its share of the sample by sampling noise on the order of 1/√64 ≈ 12%, the same size as the slack. This is the likely reason the final pass displaces more vectors (7% at slack 1.2) than the last training iteration did (3%). Not verified; raising `train_sample_per_list` would test it.
 - **`search` allocates** (the centroid score vector and the heap). PLAN's zero-allocation rule arrives with the per-worker `Scratch` in B4.

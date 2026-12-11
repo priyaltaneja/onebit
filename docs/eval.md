@@ -130,6 +130,10 @@ pub trait Engine: Sync {
 
 - `NullEngine` busy-spins for a fixed time (100 µs by default). Whatever tail it shows under load belongs to the harness and the machine, not to any index. No engine result below that floor means anything.
 - `FlatEngine` and `IvfEngine` are thin adapters over `flat::search` and `Ivf::search`. `WorkRecord` carries the same fields as the index's `QueryStats` (lists probed, codes scanned, largest list, stage times) into each CSV row, so a slow query can later be attributed to queue wait or to large work.
+- **Inputs added in stage 5a.**
+  - `--queries FILE.f16` reads a raw f16 query matrix (`io::F16Matrix`) instead of `DIR/queries.fvecs`, for any engine. Its shape comes from `--queries-meta META.json`, from the `meta.json` next to the file, or from `--qdim D`. All three sidecar layouts in use are understood (base files, MS MARCO query sets, workload query sets). The null engine uses the file's row count in place of `--nq`.
+  - `--index DIR` (coded engine) loads an index saved by `build-index` instead of building one from `--data`; it needs `--queries`, and refuses build flags (`--nlist`, `--slack`, `--tier2-bits`, `--dims`, `--data`). The index is checksummed while loading unless `--no-verify` is given, which maps it without reading it (a cold start). The index path, fingerprint and build revision go into the run's config, and so into its config hash.
+  - **`think_ms` from the tasks file.** A task line may carry `"think_ms": [0, 3000, 500]`, one number per round: the gap in milliseconds between the completion of round `r − 1` and the release of round `r` (entry 0 is not used). Tasks that have it use it for the semi-open chaining; tasks that do not use `--think-ms` / `--think-dist` as before, and a file with no `think_ms` at all produces exactly the plan it produced before. A wrong length, a negative or a non-numeric entry is an error. `--think-scale F` multiplies the recorded gaps (real agent gaps are seconds to minutes; `--think-scale 0.001` replays them at 1000×), and `--ignore-think-ms` drops them. The CSV's `think_before_ns` column holds the gap actually used, so the analysis script needs no change.
 - `CodedEngine` (B4) is the real pipeline: `Searcher::search` with a per-worker `Scratch`, no allocation per query (`--engine coded`, with `--nprobe` or `--eps/--p-min/--p-cap`, `--kprime`, `--tier2-bits`). It fills every `WorkRecord` field; the CSV gained three last columns, `candidates` (the realised count handed to the rerank), `tier2_reads` and `rerank_ns`. The two reference adapters above still allocate per query.
 
 ## 9. How to run everything
@@ -158,11 +162,35 @@ cargo run --release --bin load -- --engine ivf --data data/dbpedia100k --dims 25
     --rho 0.5 --duration 12 --out results/load/ivf_d256_nlist100_np16_w8
 
 # Real workloads (E2) use a tasks file instead of --width/--rounds:
-#   {"task_id": "t1", "source": "drg", "rounds": [[12, 40, 7], [3]]}
+#   {"task_id": "t1", "source": "drg", "rounds": [[12, 40, 7], [3]], "think_ms": [0, 3000]}
 cargo run --release --bin load -- ... --tasks-file tasks.jsonl --think-ms 50 --think-dist exp
+
+# 5. A saved index (docs/engine/index_format.md), f16 queries, recorded think times at 1000x
+cargo run --release --bin build-index -- --rows data/msmarco/emb/base256.f16 \
+    --meta data/msmarco/emb/meta.json --nlist 2200 --slack 1.2 --tier2-bits 6 \
+    --out data/index/msmarco_n2200_s1.2_b6
+cargo run --release --bin load -- --engine coded --index data/index/msmarco_n2200_s1.2_b6 \
+    --queries data/workloads/drg/queries.256.f16 --queries-meta data/workloads/drg/queries.meta.json \
+    --tasks-file data/workloads/drg/tasks.jsonl --think-scale 0.001 \
+    --nprobe 32 --kprime 500 --workers 3 --rho 0.5 --duration 10 --out results/load/drg_n2200
+
+# 6. Quality of the same index, offline: recall against a truth file, and the top-50 per query
+cargo run --release --bin bench -- index --index data/index/msmarco_n2200_s1.2_b6 \
+    --queries data/msmarco/emb/queries/dev.256.f16 --truth <dev 256-d top-100>.ivecs \
+    --truth-alt <dev 768-d top-100>.ivecs --nprobe 8,16,32,64 --kprime 200,500,1000 \
+    --qids data/msmarco/emb/queries/dev.ids --out-ids results/raw/b5/dev.tsv
 ```
 
-Each run writes `<out>.json` (config, config hash, git SHA with `-dirty` if the tree is modified, machine, load average before and after, saturation, a quick summary) and one CSV row per sub-query under `results/raw/` (gitignored). The analysis writes `<out>.analysis.json` or `<out>.aa.json`. The full option list is at the top of `src/bin/load.rs`.
+**`bench index` inputs and outputs.**
+
+- `--truth` is an `.ivecs` file: row `i` holds the exact neighbours of query row `i`, best first, at least 50 per row, as vector ids of the indexed collection. A file naming an id the index does not hold is refused (truth for another collection). `--truth-alt` adds recall@10/@50 against a second truth, e.g. the 768-d one, so truncation loss and index loss can be read from one run.
+- Per configuration it prints and appends to `results/runs.jsonl` (`"index":"saved"`): recall@10 and @50, Robustness-0.9@50 (share of queries with recall@50 ≥ 0.9), worst-1% recall@50, codes scanned (mean, p50, p99), lists probed, QPS per core, p50 and p99, the stage split, plus the index directory, its fingerprint and build revision.
+- `--out-ids PATH` writes the top-50 of every query, one file per configuration (`PATH` with `.p<nprobe>.k<k′>` before the extension when the grid has more than one point). The extension picks the format:
+  - **`.tsv`** (anything but `.ivecs`): one line per hit, `qid <TAB> docid <TAB> rank <TAB> score`, no header, rank from 1, best first. This is the MS MARCO run format with the score appended. `qid` is line `i` of `--qids` (for example `dev.ids`), or the query row index without it. `docid` is the vector id, which for the MS MARCO base files is the passage id (docs/data.md: pid = row). `score` is the tier-2 estimate of the inner product, printed with Rust's shortest round-trip formatting.
+  - **`.ivecs`**: row `i` = the 50 result ids of query row `i`, best first (i32 dimension 50, then 50 little-endian i32). A query with fewer than 50 results is padded with −1.
+- `gt` has an f16 mode (`gt --rows base.f16 --queries q.f16 --nq 500 --k 100 --out t.ivecs`) that computes exact truth over a mapped f16 file, for checking an index built on a subset or a sample of `scripts/gt.py`'s output.
+
+Each load run writes `<out>.json` (config, config hash, git SHA with `-dirty` if the tree is modified, machine, load average before and after, saturation, a quick summary) and one CSV row per sub-query under `results/raw/` (gitignored). The analysis writes `<out>.analysis.json` or `<out>.aa.json`. The full option list is at the top of `src/bin/load.rs`.
 
 ## 10. Limitations and open points
 

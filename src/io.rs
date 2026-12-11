@@ -161,7 +161,15 @@ impl F16Matrix {
     /// check in [`F16Matrix::open`] cannot catch it; the recorded count can.
     pub fn open_with_meta(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
-        let (n, dim) = shape_from_meta(path)?;
+        Self::open_with_meta_file(path, path.with_file_name("meta.json"))
+    }
+
+    /// [`F16Matrix::open_with_meta`] with the sidecar named explicitly, for
+    /// a file whose `meta.json` is not next to it (`--meta` / `--queries-meta`
+    /// on the command line). The same row-count check applies.
+    pub fn open_with_meta_file(path: impl AsRef<Path>, meta: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let (n, dim) = shape_from_meta_file(path, meta.as_ref())?;
         let m = Self::open(path, dim)?;
         if m.n != n {
             return Err(invalid(format!(
@@ -171,6 +179,15 @@ impl F16Matrix {
             )));
         }
         Ok(m)
+    }
+
+    /// Keep only the first `n` rows (all of them if the file has fewer).
+    /// The mapping is unchanged; rows beyond `n` are simply never read. For
+    /// building on a prefix of the collection without copying it.
+    pub fn head(mut self, n: usize) -> Self {
+        assert!(n > 0, "an F16Matrix needs at least one row");
+        self.n = self.n.min(n);
+        self
     }
 
     /// Convert the whole file to an in-memory f32 [`Matrix`]. Meant for
@@ -208,7 +225,7 @@ impl Rows for F16Matrix {
 }
 
 /// Look up `(rows, dim)` of the f16 file `path` in the `meta.json` that sits
-/// in the same directory. Two layouts exist (docs/data.md):
+/// in the same directory. Three layouts exist (docs/data.md, docs/workloads.md):
 ///
 /// - base files: `"n": 8841823, "dims": {"base256.f16": 256, ...}`: one row
 ///   count for the directory, dimensions keyed by file name;
@@ -217,15 +234,24 @@ impl Rows for F16Matrix {
 ///   name is found under a set, which gives the row count and the key into
 ///   `dims`.
 ///
+/// - workload query sets (`data/workloads/*/queries.meta.json`): `"n": 246812,
+///   "dims": {"256": 256, ...}, "files": {"256": "queries.256.f16", ...}`: one
+///   row count, the file name found under `files`, whose key indexes `dims`.
+///
 /// Both numbers are required; a sidecar that does not mention the file, or
 /// has no row count for it, is an error rather than a guess.
 pub fn shape_from_meta(path: &Path) -> io::Result<(usize, usize)> {
+    shape_from_meta_file(path, &path.with_file_name("meta.json"))
+}
+
+/// [`shape_from_meta`] reading the sidecar at `meta_path`. The entry is still
+/// looked up by the *file name* of `path`.
+pub fn shape_from_meta_file(path: &Path, meta_path: &Path) -> io::Result<(usize, usize)> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| invalid(format!("{}: not a file path", path.display())))?;
-    let meta_path = path.with_file_name("meta.json");
-    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta_path)?)
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(meta_path)?)
         .map_err(|e| invalid(format!("{}: {e}", meta_path.display())))?;
     let dims = &meta["dims"];
 
@@ -239,6 +265,14 @@ pub fn shape_from_meta(path: &Path) -> io::Result<(usize, usize)> {
                 if file.as_str() == Some(name) {
                     shape = (set["n"].as_u64(), dims[key.as_str()].as_u64());
                 }
+            }
+        }
+    }
+    // Layout 3: one top-level "files" map, row count at the top level.
+    if shape.1.is_none() {
+        for (key, file) in meta["files"].as_object().into_iter().flatten() {
+            if file.as_str() == Some(name) {
+                shape = (meta["n"].as_u64(), dims[key.as_str()].as_u64());
             }
         }
     }
@@ -395,6 +429,11 @@ mod tests {
             }
         }
         assert_eq!(row, [3.5, 0.75, -1.0, 0.5]);
+        // A prefix of the rows, without copying.
+        let two = F16Matrix::open(&p, 4).unwrap().head(2);
+        assert_eq!(Rows::len(&two), 2);
+        assert_eq!(two.to_matrix().data.len(), 8);
+        assert_eq!(Rows::len(&F16Matrix::open(&p, 4).unwrap().head(99)), 3);
         // The f32 copy agrees with row-by-row access.
         let dense = m.to_matrix();
         assert_eq!(dense.row(1), [-2.0, 0.0, 1024.0, -0.125]);
@@ -423,6 +462,15 @@ mod tests {
         .unwrap();
         let m = F16Matrix::open_with_meta(dir.join("dev.256.f16")).unwrap();
         assert_eq!((Rows::len(&m), Rows::dim(&m)), (3, 4));
+        // Layout 3 (workload query sets): a top-level "files" map, sidecar
+        // under another name.
+        std::fs::write(
+            dir.join("queries.meta.json"),
+            r#"{"n": 3, "dims": {"768": 9, "256": 4}, "files": {"768": "dev.768.f16", "256": "dev.256.f16"}}"#,
+        )
+        .unwrap();
+        let m = F16Matrix::open_with_meta_file(dir.join("dev.256.f16"), dir.join("queries.meta.json")).unwrap();
+        assert_eq!((Rows::len(&m), Rows::dim(&m)), (3, 4));
         // A file the sidecar does not mention is an error, not a guess.
         write_f16(&dir.join("other.f16"), &[0.5; 12]);
         assert!(F16Matrix::open_with_meta(dir.join("other.f16")).is_err());
@@ -437,6 +485,11 @@ mod tests {
         write_f16(&dir.join("base256.f16"), &[0.5; 8]);
         let err = F16Matrix::open_with_meta(dir.join("base256.f16")).err().expect("truncated file must be refused");
         assert!(err.to_string().contains("holds 2 rows") && err.to_string().contains("records 3"), "{err}");
+        // The sidecar can also be named explicitly, wherever it lives.
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::write(dir.join("elsewhere/shape.json"), r#"{"n": 2, "dims": {"base256.f16": 4}}"#).unwrap();
+        let m = F16Matrix::open_with_meta_file(dir.join("base256.f16"), dir.join("elsewhere/shape.json")).unwrap();
+        assert_eq!((Rows::len(&m), Rows::dim(&m)), (2, 4));
         // The explicit-dim constructor still opens it (the caller vouches).
         assert!(F16Matrix::open(dir.join("base256.f16"), 4).is_ok());
         // With all 3 rows present it opens.

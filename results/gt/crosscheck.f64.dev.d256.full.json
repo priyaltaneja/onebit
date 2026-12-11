@@ -1,0 +1,16 @@
+{
+  "queries": 20,
+  "k": 100,
+  "identical_ordered_lists": 1.0,
+  "mean_set_overlap": 1.0,
+  "queries_with_identical_sets": 1.0,
+  "ids_differing_but_near_tied": 0,
+  "ids_differing_not_near_tied": 0,
+  "near_tie_abs_score": 1e-06,
+  "check": "gt.py (f32 sgemm, thresholds) vs numpy float64 full sort",
+  "set": "dev",
+  "dim": 256,
+  "base_rows": 8841823,
+  "max_abs_f32_minus_f64_score": 6.08908521826379e-07,
+  "seconds": 23.4
+}

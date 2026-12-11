@@ -1,0 +1,25 @@
+dev   exact 768-d  nDCG@10 0.4202  MRR@10 0.3545  recall@100 0.8986  (n = 6980, binary rel >= 1)
+dev   exact 256-d  nDCG@10 0.4125  MRR@10 0.3468  recall@100 0.8942  (n = 6980, binary rel >= 1)
+dev   256 - 768  ndcg@10  -0.0077 [-0.0103, -0.0051]  p = 1e-05
+dev   256 - 768  mrr@10   -0.0077 [-0.0108, -0.0047]  p = 1e-05
+dev   ceiling    recall@10  of exact 256-d vs exact 768-d truth: strict 0.8772  tolerant 0.8789  robustness-0.9 0.679  worst-1% 0.509
+dev   ceiling    recall@50  of exact 256-d vs exact 768-d truth: strict 0.8772  tolerant 0.8785  robustness-0.9 0.523  worst-1% 0.599
+dev   ceiling    recall@100 of exact 256-d vs exact 768-d truth: strict 0.8721  tolerant 0.8734  robustness-0.9 0.460  worst-1% 0.604
+dl19  exact 768-d  nDCG@10 0.7431  MRR@10 0.8605  recall@100 0.6475  (n = 43, binary rel >= 2)
+dl19  exact 256-d  nDCG@10 0.7330  MRR@10 0.8391  recall@100 0.6451  (n = 43, binary rel >= 2)
+dl19  256 - 768  ndcg@10  -0.0102 [-0.0229, +0.0016]  p = 0.11
+dl19  256 - 768  mrr@10   -0.0213 [-0.0581, +0.0000]  p = 0.2501
+dl19  ceiling    recall@10  of exact 256-d vs exact 768-d truth: strict 0.9047  tolerant 0.9047  robustness-0.9 0.860  worst-1% 0.600
+dl19  ceiling    recall@50  of exact 256-d vs exact 768-d truth: strict 0.8809  tolerant 0.8819  robustness-0.9 0.628  worst-1% 0.700
+dl19  ceiling    recall@100 of exact 256-d vs exact 768-d truth: strict 0.8919  tolerant 0.8930  robustness-0.9 0.581  worst-1% 0.660
+dl20  exact 768-d  nDCG@10 0.7212  MRR@10 0.8715  recall@100 0.7430  (n = 54, binary rel >= 2)
+dl20  exact 256-d  nDCG@10 0.7255  MRR@10 0.8495  recall@100 0.7410  (n = 54, binary rel >= 2)
+dl20  256 - 768  ndcg@10  +0.0043 [-0.0102, +0.0173]  p = 0.5684
+dl20  256 - 768  mrr@10   -0.0220 [-0.0590, +0.0021]  p = 0.4974
+dl20  ceiling    recall@10  of exact 256-d vs exact 768-d truth: strict 0.8944  tolerant 0.8944  robustness-0.9 0.722  worst-1% 0.700
+dl20  ceiling    recall@50  of exact 256-d vs exact 768-d truth: strict 0.8900  tolerant 0.8907  robustness-0.9 0.537  worst-1% 0.720
+dl20  ceiling    recall@100 of exact 256-d vs exact 768-d truth: strict 0.8891  tolerant 0.8906  robustness-0.9 0.537  worst-1% 0.650
+sanity     dev exact 768-d mrr@10     here 0.3545  model card 0.3547  diff -0.0002
+sanity     dev exact 768-d ndcg@10    here 0.4202  model card 0.4203  diff -0.0001
+sanity     dev exact 768-d recall@100 here 0.8986  model card 0.8988  diff -0.0001
+decision rule (PLAN §1): ceiling recall@50 = 0.8785 vs 0.85 -> at or above: tier 2 stays 256-d

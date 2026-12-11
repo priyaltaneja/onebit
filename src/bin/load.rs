@@ -20,6 +20,12 @@
 //! cargo run --release --bin load -- --engine coded --data data/dbpedia100k --dims 256 \
 //!     --nlist 100 --slack 1.2 --nprobe 64 --kprime 500 --tier2-bits 6 --workers 3 \
 //!     --mode burst --width 8 --rho 0.5 --duration 10 --out results/load/coded_w8
+//!
+//! # a saved index (build-index), f16 queries, a real agent trace with its own think times
+//! cargo run --release --bin load -- --engine coded --index data/index/msmarco_n2200_s1.2_b6 \
+//!     --queries data/workloads/drg/queries.256.f16 --queries-meta data/workloads/drg/queries.meta.json \
+//!     --tasks-file data/workloads/drg/tasks.jsonl --think-scale 0.001 \
+//!     --nprobe 32 --kprime 500 --workers 3 --rho 0.5 --duration 10 --out results/load/drg
 //! ```
 //!
 //! Options (defaults in brackets):
@@ -27,6 +33,12 @@
 //! ```text
 //! engine    --engine null|flat|ivf|coded [null]   --null-us U [100]   --k K [50]
 //!           --data DIR  --dims D|full [full]         (flat, ivf, coded: DIR/base.fvecs, DIR/queries.fvecs)
+//!           --index DIR  [--no-verify]                (coded: load a saved index instead of building
+//!                                                      one from --data; needs --queries. --no-verify
+//!                                                      maps it without reading it: a cold start)
+//! queries   --queries FILE.f16                        (raw f16 query matrix, replaces DIR/queries.fvecs;
+//!                                                      any engine. Shape from the sidecar:)
+//!           --queries-meta META.json [meta.json next to FILE]   or   --qdim D
 //!           --nlist N [100]  --slack S [1.2]  --nprobe P [16]     (ivf, coded)
 //!           --kprime K' [500]  --tier2-bits 4|5|6|8 [4]           (coded)
 //!           --eps E  [--p-min P [1]]  [--p-cap P [nlist]]         (coded: the ε-rule instead of --nprobe)
@@ -35,6 +47,9 @@
 //!           or synthetic: --width W [1]  --rounds R [1]   (query indices uniform at random)
 //!           --mode burst|dispersed [burst]
 //!           --think-ms T [0]  --think-dist fixed|exp [fixed]
+//!           --think-scale F [1]  --ignore-think-ms    (tasks with a `think_ms` array use it, times F,
+//!                                                      instead of --think-ms; --ignore-think-ms
+//!                                                      drops the recorded gaps)
 //! load      --rho F   (fraction of saturation QPS; measured first unless --sat-qps X is given)
 //!           or --rate QPS   (offered sub-queries per second)
 //!           --duration SECS [10]  or  --tasks N
@@ -50,7 +65,8 @@
 
 use onebit::budget::Budget;
 use onebit::engine::{CodedEngine, Engine, FlatEngine, IvfEngine, NullEngine};
-use onebit::io::{self, Matrix};
+use onebit::index::{self, LoadOptions, Verify};
+use onebit::io::{self, F16Matrix, Matrix};
 use onebit::ivf::{Ivf, IvfParams};
 use onebit::loadgen::{self, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Think};
 use onebit::search::{CodeParams, SearchParams, Searcher};
@@ -61,7 +77,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Flags that take no value.
-const SWITCHES: &[&str] = &["saturate", "no-qos", "help"];
+const SWITCHES: &[&str] = &["saturate", "no-qos", "help", "no-verify", "ignore-think-ms"];
 
 struct Args(HashMap<String, String>);
 
@@ -202,7 +218,11 @@ fn write_json(path: &Path, v: &Value) -> std::io::Result<()> {
 
 /// Everything after the engine exists. Generic so each engine is
 /// monomorphised: no dynamic dispatch in the timed path.
-fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args) -> std::io::Result<()> {
+///
+/// `setup` describes inputs the engine's own description does not cover (a
+/// loaded index, an f16 query file); it goes into the config, and so into
+/// the config hash, only when present.
+fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) -> std::io::Result<()> {
     let workers: usize = args.or("workers", 3);
     let cfg = RunCfg {
         workers,
@@ -287,9 +307,39 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args) -> std::io::Resul
     let (tasks, n_tasks, workload) = match args.str("tasks-file") {
         Some(path) => {
             let text = std::fs::read_to_string(path)?;
-            let tasks = loadgen::parse_tasks_jsonl(&text, queries.len()).unwrap_or_else(|e| die(&e));
+            let mut tasks = loadgen::parse_tasks_jsonl(&text, queries.len()).unwrap_or_else(|e| die(&e));
             let n = args.get("tasks").unwrap_or_else(|| loadgen::tasks_for_duration(&tasks, query_rate, duration));
-            let desc = json!({"source": "file", "path": path, "distinct_tasks": tasks.len()});
+            let mut desc = json!({"source": "file", "path": path, "distinct_tasks": tasks.len()});
+            // Recorded think times (`think_ms` per round) replace --think-ms
+            // for the tasks that have them, after time compression.
+            let recorded = tasks.iter().filter(|t| t.think_ns.is_some()).count();
+            let think_scale: f64 = args.or("think-scale", 1.0);
+            if !(think_scale.is_finite() && think_scale >= 0.0) {
+                die("--think-scale must be a non-negative number");
+            }
+            if args.has("ignore-think-ms") {
+                loadgen::clear_think(&mut tasks);
+                if recorded > 0 {
+                    println!("think: ignoring the think_ms of {recorded} tasks (--ignore-think-ms); using --think-ms");
+                    desc["think"] = json!({"source": "flag", "ignored_recorded_tasks": recorded});
+                }
+            } else if recorded > 0 {
+                loadgen::scale_think(&mut tasks, think_scale);
+                let gaps: Vec<u64> =
+                    tasks.iter().filter_map(|t| t.think_ns.as_ref()).flat_map(|t| t[1..].iter().copied()).collect();
+                let mean_ms = gaps.iter().sum::<u64>() as f64 / gaps.len().max(1) as f64 / 1e6;
+                println!(
+                    "think: think_ms from the file for {recorded} of {} tasks, x{think_scale} (mean gap {mean_ms:.3} ms after scaling){}",
+                    tasks.len(),
+                    if recorded < tasks.len() { "; the rest use --think-ms" } else { "" }
+                );
+                if mode == Mode::Dispersed {
+                    println!("think: note that dispersed mode has no round chaining; gaps only enter the task latency");
+                }
+                desc["think"] = json!({"source": "file", "tasks_with_think_ms": recorded, "scale": think_scale});
+            } else if args.has("think-scale") {
+                die("--think-scale was given, but the tasks file has no think_ms");
+            }
             (tasks, n, desc)
         }
         None => {
@@ -305,7 +355,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args) -> std::io::Resul
     let plan = Plan::build(&tasks, &PlanCfg { mode, query_rate, n_tasks, think, seed });
 
     // Everything that defines the experiment (and nothing that is measured).
-    let config = json!({
+    let mut config = json!({
         "engine": engine.describe(), "k": cfg.k, "workers": workers, "mode": mode.as_str(),
         "workload": workload, "n_tasks": n_tasks, "n_queries": plan.n_queries(),
         "rho": rho, "query_rate_qps": query_rate, "seed": seed,
@@ -314,6 +364,9 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args) -> std::io::Resul
         "deadline_ms": cfg.deadline_ns.map(|d| d as f64 / 1e6),
         "idle": args.str("idle").unwrap_or("park"), "qos_requested": cfg.qos, "pin_base": cfg.pin_base,
     });
+    for (key, value) in setup.as_object().into_iter().flatten() {
+        config[key.as_str()] = value.clone();
+    }
     println!(
         "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed}",
         mode.as_str(),
@@ -386,6 +439,26 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args) -> std::io::Resul
     Ok(())
 }
 
+/// The f16 query file named by `--queries`, converted to f32 in memory
+/// (query sets are a few MB to a few hundred MB), and its description for
+/// the run config. `None` without the flag.
+fn f16_queries(args: &Args) -> Option<(Matrix, Value)> {
+    let path = args.str("queries")?;
+    let opened = match (args.str("queries-meta"), args.get::<usize>("qdim")) {
+        (Some(_), Some(_)) => die("give --queries-meta or --qdim, not both"),
+        (Some(meta), None) => F16Matrix::open_with_meta_file(path, meta),
+        (None, Some(dim)) => F16Matrix::open(path, dim),
+        (None, None) => F16Matrix::open_with_meta(path),
+    };
+    let queries = opened.unwrap_or_else(|e| die(&format!("cannot open --queries {path}: {e}"))).to_matrix();
+    if let Some(i) = queries.data.iter().position(|x| !x.is_finite()) {
+        die(&format!("--queries {path}: row {} holds a non-finite value", i / queries.dim));
+    }
+    println!("queries: {path} ({} x {} f16)", queries.len(), queries.dim);
+    let desc = json!({"path": path, "rows": queries.len(), "dim": queries.dim});
+    Some((queries, desc))
+}
+
 fn main() -> std::io::Result<()> {
     let args = Args::parse();
     if args.has("help") {
@@ -393,30 +466,99 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     let engine = args.str("engine").unwrap_or("null");
+    let f16 = f16_queries(&args);
+    let mut setup = json!({});
+    if let Some((_, desc)) = &f16 {
+        setup["queries"] = desc.clone();
+    }
+    if args.has("index") && engine != "coded" {
+        die("--index is for --engine coded");
+    }
     if engine == "null" {
         let service = Duration::from_micros(args.or("null-us", 100));
-        // The null engine ignores vectors; it only needs rows to index.
-        let queries = Matrix::new(1, vec![0.0; args.or("nq", 1000usize).max(1)]);
-        return drive(&NullEngine::new(service), &queries, &args);
+        // The null engine ignores vectors; it only needs rows to index: the
+        // real query file's if one was given, else --nq dummy rows.
+        let queries = match f16 {
+            Some((queries, _)) => queries,
+            None => Matrix::new(1, vec![0.0; args.or("nq", 1000usize).max(1)]),
+        };
+        return drive(&NullEngine::new(service), &queries, &args, &setup);
+    }
+
+    let coded_params = |nlist: usize| {
+        let budget = match args.str("eps") {
+            Some(eps) => Budget::Epsilon {
+                eps: eps.parse().unwrap_or_else(|_| die("--eps must be a number")),
+                p_min: args.or("p-min", 1),
+                p_cap: args.or("p-cap", nlist),
+            },
+            None => Budget::Fixed(args.or("nprobe", 16)),
+        };
+        SearchParams::new(budget, args.or("kprime", 500), args.or("k", 50))
+    };
+
+    // ---- a saved index: nothing is built, nothing but the queries is read ----
+    if let Some(dir) = args.str("index") {
+        for flag in ["data", "dims", "nlist", "slack", "tier2-bits"] {
+            if args.has(flag) {
+                die(&format!("--{flag} describes a build and cannot be combined with --index (the index has its own)"));
+            }
+        }
+        let (queries, _) = f16.unwrap_or_else(|| die("--index needs --queries FILE.f16"));
+        let verify = if args.has("no-verify") { Verify::Shape } else { Verify::Full };
+        let loaded = index::load(dir, &LoadOptions { verify }).unwrap_or_else(|e| die(&format!("cannot load --index {dir}: {e}")));
+        let ivf = &loaded.ivf;
+        println!(
+            "index: {dir} loaded in {:.1?} ({}; {} mapped, {:.1} MB decoded; n={} nlist={} dim={} fingerprint {:016x})",
+            loaded.elapsed,
+            if verify == Verify::Full { "checksums verified" } else { "not verified" },
+            onebit::mem::gib(loaded.mapped_bytes),
+            loaded.copied_bytes as f64 / 1e6,
+            ivf.ids.len(),
+            ivf.nlist,
+            ivf.dim,
+            ivf.fingerprint
+        );
+        if queries.dim != ivf.dim {
+            die(&format!("--queries has dim {}, the index has dim {}", queries.dim, ivf.dim));
+        }
+        if ivf.codes.as_ref().is_some_and(|c| c.params.tier2.is_none()) {
+            die("this index was built without tier 2 (--tier2-kind none); the load generator reranks with tier 2");
+        }
+        setup["index"] = json!({
+            "path": dir, "fingerprint": format!("{:016x}", ivf.fingerprint), "verified": verify == Verify::Full,
+            "n": ivf.ids.len(), "git": loaded.manifest["git"], "slack": loaded.manifest["slack"],
+            "encoder": loaded.manifest["encoder"], "tier2": loaded.manifest["tier2"],
+        });
+        let params = coded_params(ivf.nlist);
+        return drive(&CodedEngine { searcher: Searcher::of(ivf), params }, &queries, &args, &setup);
     }
 
     let dir = PathBuf::from(args.str("data").unwrap_or_else(|| die("--data DIR is required for flat, ivf and coded")));
     let mut base = io::read_fvecs(dir.join("base.fvecs"))?;
-    let mut queries = io::read_fvecs(dir.join("queries.fvecs"))?;
+    let mut fvecs_queries = match f16 {
+        Some(_) => None,
+        None => Some(io::read_fvecs(dir.join("queries.fvecs"))?),
+    };
     // Matryoshka truncation, same convention as the bench binary.
     if let Some(d) = args.str("dims").filter(|&d| d != "full") {
         let d: usize = d.parse().unwrap_or_else(|_| die("--dims must be an integer or 'full'"));
         if d != base.dim {
             base = base.truncate_dims(d, true);
-            queries = queries.truncate_dims(d, true);
+            fvecs_queries = fvecs_queries.map(|q| q.truncate_dims(d, true));
         }
     }
+    // An f16 query file is used as it is (it is already at its dimension).
+    let queries = fvecs_queries.or(f16.map(|(q, _)| q)).expect("one of the two query sources");
+    if queries.dim != base.dim {
+        die(&format!("the queries have dim {}, the base has dim {}", queries.dim, base.dim));
+    }
     match engine {
-        "flat" => drive(&FlatEngine { base: &base }, &queries, &args),
+        "flat" => drive(&FlatEngine { base: &base }, &queries, &args, &setup),
         "ivf" => {
             let params = IvfParams::new(args.or("nlist", 100), args.or("slack", 1.2f64));
             let ivf = Ivf::build(&base, &params).unwrap_or_else(|e| die(&format!("ivf build failed: {e}")));
-            drive(&IvfEngine { ivf: &ivf, nprobe: args.or("nprobe", 16) }, &queries, &args)
+            drive(&IvfEngine { ivf: &ivf, nprobe: args.or("nprobe", 16) }, &queries, &args, &setup)
         }
         "coded" => {
             let nlist: usize = args.or("nlist", 100);
@@ -425,16 +567,7 @@ fn main() -> std::io::Result<()> {
             let params =
                 IvfParams { store_rows: false, codes: Some(code_params), ..IvfParams::new(nlist, args.or("slack", 1.2f64)) };
             let ivf = Ivf::build(&base, &params).unwrap_or_else(|e| die(&format!("ivf build failed: {e}")));
-            let budget = match args.str("eps") {
-                Some(eps) => Budget::Epsilon {
-                    eps: eps.parse().unwrap_or_else(|_| die("--eps must be a number")),
-                    p_min: args.or("p-min", 1),
-                    p_cap: args.or("p-cap", nlist),
-                },
-                None => Budget::Fixed(args.or("nprobe", 16)),
-            };
-            let params = SearchParams::new(budget, args.or("kprime", 500), args.or("k", 50));
-            drive(&CodedEngine { searcher: Searcher::of(&ivf), params }, &queries, &args)
+            drive(&CodedEngine { searcher: Searcher::of(&ivf), params: coded_params(nlist) }, &queries, &args, &setup)
         }
         other => die(&format!("unknown engine '{other}' (null, flat, ivf, coded)")),
     }

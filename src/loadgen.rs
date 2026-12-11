@@ -132,13 +132,46 @@ impl Rng {
 // Tasks
 // ---------------------------------------------------------------------------
 
-/// One line of `tasks.jsonl`: `{task_id, source, rounds: [[query_idx…]…]}`.
+/// One line of `tasks.jsonl`:
+/// `{task_id, source, rounds: [[query_idx…]…], think_ms: [ms…]}` (the last
+/// two fields optional).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub id: String,
     pub source: String,
     /// `rounds[r]` = indices into the query matrix issued together in round r.
     pub rounds: Vec<Vec<u32>>,
+    /// Recorded think time before each round, in nanoseconds, one per round:
+    /// `think_ns[r]` is the gap between the completion of round `r − 1` and
+    /// the release of round `r`. Entry 0 is never used (a task's first round
+    /// is released at the task's arrival). `None` when the file has no
+    /// `think_ms` for this task: the plan then samples [`PlanCfg::think`].
+    pub think_ns: Option<Vec<u64>>,
+}
+
+impl Task {
+    /// A task without recorded think times.
+    pub fn new(id: impl Into<String>, source: impl Into<String>, rounds: Vec<Vec<u32>>) -> Self {
+        Self { id: id.into(), source: source.into(), rounds, think_ns: None }
+    }
+}
+
+/// Multiply every recorded think time by `factor` (time compression: real
+/// agent gaps are seconds to minutes, a run is seconds). `factor` must be
+/// finite and non-negative; 0 removes the gaps but keeps them "recorded", so
+/// the plan does not fall back to sampling.
+pub fn scale_think(tasks: &mut [Task], factor: f64) {
+    assert!(factor.is_finite() && factor >= 0.0, "think scale must be finite and non-negative");
+    for think in tasks.iter_mut().filter_map(|t| t.think_ns.as_mut()) {
+        for ns in think.iter_mut() {
+            *ns = (*ns as f64 * factor).round() as u64;
+        }
+    }
+}
+
+/// Forget the recorded think times, so every round uses [`PlanCfg::think`].
+pub fn clear_think(tasks: &mut [Task]) {
+    tasks.iter_mut().for_each(|t| t.think_ns = None);
 }
 
 /// Built-in generator for testing: `n` tasks of `rounds` rounds, each round
@@ -151,12 +184,18 @@ pub fn synthetic_tasks(n: usize, rounds: usize, width: usize, nq: usize, seed: u
             id: i.to_string(),
             source: "synthetic".to_string(),
             rounds: (0..rounds).map(|_| (0..width).map(|_| rng.below(nq) as u32).collect()).collect(),
+            think_ns: None,
         })
         .collect()
 }
 
 /// Parse `tasks.jsonl`. `task_id` may be a string or a number; `source` is
 /// optional. Rejects empty tasks, empty rounds and query indices `>= nq`.
+///
+/// `think_ms` is optional (absent or `null` = none recorded). When present
+/// it must hold one finite, non-negative number of milliseconds per round;
+/// anything else is an error rather than a silent fallback, because a run
+/// with the wrong think times looks exactly like a valid one.
 pub fn parse_tasks_jsonl(text: &str, nq: usize) -> Result<Vec<Task>, String> {
     let mut tasks = Vec::new();
     for (ln, line) in text.lines().enumerate() {
@@ -191,7 +230,25 @@ pub fn parse_tasks_jsonl(text: &str, nq: usize) -> Result<Vec<Task>, String> {
         if rounds.is_empty() {
             return Err(err("task has no rounds"));
         }
-        tasks.push(Task { id, source, rounds });
+        let think_ns = match &v["think_ms"] {
+            serde_json::Value::Null => None,
+            serde_json::Value::Array(ms) => {
+                if ms.len() != rounds.len() {
+                    return Err(err(&format!("think_ms has {} entries for {} rounds", ms.len(), rounds.len())));
+                }
+                let mut think = Vec::with_capacity(ms.len());
+                for t in ms {
+                    let t = t
+                        .as_f64()
+                        .filter(|t| t.is_finite() && *t >= 0.0)
+                        .ok_or_else(|| err("think_ms entries must be non-negative numbers (milliseconds)"))?;
+                    think.push((t * 1e6).round() as u64);
+                }
+                Some(think)
+            }
+            _ => return Err(err("think_ms must be an array of milliseconds, one per round")),
+        };
+        tasks.push(Task { id, source, rounds, think_ns });
     }
     if tasks.is_empty() {
         return Err("tasks.jsonl holds no tasks".to_string());
@@ -261,6 +318,8 @@ pub struct PlanCfg {
     pub query_rate: f64,
     /// Task instances to run. Instance `i` uses `tasks[i % tasks.len()]`.
     pub n_tasks: usize,
+    /// Think time for tasks that carry none of their own
+    /// ([`Task::think_ns`]). A task with recorded think times uses those.
     pub think: Think,
     pub seed: u64,
 }
@@ -349,7 +408,18 @@ impl Plan {
                     len: round.len() as u32,
                     task: i as u32,
                     round_idx: r as u32,
-                    think_before_ns: if r == 0 { 0 } else { cfg.think.sample(&mut think_rng) },
+                    // A recorded gap wins over the configured distribution.
+                    // The generator's stream is only advanced for rounds that
+                    // sample from it, so a file without `think_ms` produces
+                    // the same plan as before the field existed.
+                    think_before_ns: match (r, &t.think_ns) {
+                        (0, _) => 0,
+                        (_, Some(recorded)) => {
+                            assert_eq!(recorded.len(), t.rounds.len(), "task {}: one think time per round", t.id);
+                            recorded[r]
+                        }
+                        (_, None) => cfg.think.sample(&mut think_rng),
+                    },
                     has_next: r + 1 < t.rounds.len(),
                 });
                 for (pos, &q) in round.iter().enumerate() {
@@ -1214,7 +1284,7 @@ mod tests {
                     {\"task_id\": 7, \"rounds\": [[3, 3, 3]]}\n";
         let tasks = parse_tasks_jsonl(text, 4).unwrap();
         assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0], Task { id: "a".into(), source: "drg".into(), rounds: vec![vec![0, 1], vec![2]] });
+        assert_eq!(tasks[0], Task::new("a", "drg", vec![vec![0, 1], vec![2]]));
         assert_eq!((tasks[1].id.as_str(), tasks[1].rounds.len()), ("7", 1));
 
         assert!(parse_tasks_jsonl(text, 3).unwrap_err().contains("out of range"));
@@ -1225,8 +1295,125 @@ mod tests {
     }
 
     #[test]
+    fn think_ms_is_parsed_per_round_and_validated() {
+        let text = "{\"task_id\": \"a\", \"rounds\": [[0], [1], [2]], \"think_ms\": [0, 1.5, 43000]}\n\
+                    {\"task_id\": \"b\", \"rounds\": [[3], [3]]}\n\
+                    {\"task_id\": \"c\", \"rounds\": [[1]], \"think_ms\": null}\n";
+        let tasks = parse_tasks_jsonl(text, 4).unwrap();
+        // Milliseconds in the file, nanoseconds in memory; fractions survive.
+        assert_eq!(tasks[0].think_ns, Some(vec![0, 1_500_000, 43_000_000_000]));
+        assert_eq!(tasks[1].think_ns, None);
+        assert_eq!(tasks[2].think_ns, None);
+
+        let line = |think: &str| format!("{{\"task_id\": 1, \"rounds\": [[0], [1]], \"think_ms\": {think}}}");
+        assert!(parse_tasks_jsonl(&line("[0, 5]"), 4).is_ok());
+        assert!(parse_tasks_jsonl(&line("[0]"), 4).unwrap_err().contains("1 entries for 2 rounds"));
+        assert!(parse_tasks_jsonl(&line("[0, 1, 2]"), 4).unwrap_err().contains("3 entries for 2 rounds"));
+        assert!(parse_tasks_jsonl(&line("[0, -1]"), 4).unwrap_err().contains("non-negative"));
+        assert!(parse_tasks_jsonl(&line("[0, \"5\"]"), 4).unwrap_err().contains("non-negative"));
+        assert!(parse_tasks_jsonl(&line("5"), 4).unwrap_err().contains("must be an array"));
+    }
+
+    #[test]
+    fn recorded_think_times_replace_the_sampled_ones_per_task() {
+        // Task 0 carries its own gaps, task 1 does not.
+        let recorded = Task { think_ns: Some(vec![999, 2_000, 7_000]), ..Task::new("rec", "", vec![vec![0], vec![1], vec![2]]) };
+        let plain = Task::new("plain", "", vec![vec![0], vec![1]]);
+        let tasks = vec![recorded, plain.clone()];
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 1_000.0, 4, Think::Fixed(50)));
+        let thinks: Vec<(u32, u32, u64)> = p.rounds.iter().map(|r| (r.task, r.round_idx, r.think_before_ns)).collect();
+        assert_eq!(
+            thinks,
+            vec![
+                // Recorded: entry 0 is ignored (the first round starts at the arrival).
+                (0, 0, 0), (0, 1, 2_000), (0, 2, 7_000),
+                // Not recorded: the configured think time.
+                (1, 0, 0), (1, 1, 50),
+                // Instances cycle through the task list.
+                (2, 0, 0), (2, 1, 2_000), (2, 2, 7_000),
+                (3, 0, 0), (3, 1, 50),
+            ]
+        );
+
+        // Recorded gaps do not consume the think-time stream: the sampled
+        // gaps of the plain tasks are the ones a file of only plain tasks
+        // gets, instance for instance.
+        let exp = Think::Exp(10_000);
+        let mixed = Plan::build(&tasks, &plan_cfg(Mode::Burst, 1_000.0, 6, exp));
+        let alone = Plan::build(&[plain], &plan_cfg(Mode::Burst, 1_000.0, 3, exp));
+        // In `mixed` the plain task is every odd instance; in `alone`, every instance.
+        let second_round_gaps = |p: &Plan, keep: fn(u32) -> bool| -> Vec<u64> {
+            p.rounds.iter().filter(|r| r.round_idx == 1 && keep(r.task)).map(|r| r.think_before_ns).collect()
+        };
+        let from_mixed = second_round_gaps(&mixed, |task| task % 2 == 1);
+        assert_eq!(from_mixed, second_round_gaps(&alone, |_| true));
+        assert_eq!(from_mixed.len(), 3);
+        assert!(from_mixed.iter().any(|&g| g != from_mixed[0]), "exponential gaps should differ");
+    }
+
+    #[test]
+    fn think_scale_compresses_and_clear_forgets() {
+        let mut tasks = vec![
+            Task { think_ns: Some(vec![0, 43_000_000_000, 1_000_000]), ..Task::new("a", "", vec![vec![0], vec![1], vec![2]]) },
+            Task::new("b", "", vec![vec![0], vec![1]]),
+        ];
+        scale_think(&mut tasks, 0.001);
+        assert_eq!(tasks[0].think_ns, Some(vec![0, 43_000_000, 1_000]));
+        assert_eq!(tasks[1].think_ns, None);
+        // Scale 0: still "recorded" (no fallback to the flag), all gaps zero.
+        scale_think(&mut tasks, 0.0);
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 1_000.0, 2, Think::Fixed(77)));
+        assert_eq!(p.rounds.iter().map(|r| r.think_before_ns).collect::<Vec<_>>(), vec![0, 0, 0, 0, 77]);
+        clear_think(&mut tasks);
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 1_000.0, 2, Think::Fixed(77)));
+        assert_eq!(p.rounds.iter().map(|r| r.think_before_ns).collect::<Vec<_>>(), vec![0, 77, 77, 0, 77]);
+    }
+
+    #[test]
+    fn recorded_think_times_chain_the_rounds_of_a_run() {
+        // Semi-open chaining with per-round gaps from the file: round r is
+        // released exactly `think_ns[r]` after round r − 1 completed.
+        let gaps = [0u64, 400_000, 150_000, 900_000];
+        let task = Task { think_ns: Some(gaps.to_vec()), ..Task::new("t", "", vec![vec![0, 1], vec![2], vec![3, 4, 5], vec![6]]) };
+        let tasks = vec![task];
+        let n_tasks = 30;
+        // The flag's think time (5 ms) must not appear anywhere.
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 3_000.0, n_tasks, Think::Fixed(5_000_000)));
+        let engine = NullEngine::new(Duration::from_micros(20));
+        let out = run(&engine, &dummy_queries(8), &p, &RunCfg::new(2));
+        assert_eq!(out.records.len(), n_tasks * 7);
+        for (g, r) in p.rounds.iter().enumerate() {
+            let recs = &out.records[r.first_rec as usize..(r.first_rec + r.len) as usize];
+            let t_int = recs[0].t_intended_ns;
+            assert!(recs.iter().all(|x| x.t_intended_ns == t_int));
+            if r.round_idx == 0 {
+                assert_eq!(t_int, p.task_arrival_ns[r.task as usize]);
+            } else {
+                let prev = &p.rounds[g - 1];
+                let prev_done = out.records[prev.first_rec as usize..(prev.first_rec + prev.len) as usize]
+                    .iter()
+                    .map(|x| x.t_done_ns)
+                    .max()
+                    .unwrap();
+                assert_eq!(t_int, prev_done + gaps[r.round_idx as usize], "round {g} released at the wrong time");
+            }
+        }
+        // The CSV carries the recorded gap of each row's round.
+        let mut buf = Vec::new();
+        write_csv(&mut buf, &p, &tasks, &out.records).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let think_col = CSV_HEADER.split(',').position(|c| c == "think_before_ns").unwrap();
+        let round_col = CSV_HEADER.split(',').position(|c| c == "round_idx").unwrap();
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split(',').collect();
+            let round: usize = cols[round_col].parse().unwrap();
+            assert_eq!(cols[think_col].parse::<u64>().unwrap(), gaps[round]);
+        }
+    }
+
+    #[test]
     fn csv_has_one_row_per_sub_query() {
-        let tasks = vec![Task { id: "x,y".into(), source: String::new(), rounds: vec![vec![0, 1], vec![1]] }];
+        let tasks = vec![Task::new("x,y", "", vec![vec![0, 1], vec![1]])];
         let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 1_000.0, 2, Think::Fixed(1000)));
         let records = vec![Record::default(); p.n_queries()];
         let mut buf = Vec::new();

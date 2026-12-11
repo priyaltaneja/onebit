@@ -1,0 +1,15 @@
+{
+  "queries": 200,
+  "k": 100,
+  "identical_ordered_lists": 0.975,
+  "mean_set_overlap": 1.0,
+  "queries_with_identical_sets": 1.0,
+  "ids_differing_but_near_tied": 0,
+  "ids_differing_not_near_tied": 0,
+  "near_tie_abs_score": 1e-06,
+  "check": "gt.py vs Rust flat::search_batch (target/release/gt) on an fvecs export",
+  "set": "dev",
+  "dim": 768,
+  "base_rows": 200000,
+  "rust_seconds": 13.3
+}

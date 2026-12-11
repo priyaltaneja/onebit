@@ -1,0 +1,116 @@
+{
+  "base768_rows": 8841823,
+  "base768_matches_shards_backup_200x1000_rows": true,
+  "base256_rows": 8841823,
+  "base256_matches_shards_backup_200x1000_rows": true,
+  "dev.d256.top100.ivecs": {
+    "queries": 6980,
+    "id_max": 8841800,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.1537249283667622,
+    "share_exact_tie_at_50_51": 0.0024355300859598855,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.665489912033081,
+    "mean_rank100_score": 0.5052196979522705
+  },
+  "dev.d768.top100.ivecs": {
+    "queries": 6980,
+    "id_max": 8841800,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.14484240687679084,
+    "share_exact_tie_at_50_51": 0.0024355300859598855,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.628734290599823,
+    "mean_rank100_score": 0.46147122979164124
+  },
+  "dl19.d256.top100.ivecs": {
+    "queries": 43,
+    "id_max": 8838111,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.13953488372093023,
+    "share_exact_tie_at_50_51": 0.0,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.6753303408622742,
+    "mean_rank100_score": 0.5087056159973145
+  },
+  "dl19.d768.top100.ivecs": {
+    "queries": 43,
+    "id_max": 8838111,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.09302325581395349,
+    "share_exact_tie_at_50_51": 0.0,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.6381788849830627,
+    "mean_rank100_score": 0.46519461274147034
+  },
+  "dl20.d256.top100.ivecs": {
+    "queries": 54,
+    "id_max": 8839903,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.14814814814814814,
+    "share_exact_tie_at_50_51": 0.0,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.6791525483131409,
+    "mean_rank100_score": 0.5011845827102661
+  },
+  "dl20.d768.top100.ivecs": {
+    "queries": 54,
+    "id_max": 8839903,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.07407407407407407,
+    "share_exact_tie_at_50_51": 0.0,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.6446837186813354,
+    "mean_rank100_score": 0.45924508571624756
+  },
+  "drg.d256.top100.ivecs": {
+    "queries": 246812,
+    "id_max": 8841820,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.22077127530265953,
+    "share_exact_tie_at_50_51": 0.0014059283989433253,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.5375375747680664,
+    "mean_rank100_score": 0.4346429705619812
+  },
+  "label.d256.top100.ivecs": {
+    "queries": 20000,
+    "id_max": 8841822,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.1675,
+    "share_exact_tie_at_50_51": 0.00345,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.6517276763916016,
+    "mean_rank100_score": 0.5055079460144043
+  },
+  "label.d768.top100.ivecs": {
+    "queries": 20000,
+    "id_max": 8841822,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.1615,
+    "share_exact_tie_at_50_51": 0.0035,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.6141441464424133,
+    "mean_rank100_score": 0.461884468793869
+  },
+  "load.d256.top100.ivecs": {
+    "queries": 100000,
+    "id_max": 8841822,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.16779,
+    "share_exact_tie_at_50_51": 0.00346,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.6514807343482971,
+    "mean_rank100_score": 0.5051108598709106
+  },
+  "subq.d256.top100.ivecs": {
+    "queries": 18174,
+    "id_max": 8841805,
+    "rows_have_distinct_ids": true,
+    "share_gap50_51_under_1e-4": 0.29157037526136237,
+    "share_exact_tie_at_50_51": 0.0012655441839991197,
+    "share_where_rank100_within_1e-4_of_rank50": 0.0,
+    "mean_top1_score": 0.4865312874317169,
+    "mean_rank100_score": 0.413178026676178
+  }
+}

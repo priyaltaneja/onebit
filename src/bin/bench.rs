@@ -8,8 +8,9 @@
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfk <NLIST> [DIMS] [SLACK]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivfs <NLIST> [DIMS] [SLACK]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivft <NLIST> [DIMS] [SLACK]
+//!   cargo run --release --bin bench -- index --index <DIR> --queries <Q.f16> --truth <T.ivecs> [...]
 //!
-//! Expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
+//! Every arm but `index` expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
 //!
 //! - DIMS: Matryoshka-truncate base and queries to DIMS and renormalise.
 //!   Omitted, `full`, or equal to the stored dimension = no truncation.
@@ -41,6 +42,11 @@
 //! equal that of B4's order of additions; see `bench_ivft`. It needs the
 //! same-dimension truth file too.
 //!
+//! **The `index` arm (B5)** runs the same pipeline on a *saved* index
+//! (`build-index`, docs/engine/index_format.md) with f16 queries and a truth
+//! file, so a sweep over nprobe × k′ costs no rebuild; see `bench_index` for
+//! its flags and docs/eval.md for the result-file formats.
+//!
 //! **Same work for every index.** Both arms fetch the top `K` = 50 per query,
 //! so their QPS columns are comparable; recall@10 is read off the first 10 of
 //! those 50 hits.
@@ -70,7 +76,8 @@
 //! avoid coordinated omission.
 
 use onebit::budget::Budget;
-use onebit::io::{self, Matrix};
+use onebit::index::{self, LoadOptions, Verify};
+use onebit::io::{self, F16Matrix, Matrix};
 use onebit::ivf::{Ivf, IvfParams, QueryStats};
 use onebit::quant::{self, Encoder};
 use onebit::kernel::{Kernel, LutU8};
@@ -84,7 +91,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfs <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivft <NLIST> [DIMS] [SLACK]";
+const USAGE: &str = "usage: bench index --index DIR --queries Q.f16 --truth T.ivecs [see the header of bench_index]\n       bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]\n       bench <data-dir> ivfk <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfs <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivft <NLIST> [DIMS] [SLACK]";
 
 /// Hits fetched per query by every index.
 const K: usize = 50;
@@ -1440,8 +1447,334 @@ fn bench_ivft(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, sl
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// The `index` arm: a saved index, f16 queries, a truth file (B5)
+// ---------------------------------------------------------------------------
+
+/// What one configuration of the `index` arm measured, plus the hits of
+/// every query (`K` per query, row-major; short results padded with
+/// [`NO_HIT`]) for the result files.
+struct IndexRun {
+    run: PipelineRun,
+    hits: Vec<Hit>,
+}
+
+/// Padding for a result row with fewer than `K` hits: id `u32::MAX`, which
+/// reads as −1 in an `.ivecs` file.
+const NO_HIT: Hit = Hit { score: f32::NEG_INFINITY, id: u32::MAX };
+
+/// One pass over the queries, like [`run_pipeline`], that also keeps the
+/// hits. The copy out of the scratch is outside the timed region.
+fn run_index_pass(
+    searcher: &Searcher,
+    queries: &Matrix,
+    gt: &[Vec<u32>],
+    params: &SearchParams,
+    scratch: &mut Scratch,
+) -> IndexRun {
+    let nq = queries.len();
+    let warmup = WARMUP.min(nq / 2);
+    let mut run = PipelineRun {
+        r10: Vec::with_capacity(nq),
+        r50: Vec::with_capacity(nq),
+        stats: Vec::with_capacity(nq),
+        lat: Vec::with_capacity(nq - warmup),
+        warmup,
+    };
+    let mut all = vec![NO_HIT; nq * K];
+    let mut ids = [0u32; K];
+    for qi in 0..nq {
+        let t = Instant::now();
+        let hits = std::hint::black_box(searcher.search(queries.row(qi), params, scratch));
+        let elapsed = t.elapsed();
+        let n = hits.len();
+        all[qi * K..qi * K + n].copy_from_slice(hits);
+        for (slot, h) in ids.iter_mut().zip(hits) {
+            *slot = h.id;
+        }
+        if qi >= warmup {
+            run.lat.push(elapsed);
+        }
+        run.stats.push(scratch.stats);
+        run.r10.push(metrics::recall_at_k(&ids[..n], &gt[qi], 10));
+        run.r50.push(metrics::recall_at_k(&ids[..n], &gt[qi], K));
+    }
+    IndexRun { run, hits: all }
+}
+
+/// Mean recall@k of row-major `hits` (`K` per query) against `truth`.
+fn recall_of_hits(hits: &[Hit], truth: &[Vec<u32>], k: usize) -> f64 {
+    let mut ids = [0u32; K];
+    let total: f64 = hits
+        .chunks_exact(K)
+        .zip(truth)
+        .map(|(row, t)| {
+            let n = row.iter().take_while(|h| h.id != NO_HIT.id).count();
+            for (slot, h) in ids.iter_mut().zip(row) {
+                *slot = h.id;
+            }
+            metrics::recall_at_k(&ids[..n], t, k)
+        })
+        .sum();
+    total / truth.len() as f64
+}
+
+/// Write the hits of one configuration. The format follows the extension:
+///
+/// - `.ivecs`: row `i` = the `K` result ids of query row `i`, best first,
+///   as little-endian i32 after the usual i32 dimension. A query with fewer
+///   than `K` results is padded with −1.
+/// - anything else (`.tsv`): one line per hit, `qid <TAB> docid <TAB> rank
+///   <TAB> score`, rank from 1, no header: the MS MARCO run format with the
+///   score appended. `qid` is line `i` of `--qids` (e.g. `dev.ids`), or the
+///   query row index without it; `docid` is the vector id, which for the
+///   MS MARCO base files is the passage id.
+fn write_hits(path: &Path, hits: &[Hit], qids: Option<&[String]>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    if path.extension().is_some_and(|e| e == "ivecs") {
+        let rows: Vec<Vec<u32>> = hits.chunks_exact(K).map(|row| row.iter().map(|h| h.id).collect()).collect();
+        return io::write_ivecs(path, &rows);
+    }
+    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for (qi, row) in hits.chunks_exact(K).enumerate() {
+        for (rank, h) in row.iter().take_while(|h| h.id != NO_HIT.id).enumerate() {
+            match qids {
+                Some(qids) => writeln!(w, "{}\t{}\t{}\t{}", qids[qi], h.id, rank + 1, h.score)?,
+                None => writeln!(w, "{qi}\t{}\t{}\t{}", h.id, rank + 1, h.score)?,
+            }
+        }
+    }
+    w.flush()
+}
+
+/// `PATH` with `.p<nprobe>.k<kprime>` inserted before the extension, so a
+/// sweep writes one file per configuration.
+fn hits_path(base: &Path, label: &str, single: bool) -> PathBuf {
+    if single {
+        return base.to_path_buf();
+    }
+    let stem = base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = base.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    base.with_file_name(format!("{stem}.{label}{ext}"))
+}
+
+/// B5: sweep a saved index without rebuilding it.
+///
+/// ```text
+/// bench index --index DIR --queries Q.f16 --truth T.ivecs
+///     [--queries-meta META.json | --qdim D]   shape of Q [meta.json next to it]
+///     [--truth-alt T2.ivecs]                  a second truth (e.g. 768-d): extra recall columns
+///     [--nprobe 8,16,32,64]  [--kprime 200,500,1000]      the grid (comma-separated)
+///     [--eps E [--p-min P] [--p-cap P]]       the ε-rule instead of the --nprobe list
+///     [--nq N]                                first N queries only
+///     [--no-verify]                           map the index without checksumming it
+///     [--out-ids PATH.tsv|PATH.ivecs [--qids FILE.ids]]   per-query top-50 ids (see `write_hits`)
+///     [--tag TEXT]                            copied into the result lines
+/// ```
+///
+/// Reports, per configuration: recall@10 and @50 against `--truth` (and
+/// `--truth-alt`), Robustness-0.9@50, worst-1% recall@50, codes scanned,
+/// QPS, p50, p99 and the stage split; one JSON line each in
+/// results/runs.jsonl. Truth rows must hold at least 50 ids in the index's
+/// id space, row `i` for query row `i`. `K` is 50.
+///
+/// Times are one thread, closed loop. With `--no-verify` the first pass
+/// runs on a cold mapping and its latencies include page faults; run the
+/// same configuration twice to see cold against warm.
+fn bench_index(args: &[String]) -> std::io::Result<()> {
+    let die = |msg: &str| -> ! {
+        eprintln!("bench index: {msg}\n(see the header of bench_index in src/bin/bench.rs)");
+        std::process::exit(2)
+    };
+    const SWITCHES: [&str; 1] = ["no-verify"];
+    let mut flags: HashMap<String, String> = HashMap::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let Some(name) = a.strip_prefix("--") else { die(&format!("unexpected argument '{a}'")) };
+        if SWITCHES.contains(&name) {
+            flags.insert(name.to_string(), "true".to_string());
+        } else {
+            let Some(v) = it.next() else { die(&format!("--{name} needs a value")) };
+            flags.insert(name.to_string(), v.clone());
+        }
+    }
+    let need = |k: &str| flags.get(k).unwrap_or_else(|| die(&format!("--{k} is required")));
+    let list = |k: &str, default: &[usize]| -> Vec<usize> {
+        match flags.get(k) {
+            None => default.to_vec(),
+            Some(s) => s
+                .split(',')
+                .map(|x| x.trim().parse().unwrap_or_else(|_| die(&format!("--{k}: '{x}' is not an integer"))))
+                .collect(),
+        }
+    };
+
+    // ---- inputs -------------------------------------------------------------
+    let dir = need("index");
+    let verify = if flags.contains_key("no-verify") { Verify::Shape } else { Verify::Full };
+    let loaded =
+        index::load(dir, &LoadOptions { verify }).unwrap_or_else(|e| die(&format!("cannot load --index {dir}: {e}")));
+    let ivf = &loaded.ivf;
+    let codes = ivf.codes.as_ref().expect("a loaded index has codes");
+    let (n, nlist) = (ivf.ids.len(), ivf.nlist);
+    println!(
+        "index: {dir} loaded in {:.1?} ({}; {} mapped; footprint {})",
+        loaded.elapsed,
+        if verify == Verify::Full { "checksums verified" } else { "not verified: cold mapping" },
+        onebit::mem::gib(loaded.mapped_bytes),
+        onebit::mem::footprint().map_or("n/a".to_string(), |f| onebit::mem::gib(f.0)),
+    );
+    println!("{}", ivf.stats);
+    let rerank = match codes.params.tier2 {
+        Some(_) => Rerank::Tier2,
+        None => {
+            println!("no tier 2 in this index: results are the tier-1 order");
+            Rerank::None
+        }
+    };
+
+    let qpath = need("queries");
+    let opened = match (flags.get("queries-meta"), flags.get("qdim")) {
+        (Some(meta), _) => F16Matrix::open_with_meta_file(qpath, meta),
+        (None, Some(d)) => F16Matrix::open(qpath, d.parse().unwrap_or_else(|_| die("--qdim must be an integer"))),
+        (None, None) => F16Matrix::open_with_meta(qpath),
+    };
+    let mut queries = opened.unwrap_or_else(|e| die(&format!("cannot open --queries {qpath}: {e}")));
+    if let Some(nq) = flags.get("nq") {
+        queries = queries.head(nq.parse().unwrap_or_else(|_| die("--nq must be a positive integer")));
+    }
+    let queries = queries.to_matrix();
+    let nq = queries.len();
+    if queries.dim != ivf.dim {
+        die(&format!("--queries has dim {}, the index has dim {}", queries.dim, ivf.dim));
+    }
+
+    let read_truth = |path: &str| -> Vec<Vec<u32>> {
+        let mut t = io::read_ivecs(path).unwrap_or_else(|e| die(&format!("cannot read truth {path}: {e}")));
+        if t.len() < nq {
+            die(&format!("{path} has {} rows, but there are {nq} queries", t.len()));
+        }
+        t.truncate(nq);
+        if t[0].len() < K {
+            die(&format!("{path} holds {} neighbours per query; recall@{K} needs at least {K}", t[0].len()));
+        }
+        // Ids outside the index mean the truth belongs to another collection
+        // (e.g. the full base against an index built on a subset).
+        if let Some(bad) = t.iter().flat_map(|row| &row[..K]).find(|&&id| id as usize >= n) {
+            die(&format!("{path} names vector {bad}, but the index holds only {n} vectors: truth for another collection"));
+        }
+        t
+    };
+    let truth = read_truth(need("truth"));
+    let truth_alt = flags.get("truth-alt").map(|p| read_truth(p));
+    let qids: Option<Vec<String>> = flags.get("qids").map(|p| {
+        let text = std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read --qids {p}: {e}")));
+        let ids: Vec<String> = text.lines().map(|l| l.trim().to_string()).collect();
+        if ids.len() < nq {
+            die(&format!("--qids {p} has {} lines, but there are {nq} queries", ids.len()));
+        }
+        ids
+    });
+    let out_ids = flags.get("out-ids").map(PathBuf::from);
+    let tag = flags.get("tag").cloned().unwrap_or_default();
+
+    // ---- grid ---------------------------------------------------------------
+    let kprimes = list("kprime", &[200, 500, 1000]);
+    let budgets: Vec<(String, Budget)> = match flags.get("eps") {
+        Some(eps) => {
+            let eps: f32 = eps.parse().unwrap_or_else(|_| die("--eps must be a number"));
+            let p_min = list("p-min", &[1])[0];
+            let p_cap = list("p-cap", &[nlist])[0];
+            vec![(format!("eps{eps}"), Budget::Epsilon { eps, p_min, p_cap })]
+        }
+        None => {
+            let mut nprobes: Vec<usize> = list("nprobe", &[8, 16, 32, 64]).iter().map(|&p| p.clamp(1, nlist)).collect();
+            nprobes.dedup();
+            nprobes.into_iter().map(|p| (format!("p{p}"), Budget::Fixed(p))).collect()
+        }
+    };
+    let configs = budgets.len() * kprimes.len();
+    let searcher = Searcher::of(ivf);
+    let mut scratch = Scratch::with_capacity(&searcher, kprimes.iter().copied().max().unwrap_or(K), K);
+    let sha = git_sha();
+    let m = &loaded.manifest;
+    let scan_name = match codes.tier1_scan {
+        Tier1Scan::Kernel(k) => k.name(),
+        Tier1Scan::Estimator => "f32 estimator",
+    };
+    println!(
+        "\n== saved index: {nq} queries ({qpath}), truth {}, k = {K}, tier-1 scan {scan_name}, tier-2 scorer {} ==",
+        need("truth"),
+        codes.tier2_scorer.name()
+    );
+    println!(
+        "{:>8} {:>5} | {:>6} {:>6} {:>6} {:>7}{} | {:>7} {:>6} | {:>8} {:>7} {:>7} | {:>5} {:>4} {:>6} {:>6}",
+        "budget", "k'", "r@10", "r@50", "rob.9", "worst1%",
+        if truth_alt.is_some() { "  alt@10 alt@50" } else { "" },
+        "codes", "lists", "QPS/core", "p50 ms", "p99 ms", "cent", "lut", "scan", "rerank"
+    );
+    for (label, budget) in &budgets {
+        for &kprime in &kprimes {
+            let params = SearchParams { rerank, ..SearchParams::new(*budget, kprime, K) };
+            let IndexRun { run, hits } = run_index_pass(&searcher, &queries, &truth, &params, &mut scratch);
+            let (r10, r50, rob, worst) = (run.mean_r10(), run.mean_r50(), run.robustness(), run.worst_1pct());
+            let alt = truth_alt.as_ref().map(|t| (recall_of_hits(&hits, t, 10), recall_of_hits(&hits, t, K)));
+            let (codes_mean, codes_p50, codes_p99) = run.codes();
+            let lists = run.mean_lists();
+            let (qps, mean_ms, p50, p99) = run.latency();
+            let [cent, lut, scan, rerank_us] = run.stages_us();
+            println!(
+                "{label:>8} {kprime:>5} | {r10:>6.4} {r50:>6.4} {rob:>6.3} {worst:>7.3}{} | {codes_mean:>7.0} {lists:>6.1} | {qps:>8.0} {p50:>7.3} {p99:>7.3} | {cent:>5.1} {lut:>4.1} {scan:>6.1} {rerank_us:>6.1}",
+                alt.map_or(String::new(), |(a10, a50)| format!("  {a10:>6.4} {a50:>6.4}")),
+            );
+            let hits_file = out_ids.as_ref().map(|base| hits_path(base, &format!("{label}.k{kprime}"), configs == 1));
+            if let Some(path) = &hits_file {
+                write_hits(path, &hits, qids.as_deref())?;
+            }
+            let (budget_json, eps_json, p_lo, p_hi) = match *budget {
+                Budget::Fixed(p) => ("fixed", "null".to_string(), p, p),
+                Budget::Epsilon { eps, p_min, p_cap } => ("epsilon", format!("{eps}"), p_min, p_cap),
+            };
+            let quote = |s: &str| serde_json::Value::String(s.to_string()).to_string();
+            append_result(&format!(
+                concat!(
+                    r#"{{"index":"saved","index_dir":{},"fingerprint":{},"index_git":{},"encoder":{},"tier2":{},"scan":"{}","verified":{},"tag":{},"#,
+                    r#""queries_file":{},"truth_file":{},"n":{},"dim":{},"queries":{},"queries_timed":{},"k":{},"nlist":{},"slack":{},"#,
+                    r#""budget":"{}","eps":{},"p_min":{},"p_cap":{},"kprime":{},"lists_probed_mean":{:.2},"#,
+                    r#""recall_at_10":{:.5},"recall_at_50":{:.5},"robustness_0.9_at_50":{:.4},"worst_1pct_recall_at_50":{:.4},"alt_recall_at_10":{},"alt_recall_at_50":{},"#,
+                    r#""codes_scanned_mean":{:.1},"codes_scanned_p50":{},"codes_scanned_p99":{},"qps_per_core":{:.1},"mean_ms":{:.4},"p50_ms":{:.4},"p99_ms":{:.4},"#,
+                    r#""centroid_us_mean":{:.2},"lut_us_mean":{:.2},"scan_us_mean":{:.2},"rerank_us_mean":{:.2},"hits_file":{},"git":"{}"}}"#
+                ),
+                quote(dir), m["fingerprint"], m["git"], m["encoder"], m["tier2"], scan_name, verify == Verify::Full, quote(&tag),
+                quote(qpath), quote(need("truth")), n, ivf.dim, nq, run.lat.len(), K, nlist, m["slack"],
+                budget_json, eps_json, p_lo, p_hi, kprime, lists,
+                r10, r50, rob, worst,
+                alt.map_or("null".to_string(), |a| format!("{:.5}", a.0)),
+                alt.map_or("null".to_string(), |a| format!("{:.5}", a.1)),
+                codes_mean, codes_p50, codes_p99, qps, mean_ms, p50, p99,
+                cent, lut, scan, rerank_us,
+                hits_file.as_ref().map_or("null".to_string(), |p| quote(&p.to_string_lossy())),
+                sha
+            ))?;
+        }
+    }
+    if let Some(base) = &out_ids {
+        println!(
+            "wrote top-{K} ids per query: {}{}",
+            base.display(),
+            if configs == 1 { "" } else { " (one file per configuration: .<budget>.k<k'> before the extension)" }
+        );
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("index") {
+        return bench_index(&args[2..]);
+    }
     if args.len() < 3 {
         eprintln!("{USAGE}");
         std::process::exit(2);

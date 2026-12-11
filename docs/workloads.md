@@ -52,6 +52,13 @@ the MS MARCO queries: `embed_queries.py` imports `Embedder`, `QUERY_PREFIX`,
 `truncate_renorm`, `check` and `write_atomic` from `embed.py` instead of
 re-implementing them.
 
+**Update (stage 5a): all three requests below are implemented.** `load` takes
+`--queries FILE.f16 --queries-meta queries.meta.json` (or `--qdim 256`), reads
+`think_ms` for round chaining (`--think-scale F` compresses the gaps,
+`--ignore-think-ms` drops them), and every saved index directory holds
+`centroids.fvecs` (`build-index --dump-centroids PATH` writes it elsewhere).
+See docs/eval.md §8–9. The original requests, for the record:
+
 **What the load generator needs before it can run these** (requests for the
 Rust side; nothing under `src/` was changed here):
 
@@ -466,7 +473,7 @@ bands), `drg_tasks.json`, `knn_summary.json`, `overlap.proxy.json`,
 - **Overlap is on proxy centroids** and must be redone on the built index, at
   the nlist the B5 sweep picks.
 - **The specialization band is not reachable from the load pool** (§4).
-- **The load generator cannot yet read an f16 query file or `think_ms`** (§1).
+- **The load generator could not read an f16 query file or `think_ms`** when this was written; it can since stage 5a (§1).
 - **Only one BrowseComp-Plus trajectory run was fetched** (of four released:
   BM25 or Qwen3-Embedding-8B, with GPT-5 or o3). The others may batch calls
   differently.

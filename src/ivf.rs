@@ -40,6 +40,7 @@
 //! bit-identical to [`crate::flat::search`], because the same `dot` is applied
 //! to the same f32 rows and [`TopK`] breaks ties by id, not by arrival order.
 
+use crate::buf::Buf;
 use crate::flat::dot;
 use crate::io::{Matrix, Rows};
 use crate::search::{CodeParams, Codes};
@@ -235,6 +236,71 @@ pub fn list_capacity(n: usize, nlist: usize, slack: f64) -> usize {
     cap.max(n.div_ceil(nlist))
 }
 
+/// Anonymous (heap) memory [`Ivf::build`] holds at each phase, in bytes,
+/// from the sizes of the arrays alive in that phase. The source rows are not
+/// in here: an [`crate::io::F16Matrix`] is a mapped file whose pages the OS
+/// can drop, which is [`BuildMemory::source_mapped`].
+///
+/// The point of the estimate is to know **before** a build whether it fits:
+/// `build-index --estimate` prints it, and the build prints the measured footprint
+/// next to it afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildMemory {
+    /// k-means: the row permutation (4 B × n), the f32 training sample
+    /// (`S × dim × 4`) and its per-iteration assignment (80 B × S).
+    pub train: u64,
+    /// Final assignment: top-8 (index, score) per vector (64 B) plus the
+    /// regret, the order and the list of each vector (12 B).
+    pub assign: u64,
+    /// Tier-1 encoding at its peak: ids and `list_of` (8 B), row-major codes
+    /// and their transposed blocks (2 × dim/8), scales as f32 and f16 (6 B).
+    /// With `store_rows`, the f32 copy of every row is in here too.
+    pub encode_tier1: u64,
+    /// Tier-2 encoding and the finished index: ids, `list_of`, scales
+    /// (10 B), tier-1 blocks (dim/8, padded to whole blocks per list) and
+    /// the tier-2 records.
+    pub finished: u64,
+    /// Size of an f16 source file of this shape (`n × dim × 2`): mapped,
+    /// counted in RSS while resident, reclaimable by the OS at any time.
+    pub source_mapped: u64,
+}
+
+impl BuildMemory {
+    /// The largest phase: what the build needs as real memory.
+    pub fn peak_anonymous(&self) -> u64 {
+        self.train.max(self.assign).max(self.encode_tier1).max(self.finished)
+    }
+}
+
+/// Estimate the memory of building `n` vectors of `dim` dimensions with `p`.
+/// See [`BuildMemory`] for what each phase counts. Small arrays
+/// (`nlist`-sized) are included; allocator overhead and thread stacks (a few
+/// MB) are not.
+pub fn estimate_build_memory(n: usize, dim: usize, p: &IvfParams) -> BuildMemory {
+    let (n, dim, nlist) = (n as u64, dim as u64, p.nlist as u64);
+    let m = TOP_M.min(p.nlist) as u64;
+    let sample = (p.train_sample_per_list as u64).saturating_mul(nlist).min(p.max_train as u64).min(n).max(nlist.min(n));
+    // Centroids, anchors, per-list means: a few `nlist × dim` f32 matrices.
+    let routing = 3 * nlist * dim * 4;
+    let rows = if p.store_rows { n * dim * 4 } else { 0 };
+    let (code_bytes, tier2_bytes) = match &p.codes {
+        Some(c) => {
+            let tier2 = if c.tier2.is_some() { (dim * c.tier2_bits as u64).div_ceil(8) + 4 } else { 0 };
+            (dim / 8, tier2)
+        }
+        None => (0, 0),
+    };
+    // Each list is padded to whole 32-code blocks: at most 31 codes per list.
+    let blocks = (n + 31 * nlist) * code_bytes;
+    BuildMemory {
+        train: 4 * n + sample * (dim * 4 + m * 8 + 16) + routing,
+        assign: n * (m * 8 + 12) + routing,
+        encode_tier1: rows + 8 * n + routing + if code_bytes > 0 { n * code_bytes + blocks + 6 * n } else { 0 },
+        finished: rows + 8 * n + routing + if code_bytes > 0 { blocks + 2 * n + n * tier2_bytes } else { 0 },
+        source_mapped: n * dim * 2,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Top-m centroids per vector
 // ---------------------------------------------------------------------------
@@ -310,6 +376,9 @@ struct Assignment {
     /// Sum over points of ⟨x, centroid of its list⟩: the k-means objective
     /// (as a sum; divide by n for the mean cosine).
     score_sum: f64,
+    /// Time spent placing the `beyond_top_m` points (part of the caller's
+    /// assignment time).
+    fallback_time: Duration,
 }
 
 /// Greedy assignment of every point to a centroid such that no list exceeds
@@ -369,6 +438,7 @@ fn assign_with_capacity<R: Rows + ?Sized>(
 
     let mut list = vec![0u32; n];
     let (mut not_top1, mut beyond_top_m, mut score_sum) = (0usize, 0usize, 0f64);
+    let mut fallback_time = Duration::ZERO;
     // Row buffer for the fallback path, the only place this loop needs the
     // vector itself rather than its precomputed top-m scores.
     let mut x = vec![0f32; points.dim()];
@@ -390,6 +460,7 @@ fn assign_with_capacity<R: Rows + ?Sized>(
                 // placed yet.
                 not_top1 += 1;
                 beyond_top_m += 1;
+                let t = Instant::now();
                 points.row_into(i, &mut x);
                 let mut best = (f32::NEG_INFINITY, u32::MAX);
                 for &c in &open {
@@ -399,6 +470,7 @@ fn assign_with_capacity<R: Rows + ?Sized>(
                     }
                 }
                 assert!(best.1 != u32::MAX, "no list with room left");
+                fallback_time += t.elapsed();
                 (best.1, best.0)
             }
         };
@@ -417,7 +489,7 @@ fn assign_with_capacity<R: Rows + ?Sized>(
             }
         }
     }
-    Assignment { list, not_top1, beyond_top_m, score_sum }
+    Assignment { list, not_top1, beyond_top_m, score_sum, fallback_time }
 }
 
 // ---------------------------------------------------------------------------
@@ -538,12 +610,13 @@ fn train_centroids<R: Rows + ?Sized>(base: &R, p: &IvfParams) -> (Matrix, Vec<f3
         let obj = (a.score_sum / s as f64) as f32;
         objective.push(obj);
         eprintln!(
-            "kmeans iter {:>2}/{}: mean cosine {obj:.5}, not-top1 {:.2}%, beyond-top{} {:.2}%",
+            "kmeans iter {:>2}/{}: mean cosine {obj:.5}, not-top1 {:.2}%, beyond-top{} {:.2}% (fallback {:.2?})",
             it + 1,
             p.iters,
             100.0 * a.not_top1 as f64 / s as f64,
             top.m,
             100.0 * a.beyond_top_m as f64 / s as f64,
+            a.fallback_time,
         );
 
         // Update step: centroid = normalised mean of its members.
@@ -638,6 +711,9 @@ pub struct BuildStats {
     pub score_time: Duration,
     /// Final pass: regret sort + greedy assignment (serial).
     pub assign_time: Duration,
+    /// The part of `assign_time` spent on the points beyond their top-8
+    /// (the fallback of [`assign_with_capacity`]).
+    pub fallback_time: Duration,
     /// CSR grouping, anchors, and the row copy if rows are stored.
     pub pack_time: Duration,
     /// Tier-1 and tier-2 encoding (zero when no codes were requested).
@@ -659,8 +735,8 @@ impl fmt::Display for BuildStats {
         )?;
         write!(
             f,
-            "  time: train={:.2?} score={:.2?} assign={:.2?} pack={:.2?} encode={:.2?}",
-            self.train_time, self.score_time, self.assign_time, self.pack_time, self.encode_time
+            "  time: train={:.2?} score={:.2?} assign={:.2?} (fallback {:.2?}) pack={:.2?} encode={:.2?}",
+            self.train_time, self.score_time, self.assign_time, self.fallback_time, self.pack_time, self.encode_time
         )
     }
 }
@@ -714,12 +790,12 @@ pub struct Ivf {
     /// `nlist + 1` list boundaries, in vectors.
     pub offsets: Vec<usize>,
     /// Original ids in list order (increasing id inside each list).
-    pub ids: Vec<u32>,
+    pub ids: Buf<u32>,
     /// The inverse map: `list_of[id]` = the list that holds vector `id`.
     /// Indexed by id, so it is "warm" data like tier 2: read only for the few
     /// hundred rerank candidates (the residual tier-2 variant needs each
     /// candidate's anchor), never during the scan.
-    pub list_of: Vec<u32>,
+    pub list_of: Buf<u32>,
     /// The f32 rows copied into list order: `vecs.row(j)` belongs to
     /// `ids[j]`. `None` when built with `store_rows = false`; see
     /// [`IvfParams::store_rows`] for why it is optional and why it is f32.
@@ -751,7 +827,7 @@ pub struct Ivf {
 /// FNV-1a over the partition's layout, one 64-bit word at a time: xor the
 /// word in, multiply by the FNV prime. Not cryptographic; it only has to make
 /// an accidental match between two different partitions implausible.
-fn partition_fingerprint(nlist: usize, offsets: &[usize], ids: &[u32]) -> u64 {
+pub(crate) fn partition_fingerprint(nlist: usize, offsets: &[usize], ids: &[u32]) -> u64 {
     const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
     let words = std::iter::once(nlist as u64)
@@ -815,6 +891,9 @@ impl Ivf {
         let capacity = list_capacity(n, nlist, p.slack);
         let a = assign_with_capacity(base, &centroids, &top, capacity);
         let assign_time = t.elapsed();
+        // 64 bytes per vector that nothing below needs: release them before
+        // the encoder allocates the codes.
+        drop(top);
 
         // Phase 3: pack. Group ids by list, compute the anchors from the final
         // membership and, if asked to, copy the rows into list order.
@@ -852,12 +931,25 @@ impl Ivf {
             train_time,
             score_time,
             assign_time,
+            fallback_time: a.fallback_time,
             pack_time,
             encode_time: Duration::ZERO,
         };
         let fingerprint = partition_fingerprint(nlist, &offsets, &ids);
         let mut ivf =
-            Self { dim, nlist, offsets, ids, list_of: a.list, vecs, centroids, anchors, codes: None, fingerprint, stats };
+            Self {
+                dim,
+                nlist,
+                offsets,
+                ids: ids.into(),
+                list_of: a.list.into(),
+                vecs,
+                centroids,
+                anchors,
+                codes: None,
+                fingerprint,
+                stats,
+            };
 
         // Phase 4 (optional): tier-1 codes and tier-2 records. Encoding needs
         // only the finished partition (ids, list_of, anchors), so it is a
@@ -1082,7 +1174,7 @@ mod tests {
                 assert!(ivf.offsets.windows(2).all(|w| w[0] <= w[1]));
                 // Every id exactly once.
                 assert_eq!(ivf.ids.len(), 3000);
-                let mut sorted = ivf.ids.clone();
+                let mut sorted = ivf.ids.to_vec();
                 sorted.sort_unstable();
                 assert!(sorted.iter().enumerate().all(|(i, &id)| id == i as u32));
                 // Rows travelled with their ids.
@@ -1129,6 +1221,31 @@ mod tests {
         // slack = 1 with nlist | N means every list is exactly N / nlist.
         let exact = Ivf::build(&base, &params(20, 1.0, 1)).unwrap();
         assert!((0..20).all(|c| exact.list_len(c) == 200));
+    }
+
+    #[test]
+    fn build_memory_estimate_for_ms_marco() {
+        // The B5 build: 8,841,823 x 256, 2,200 lists, 6-bit tier 2, no rows.
+        let codes = CodeParams { tier2_bits: 6, ..CodeParams::default() };
+        let p = IvfParams { store_rows: false, codes: Some(codes), ..IvfParams::new(2200, 1.2) };
+        let m = estimate_build_memory(8_841_823, 256, &p);
+        let gb = |b: u64| b as f64 / 1e9;
+        // The finished index dominates: 196 B of tier 2 + 32 B of tier 1 +
+        // 10 B of ids / list_of / scale per vector, about 2.1 GB.
+        assert_eq!(m.peak_anonymous(), m.finished);
+        assert!((gb(m.finished) - 2.11).abs() < 0.02, "{}", gb(m.finished));
+        // 76 B per vector during assignment.
+        assert!((gb(m.assign) - 0.68).abs() < 0.02, "{}", gb(m.assign));
+        assert!(gb(m.train) < 0.25 && gb(m.encode_tier1) < 0.75);
+        assert_eq!(m.source_mapped, 8_841_823 * 512);
+        // 8-bit tier 2 adds 64 B per vector; stored rows add 1 KB per vector.
+        let eight = IvfParams { codes: Some(CodeParams { tier2_bits: 8, ..codes }), ..p.clone() };
+        assert_eq!(estimate_build_memory(8_841_823, 256, &eight).finished - m.finished, 8_841_823 * 64);
+        let with_rows = IvfParams { store_rows: true, ..p.clone() };
+        assert_eq!(estimate_build_memory(8_841_823, 256, &with_rows).finished - m.finished, 8_841_823 * 1024);
+        // No codes: only the partition.
+        let bare = IvfParams { store_rows: false, ..IvfParams::new(2200, 1.2) };
+        assert!(gb(estimate_build_memory(8_841_823, 256, &bare).finished) < 0.1);
     }
 
     #[test]

@@ -13,9 +13,14 @@
 //! with [`Scratch::new`] sizes its query-dependent buffers on first use.
 //! `first_query_allocates_nothing_with_capacity` checks the stricter claim
 //! for a scratch that was sized up front.
+//!
+//! `a_loaded_index_allocates_nothing` runs the same check on an index that
+//! was saved and loaded back (`onebit::index`): its per-vector arrays are
+//! views of memory-mapped files, and reading them must not allocate either.
 
 use onebit::budget::Budget;
 use onebit::engine::{CodedEngine, Engine, WorkRecord};
+use onebit::index::{self, LoadOptions, Provenance, Verify};
 use onebit::io::Matrix;
 use onebit::ivf::{Ivf, IvfParams, QueryStats, SplitMix64};
 use onebit::quant::Encoder;
@@ -410,5 +415,98 @@ fn the_engine_adapter_allocates_nothing() {
         let (n, allocations, frees) = counted(|| engine.search(f.queries.row(qi), K, &mut scratch, &mut rec));
         assert_eq!((n, allocations, frees), (K, 0, 0), "query {qi}");
         assert!((2..=8).contains(&rec.lists_probed) && rec.tier2_reads as usize == KPRIME);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A saved and loaded index (memory-mapped arrays)
+// ---------------------------------------------------------------------------
+
+/// A scratch directory removed on drop, so the test cleans up when it fails.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("onebit-zero-alloc-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Build with codes, save, load back at the given verification level.
+fn saved_and_loaded(tag: &str, code: CodeParams, verify: Verify) -> (TempDir, Matrix, Ivf, Ivf) {
+    let tmp = TempDir::new(tag);
+    let base = clustered(N, 1);
+    let params = IvfParams { seed: 3, store_rows: false, codes: Some(code), ..IvfParams::new(NLIST, 1.2) };
+    let built = Ivf::build(&base, &params).unwrap();
+    let provenance = Provenance { params: &params, source: None, git: "test".into(), extra: serde_json::Value::Null };
+    index::save(&built, &tmp.0, &provenance).unwrap();
+    let loaded = index::load(&tmp.0, &LoadOptions { verify }).unwrap().ivf;
+    (tmp, base, built, loaded)
+}
+
+/// The hot-path rule on a loaded index: the per-vector arrays (ids, tier-1
+/// blocks, scales, tier-2 records, `list_of`) are views of mapped files, and
+/// a query over them still makes no allocator call. `Verify::Shape` is the
+/// case where the query itself is the first thing to touch the pages.
+#[test]
+fn a_loaded_index_allocates_nothing() {
+    let queries = clustered(NQ, 2);
+    let variants = [
+        ("6-bit residual, verified", CodeParams { tier2_bits: 6, ..CodeParams::default() }, Verify::Full),
+        ("6-bit residual, cold mapping", CodeParams { tier2_bits: 6, ..CodeParams::default() }, Verify::Shape),
+        ("8-bit direct", CodeParams { tier2: Some(Tier2Kind::Direct), tier2_bits: 8, ..CodeParams::default() }, Verify::Shape),
+        ("rabitq", CodeParams::new(Encoder::from_name("rabitq").unwrap()), Verify::Full),
+        ("global mean", CodeParams::new(Encoder::from_name("global").unwrap()), Verify::Full),
+    ];
+    for (i, (what, code, verify)) in variants.into_iter().enumerate() {
+        let (_tmp, base, built, loaded) = saved_and_loaded(&format!("loaded-{i}"), code, verify);
+        let codes = loaded.codes.as_ref().unwrap();
+        // The claim is about mapped arrays: make sure that is what is tested.
+        assert!(loaded.ids.is_mapped() && loaded.list_of.is_mapped(), "{what}");
+        assert!(codes.tier1.is_mapped() && codes.scale.is_mapped() && codes.tier2.is_mapped(), "{what}");
+        assert_eq!(loaded.fingerprint, built.fingerprint, "{what}");
+
+        let exact = Rerank::Exact(&base);
+        for params in [
+            SearchParams::new(Budget::Fixed(6), KPRIME, K),
+            SearchParams::new(Budget::Epsilon { eps: 0.1, p_min: 2, p_cap: 8 }, KPRIME, K),
+            SearchParams { rerank: Rerank::None, ..SearchParams::new(Budget::Fixed(NLIST), 2 * KPRIME, K) },
+            SearchParams { rerank: exact, dedup: true, ..SearchParams::new(Budget::Fixed(3), KPRIME, 10) },
+        ] {
+            assert_zero_alloc_on(&loaded, &queries, codes, &params, &format!("loaded index, {what}"));
+        }
+
+        // And it answers exactly as the index it was saved from.
+        let (want, got) = (Searcher::of(&built), Searcher::of(&loaded));
+        let (mut s_want, mut s_got) = (Scratch::new(&want), Scratch::new(&got));
+        let params = SearchParams::new(Budget::Fixed(6), KPRIME, K);
+        for qi in 0..queries.len() {
+            let w = want.search(queries.row(qi), &params, &mut s_want).to_vec();
+            assert_eq!(got.search(queries.row(qi), &params, &mut s_got), &w[..], "{what}, query {qi}");
+        }
+    }
+}
+
+/// The load generator on a loaded index: `CodedEngine`, the scratch it hands
+/// out, no warm-up query.
+#[test]
+fn the_engine_adapter_allocates_nothing_on_a_loaded_index() {
+    let queries = clustered(NQ, 2);
+    let code = CodeParams { tier2_bits: 6, ..CodeParams::default() };
+    let (_tmp, _base, _built, loaded) = saved_and_loaded("loaded-engine", code, Verify::Shape);
+    let engine = CodedEngine { searcher: Searcher::of(&loaded), params: SearchParams::new(Budget::Fixed(5), KPRIME, K) };
+    let mut scratch = engine.new_scratch();
+    let mut rec = WorkRecord::default();
+    for qi in 0..queries.len() {
+        let (n, allocations, frees) = counted(|| engine.search(queries.row(qi), K, &mut scratch, &mut rec));
+        assert_eq!((n, allocations, frees), (K, 0, 0), "query {qi}");
+        assert_eq!((rec.lists_probed, rec.tier2_reads as usize), (5, KPRIME));
     }
 }

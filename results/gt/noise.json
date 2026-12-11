@@ -1,0 +1,85 @@
+{
+  "base_rows": 3000000,
+  "d768": {
+    "f32_vs_f64_arithmetic_abs_score_diff": {
+      "mean": 3.764429274235983e-08,
+      "p50": 2.3888333089416847e-08,
+      "p99": 1.938301465997938e-07,
+      "p99.9": 2.981996674407101e-07,
+      "max": 8.818467449600575e-07,
+      "n": 20000000
+    },
+    "f16_storage_rounding_abs_score_diff": {
+      "mean": 9.600882424900768e-06,
+      "p50": 8.101248153376261e-06,
+      "p99": 3.115886306341423e-05,
+      "p99.9": 4.006561003127796e-05,
+      "max": 7.019597664083277e-05,
+      "n": 20000000
+    },
+    "f16_rounding_std": 1.2047251546524912e-05,
+    "stored_norm_min_max": [
+      0.9997562101915157,
+      1.0002419281076842
+    ]
+  },
+  "d256": {
+    "f32_vs_f64_arithmetic_abs_score_diff": {
+      "mean": 2.2860882700673278e-08,
+      "p50": 1.5235855244100094e-08,
+      "p99": 1.0956864571198821e-07,
+      "p99.9": 1.6964668475338454e-07,
+      "max": 4.729408829007298e-07,
+      "n": 20000000
+    },
+    "f16_storage_rounding_abs_score_diff": {
+      "mean": 1.4715587666993178e-05,
+      "p50": 1.2404526432752139e-05,
+      "p99": 4.7941883071140104e-05,
+      "p99.9": 6.182252683965527e-05,
+      "max": 0.00011164772638941334,
+      "n": 20000000
+    },
+    "f16_rounding_std": 1.8479958858247637e-05,
+    "stored_norm_min_max": [
+      0.9997545990356013,
+      1.0002436796521859
+    ]
+  },
+  "twins": {
+    "rows_scanned": 3000000,
+    "twin_rows": 602,
+    "scan_seconds": 34.7,
+    "definition": "equal after lower-casing and collapsing whitespace; identical token ids for an uncased tokenizer",
+    "d768": {
+      "pairs_used": 602,
+      "pairs_bitwise_identical": 1.0,
+      "cosine_between_copies_min": 0.9999999999999998,
+      "abs_score_gap_between_copies": {
+        "mean": 0.0,
+        "p50": 0.0,
+        "p99": 0.0,
+        "p99.9": 0.0,
+        "max": 0.0,
+        "n": 602000
+      },
+      "share_of_gaps_over_1e-4": 0.0,
+      "share_of_gaps_over_1e-3": 0.0
+    },
+    "d256": {
+      "pairs_used": 602,
+      "pairs_bitwise_identical": 1.0,
+      "cosine_between_copies_min": 0.9999999999999998,
+      "abs_score_gap_between_copies": {
+        "mean": 0.0,
+        "p50": 0.0,
+        "p99": 0.0,
+        "p99.9": 0.0,
+        "max": 0.0,
+        "n": 602000
+      },
+      "share_of_gaps_over_1e-4": 0.0,
+      "share_of_gaps_over_1e-3": 0.0
+    }
+  }
+}
