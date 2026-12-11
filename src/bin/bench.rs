@@ -4,12 +4,21 @@
 //!
 //!   cargo run --release --bin bench -- data/dbpedia100k flat [DIMS]
 //!   cargo run --release --bin bench -- data/dbpedia100k ivf <NLIST> [DIMS] [SLACK]
+//!   cargo run --release --bin bench -- data/dbpedia100k ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]
 //!
 //! Expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
 //!
 //! - DIMS: Matryoshka-truncate base and queries to DIMS and renormalise.
 //!   Omitted, `full`, or equal to the stored dimension = no truncation.
-//! - SLACK (ivf): capacity slack, default 1.2; `inf` = unconstrained.
+//! - SLACK (ivf, ivfq): capacity slack, default 1.2; `inf` = unconstrained.
+//! - ENCODERS (ivfq): `all` (default) or a comma-separated list of the preset
+//!   names in `quant::Encoder::PRESETS`, e.g. `residual,rabitq`.
+//!
+//! **The `ivfq` arm (B2)** measures recall, not latency. On one partition it
+//! runs (1) the tier-2 ceiling test for every bit width (4, 5, 6, 8) and both
+//! variants, (2) the exact-rows reference and (3) the tier-1 encoder
+//! ablation; see `bench_ivfq`. It needs the same-dimension truth file
+//! described below.
 //!
 //! **Same work for every index.** Both arms fetch the top `K` = 50 per query,
 //! so their QPS columns are comparable; recall@10 is read off the first 10 of
@@ -41,14 +50,17 @@
 
 use onebit::io::{self, Matrix};
 use onebit::ivf::{Ivf, IvfParams, QueryStats};
+use onebit::quant::{self, Encoder};
+use onebit::search::{CodeParams, Codes, Rerank, Tier2Kind};
 use onebit::topk::Hit;
 use onebit::{flat, metrics};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]";
+const USAGE: &str = "usage: bench <data-dir> flat [DIMS]\n       bench <data-dir> ivf <NLIST> [DIMS] [SLACK]\n       bench <data-dir> ivfq <NLIST> [DIMS] [SLACK] [ENCODERS]";
 
 /// Hits fetched per query by every index.
 const K: usize = 50;
@@ -272,6 +284,351 @@ fn bench_ivf(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// B2: codes, the rerank tier and the encoder ablation
+// ---------------------------------------------------------------------------
+
+/// Probe counts swept by the `ivfq` arm.
+const NPROBES: [usize; 4] = [8, 16, 32, 64];
+/// The probe count at which every encoder is compared.
+const ABLATION_NPROBE: usize = 32;
+/// Candidate budgets k′. The scan runs once at the largest; the candidates
+/// for a smaller k′ are a prefix of that list.
+const KPRIMES: [usize; 5] = [50, 100, 200, 500, 1000];
+/// The tier-2 ceiling test reranks the exact top `CEILING_DEPTH` (PLAN §2.2)
+/// and must reach `CEILING_TARGET` recall@50.
+const CEILING_DEPTH: usize = 500;
+const CEILING_TARGET: f64 = 0.97;
+/// Queries used for the estimator diagnostics (every scanned code of each).
+const DIAG_QUERIES: usize = 100;
+
+fn ids_of(hits: &[Hit]) -> Vec<u32> {
+    hits.iter().map(|h| h.id).collect()
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    xs.iter().sum::<f64>() / xs.len() as f64
+}
+
+/// How well an estimator tracks the true score over a set of (estimate,
+/// truth) pairs.
+#[derive(Default)]
+struct EstimatorFit {
+    n: f64,
+    sum_e: f64,
+    sum_t: f64,
+    sum_ee: f64,
+    sum_tt: f64,
+    sum_et: f64,
+}
+
+impl EstimatorFit {
+    fn add(&mut self, estimate: f32, truth: f32) {
+        let (e, t) = (estimate as f64, truth as f64);
+        self.n += 1.0;
+        self.sum_e += e;
+        self.sum_t += t;
+        self.sum_ee += e * e;
+        self.sum_tt += t * t;
+        self.sum_et += e * t;
+    }
+
+    /// `(correlation, slope, rmse)`.
+    /// - correlation: Pearson, between estimate and truth (1 = perfect up to
+    ///   an affine map; what ranking inside one list depends on);
+    /// - slope: least-squares slope of estimate on truth (1 = unbiased scale;
+    ///   below 1 = the estimator shrinks differences);
+    /// - rmse: root-mean-square of `estimate − truth`, in score units.
+    fn summary(&self) -> (f64, f64, f64) {
+        let (me, mt) = (self.sum_e / self.n, self.sum_t / self.n);
+        let cov = self.sum_et / self.n - me * mt;
+        let (var_e, var_t) = (self.sum_ee / self.n - me * me, self.sum_tt / self.n - mt * mt);
+        let mse = (self.sum_ee - 2.0 * self.sum_et + self.sum_tt) / self.n;
+        (cov / (var_e * var_t).sqrt(), cov / var_t, mse.sqrt())
+    }
+}
+
+/// B2 experiments on one partition (PLAN §5 row B2). Recall only: the scan is
+/// the scalar reference estimator, so its timings say nothing about B3.
+///
+/// 1. **Tier-2 ceiling test.** Rerank the *exact* top-500 with tier 2 and
+///    measure recall@50, for every bit width and both variants (code of `x`,
+///    code of `x − anchor`). Routing and tier 1 are out of the picture, so
+///    this is the best any pipeline ending in that tier-2 code can do.
+/// 2. **Exact-rows reference.** The B1 path (exact scores inside the probed
+///    lists): the routing ceiling at each nprobe.
+/// 3. **Encoder ablation.** For each tier-1 encoder: tier-1-only recall, then
+///    recall after reranking k′ candidates with tier 2 (both variants) and
+///    with exact rows. The exact-rerank number is also the share of the true
+///    top-50 that tier 1 kept among its k′ candidates (an exact rerank finds
+///    every true neighbour that is still there), i.e. the ceiling for any
+///    rerank tier at that k′.
+///
+/// All recalls are recall@50 against the truth at the index's dimension
+/// (`gt_same`) unless a column says "full" (truth at the stored dimension).
+fn bench_ivfq(
+    base: &Matrix,
+    queries: &Matrix,
+    gt_full: &[Vec<u32>],
+    gt_same: &[Vec<u32>],
+    nlist: usize,
+    slack: f64,
+    encoders: &[(&str, &str, Encoder)],
+) -> std::io::Result<()> {
+    // Every encoder is checked against the dimension before any work is done
+    // or any result line is written: a sweep that dies halfway (RaBitQ needs
+    // a power-of-two dimension) would leave a partial table in runs.jsonl.
+    for (name, _, encoder) in encoders {
+        if let Err(why) = encoder.validate(base.dim) {
+            eprintln!("encoder '{name}' cannot run at dim {}: {why}", base.dim);
+            std::process::exit(2);
+        }
+    }
+
+    let ivf = match Ivf::build(base, &IvfParams::new(nlist, slack)) {
+        Ok(ivf) => ivf,
+        Err(e) => {
+            eprintln!("ivf build failed: {e}");
+            std::process::exit(2);
+        }
+    };
+    println!("{}", ivf.stats);
+    let sha = git_sha();
+    let nq = queries.len();
+    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    let max_kprime = *KPRIMES.last().unwrap();
+    let mut st = QueryStats::default();
+
+    // Tier 2 does not depend on the tier-1 encoder, so every (variant, bit
+    // width) is encoded once here; the ablation reuses the two 4-bit ones.
+    let t = Instant::now();
+    let variants = [(Tier2Kind::Direct, "direct"), (Tier2Kind::Residual, "residual")];
+    let tier2: Vec<(&str, u8, Codes)> = variants
+        .into_iter()
+        .flat_map(|(kind, name)| quant::TIER2_BITS.map(|bits| (kind, name, bits)))
+        .map(|(kind, name, bits)| {
+            let params = CodeParams { tier2: Some(kind), tier2_bits: bits, ..CodeParams::default() };
+            (name, bits, Codes::encode(&ivf, base, &params))
+        })
+        .collect();
+    let four_bit = |variant: &str| -> &Codes {
+        &tier2.iter().find(|(name, bits, _)| *name == variant && *bits == 4).expect("4-bit codes encoded").2
+    };
+    let (direct4, residual4) = (four_bit("direct"), four_bit("residual"));
+    println!(
+        "encoded tier 1 + tier 2 for {} tier-2 configurations in {:.2?}; hot {} B/vector",
+        tier2.len(),
+        t.elapsed(),
+        direct4.hot_bytes_per_vector()
+    );
+
+    // ---- 1. Tier-2 ceiling test --------------------------------------------
+    // Exact top-1000 per query (parallel across queries; not timed).
+    let exact: Vec<Vec<Hit>> = flat::search_batch(base, queries, max_kprime);
+    let exact_ids: Vec<Vec<u32>> = exact.iter().map(|h| ids_of(h)).collect();
+    assert!(
+        mean_recall(&exact_ids, gt_same, K) == 1.0,
+        "exact search does not reproduce the same-dimension truth: wrong truth file for this base/queries/DIMS"
+    );
+    // What truncation alone costs: exact search at this dimension, scored
+    // against the truth at the stored dimension. No approximation of ours can
+    // beat this number in a "full" column.
+    let exact_vs_full = mean_recall(&exact_ids, gt_full, K);
+    println!("\nexact {}-d search: recall@{K} vs stored-dimension truth = {exact_vs_full:.4}", base.dim);
+    append_result(&format!(
+        r#"{{"index":"exact_same_dim","n":{},"dim":{},"queries":{nq},"k":{K},"recall_at_50_same_dim":1.00000,"recall_at_50_full_dim":{exact_vs_full:.5},"git":"{sha}"}}"#,
+        base.len(), base.dim
+    ))?;
+
+    // How tight is the race at the cut? Mean score gap between ranks 50 and 51.
+    let gap_50_51 = mean(&exact.iter().map(|h| (h[K - 1].score - h[K].score) as f64).collect::<Vec<_>>());
+    let spread_1_50 = mean(&exact.iter().map(|h| (h[0].score - h[K - 1].score) as f64).collect::<Vec<_>>());
+    println!("\n== 1. tier-2 ceiling test: rerank the exact top-N with tier 2, recall@{K} vs {}-d truth ==", base.dim);
+    println!(
+        "exact scores: mean gap rank {K} -> {} = {gap_50_51:.5}; mean spread rank 1 -> {K} = {spread_1_50:.4}; target {CEILING_TARGET} at N={CEILING_DEPTH}",
+        K + 1
+    );
+    println!(
+        "{:>9} {:>5} {:>6} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10} {:>8}",
+        "tier2", "bits", "bytes", "N=100", "N=200", "N=500", "N=1000", "score_rmse", "mean_step", "verdict"
+    );
+    for (name, bits, codes) in &tier2 {
+        let depths = [100, 200, CEILING_DEPTH, 1000];
+        let mut recall = [0f64; 4];
+        let mut err_sq = 0f64;
+        for qi in 0..nq {
+            let q = queries.row(qi);
+            for (r, &depth) in recall.iter_mut().zip(&depths) {
+                let hits = codes.rerank(&ivf, q, &exact[qi][..depth], K, &Rerank::Tier2, &mut st);
+                *r += metrics::recall_at_k(&ids_of(&hits), &gt_same[qi], K) / nq as f64;
+            }
+            // Tier-2 score error over the top-500 (rerank everything, keep all).
+            let all = codes.rerank(&ivf, q, &exact[qi][..CEILING_DEPTH], CEILING_DEPTH, &Rerank::Tier2, &mut st);
+            let truth: HashMap<u32, f32> = exact[qi].iter().map(|h| (h.id, h.score)).collect();
+            err_sq += all.iter().map(|h| ((h.score - truth[&h.id]) as f64).powi(2)).sum::<f64>();
+        }
+        let rmse = (err_sq / (nq * CEILING_DEPTH) as f64).sqrt();
+        let step = mean(&(0..base.len() as u32)
+            .map(|id| quant::tier2_range(codes.tier2_record(id), *bits).1 as f64)
+            .collect::<Vec<_>>());
+        let pass = recall[2] >= CEILING_TARGET;
+        println!(
+            "{name:>9} {bits:>5} {:>6} {:>9.4} {:>9.4} {:>9.4} {:>9.4} {rmse:>10.5} {step:>10.5} {:>8}",
+            codes.tier2_bytes, recall[0], recall[1], recall[2], recall[3],
+            if pass { "PASS" } else { "FAIL" }
+        );
+        append_result(&format!(
+            concat!(
+                r#"{{"index":"tier2_ceiling","tier2":"{}","bits":{},"record_bytes":{},"n":{},"dim":{},"queries":{},"k":{},"nlist":{},"slack":{},"#,
+                r#""recall_at_50_top100":{:.5},"recall_at_50_top200":{:.5},"recall_at_50_top500":{:.5},"recall_at_50_top1000":{:.5},"#,
+                r#""score_rmse":{:.6},"mean_step":{:.6},"gap_50_51":{:.6},"target":{},"pass":{},"git":"{}"}}"#
+            ),
+            name, bits, codes.tier2_bytes, base.len(), base.dim, nq, K, nlist, slack_json,
+            recall[0], recall[1], recall[2], recall[3], rmse, step, gap_50_51, CEILING_TARGET, pass, sha
+        ))?;
+    }
+
+    // ---- 2. Exact-rows reference (B1 path) ----------------------------------
+    println!("\n== 2. exact rows inside the probed lists (B1 path): the routing ceiling ==");
+    println!("{:>6} {:>8} {:>8} {:>8} {:>10}", "nprobe", "r50same", "r10same", "r50full", "codes");
+    let mut routing_ceiling = [0f64; NPROBES.len()];
+    for (slot, &nprobe) in routing_ceiling.iter_mut().zip(&NPROBES) {
+        let mut codes_scanned = 0f64;
+        let results: Vec<Vec<u32>> = (0..nq)
+            .map(|qi| {
+                let hits = ivf.search(queries.row(qi), K, nprobe, &mut st);
+                codes_scanned += st.codes_scanned as f64 / nq as f64;
+                ids_of(&hits)
+            })
+            .collect();
+        *slot = mean_recall(&results, gt_same, K);
+        println!(
+            "{nprobe:>6} {:>8.4} {:>8.4} {:>8.4} {codes_scanned:>10.1}",
+            *slot,
+            mean_recall(&results, gt_same, 10),
+            mean_recall(&results, gt_full, K)
+        );
+    }
+
+    // ---- 3. Encoder ablation -------------------------------------------------
+    println!(
+        "\n== 3. tier-1 encoders: recall@{K} vs {}-d truth (\"full\" = vs stored-dimension truth); tier 2 here is 4-bit ==",
+        base.dim
+    );
+    // One summary row per encoder at ABLATION_NPROBE, printed at the end.
+    let mut summary: Vec<String> = Vec::new();
+    for &(name, label, encoder) in encoders {
+        // Tier-1 only: the rerank tiers come from `tier2` above.
+        let codes = Codes::encode(&ivf, base, &CodeParams { encoder, tier2: None, ..CodeParams::default() });
+        // The default encoder gets the nprobe sweep, the others one point.
+        let nprobes: &[usize] = if encoder == Encoder::DEFAULT { &NPROBES } else { &[ABLATION_NPROBE] };
+
+        for &nprobe in nprobes {
+            // Per k′: recall@K after each kind of rerank.
+            let mut after_direct = [0f64; KPRIMES.len()];
+            let mut after_residual = [0f64; KPRIMES.len()];
+            let mut after_exact = [0f64; KPRIMES.len()];
+            let mut direct_full = [0f64; KPRIMES.len()];
+            let (mut tier1_only, mut tier1_only_10) = (0f64, 0f64);
+            let (mut scan_ns, mut rerank_ns) = (0f64, 0f64);
+            let mut fit = EstimatorFit::default();
+
+            for qi in 0..nq {
+                let (q, truth) = (queries.row(qi), &gt_same[qi]);
+                // One scan at the largest k′; smaller budgets are prefixes.
+                let candidates = codes.scan(&ivf, q, nprobe, max_kprime, &mut st);
+                scan_ns += st.scan_ns as f64 / nq as f64;
+                let tier1_ids = ids_of(&candidates[..K.min(candidates.len())]);
+                tier1_only += metrics::recall_at_k(&tier1_ids, truth, K) / nq as f64;
+                tier1_only_10 += metrics::recall_at_k(&tier1_ids, truth, 10) / nq as f64;
+
+                for (i, &kprime) in KPRIMES.iter().enumerate() {
+                    let prefix = &candidates[..kprime.min(candidates.len())];
+                    let hits = direct4.rerank(&ivf, q, prefix, K, &Rerank::Tier2, &mut st);
+                    if kprime == CEILING_DEPTH {
+                        rerank_ns += st.rerank_ns as f64 / nq as f64;
+                    }
+                    let ids = ids_of(&hits);
+                    after_direct[i] += metrics::recall_at_k(&ids, truth, K) / nq as f64;
+                    direct_full[i] += metrics::recall_at_k(&ids, &gt_full[qi], K) / nq as f64;
+                    let hits = residual4.rerank(&ivf, q, prefix, K, &Rerank::Tier2, &mut st);
+                    after_residual[i] += metrics::recall_at_k(&ids_of(&hits), truth, K) / nq as f64;
+                    let hits = codes.rerank(&ivf, q, prefix, K, &Rerank::Exact(base), &mut st);
+                    after_exact[i] += metrics::recall_at_k(&ids_of(&hits), truth, K) / nq as f64;
+                }
+
+                // Estimator diagnostics: every scanned code of the first few
+                // queries, estimate against the true inner product.
+                if nprobe == ABLATION_NPROBE && qi < DIAG_QUERIES {
+                    for hit in codes.scan(&ivf, q, nprobe, base.len(), &mut st) {
+                        fit.add(hit.score, flat::dot(base.row(hit.id as usize), q));
+                    }
+                }
+            }
+
+            println!("\n{label}  [{name}]  nprobe={nprobe}");
+            println!(
+                "  tier-1 only (no rerank): recall@{K}={tier1_only:.4} recall@10={tier1_only_10:.4}   \
+                 mean scan {:.0} us, tier-2 rerank of {CEILING_DEPTH} {:.0} us (scalar, provisional)",
+                scan_ns / 1e3,
+                rerank_ns / 1e3
+            );
+            let row = |title: &str, v: &[f64]| {
+                let cells: Vec<String> = v.iter().map(|x| format!("{x:>7.4}")).collect();
+                println!("  {title:<28} {}", cells.join(" "));
+            };
+            let header: Vec<String> = KPRIMES.iter().map(|k| format!("{k:>7}")).collect();
+            println!("  {:<28} {}", "k'", header.join(" "));
+            row("after tier-2 (direct)", &after_direct);
+            row("after tier-2 (residual)", &after_residual);
+            row("after exact rerank", &after_exact);
+            row("after tier-2 (direct), full", &direct_full);
+
+            let fit_json = if nprobe == ABLATION_NPROBE {
+                let (corr, slope, rmse) = fit.summary();
+                println!("  estimate vs true score over scanned codes: corr={corr:.4} slope={slope:.3} rmse={rmse:.4}");
+                let at = |k: usize| KPRIMES.iter().position(|&x| x == k).expect("k' in sweep");
+                summary.push(format!(
+                    "{label:<38} {tier1_only:>7.4} {:>7.4} {:>7.4} {:>8.4} {:>8.4} {:>7.4} {:>7.4} {corr:>6.3} {slope:>6.3} {rmse:>7.4}",
+                    after_direct[at(200)], after_direct[at(500)],
+                    after_residual[at(200)], after_residual[at(500)],
+                    after_exact[at(200)], after_exact[at(500)],
+                ));
+                format!(r#""est_corr":{corr:.5},"est_slope":{slope:.5},"est_rmse":{rmse:.6},"#)
+            } else {
+                String::new()
+            };
+            for (i, &kprime) in KPRIMES.iter().enumerate() {
+                append_result(&format!(
+                    concat!(
+                        r#"{{"index":"ivfq","encoder":"{}","n":{},"dim":{},"queries":{},"k":{},"nlist":{},"slack":{},"nprobe":{},"kprime":{},"#,
+                        r#""recall_at_50_tier1_only":{:.5},"recall_at_50_tier2_direct":{:.5},"#,
+                        r#""recall_at_50_tier2_residual":{:.5},"recall_at_50_exact_rerank":{:.5},"recall_at_50_tier2_direct_full_dim":{:.5},"#,
+                        r#"{}"scan_ns_mean":{:.0},"git":"{}"}}"#
+                    ),
+                    name, base.len(), base.dim, nq, K, nlist, slack_json, nprobe, kprime,
+                    tier1_only, after_direct[i], after_residual[i], after_exact[i], direct_full[i],
+                    fit_json, scan_ns, sha
+                ))?;
+            }
+        }
+    }
+
+    let at = NPROBES.iter().position(|&p| p == ABLATION_NPROBE).expect("ablation nprobe in sweep");
+    println!(
+        "\n== ablation summary at nprobe={ABLATION_NPROBE}, recall@{K} vs {}-d truth (exact rows in lists: {:.4}) ==",
+        base.dim, routing_ceiling[at]
+    );
+    println!(
+        "{:<38} {:>7} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>6} {:>6} {:>7}",
+        "encoder", "t1only", "t2@200", "t2@500", "t2r@200", "t2r@500", "ex@200", "ex@500", "corr", "slope", "rmse"
+    );
+    for line in &summary {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -291,7 +648,7 @@ fn main() -> std::io::Result<()> {
             let (base, queries) = maybe_truncate(args.get(3), base, queries);
             bench_flat(&base, &queries, &gt)
         }
-        "ivf" => {
+        arm @ ("ivf" | "ivfq") => {
             let Some(nlist) = args.get(3).and_then(|s| s.parse::<usize>().ok()) else {
                 eprintln!("{USAGE}");
                 std::process::exit(2);
@@ -322,10 +679,32 @@ fn main() -> std::io::Result<()> {
                     }
                 }
             };
-            bench_ivf(&base, &queries, &gt, gt_same.as_deref(), nlist, slack)
+            if arm == "ivf" {
+                return bench_ivf(&base, &queries, &gt, gt_same.as_deref(), nlist, slack);
+            }
+
+            // ivfq: every number it reports is against the same-dimension truth.
+            let Some(gt_same) = gt_same else {
+                eprintln!("ivfq needs the same-dimension truth file (see the header of bench.rs)");
+                std::process::exit(2);
+            };
+            let encoders: Vec<(&str, &str, Encoder)> = match args.get(6).map(String::as_str) {
+                None | Some("all") => Encoder::PRESETS.to_vec(),
+                Some(list) => list
+                    .split(',')
+                    .map(|name| {
+                        *Encoder::PRESETS.iter().find(|(n, _, _)| *n == name).unwrap_or_else(|| {
+                            let known: Vec<&str> = Encoder::PRESETS.iter().map(|p| p.0).collect();
+                            eprintln!("unknown encoder '{name}' (known: {})", known.join(", "));
+                            std::process::exit(2);
+                        })
+                    })
+                    .collect(),
+            };
+            bench_ivfq(&base, &queries, &gt, &gt_same, nlist, slack, &encoders)
         }
         other => {
-            eprintln!("unknown index '{other}' (implemented: flat, ivf)\n{USAGE}");
+            eprintln!("unknown index '{other}' (implemented: flat, ivf, ivfq)\n{USAGE}");
             std::process::exit(2);
         }
     }

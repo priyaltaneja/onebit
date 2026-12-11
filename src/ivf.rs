@@ -2,8 +2,16 @@
 //!
 //! **Idea.** Split the N vectors into `nlist` lists, each owned by a unit
 //! "centroid". A query scores every centroid, picks the `nprobe` best lists
-//! and scans only those. Scoring inside a list is exact f32 here; B2 swaps in
-//! 32-byte codes.
+//! and scans only those. [`Ivf::search`] scores inside a list with exact f32
+//! rows; the 32-byte-code path (B2) lives in [`crate::search`] and reuses this
+//! partition.
+//!
+//! **Input.** The build reads vectors through the [`Rows`] trait, one row at
+//! a time into a per-thread buffer. It works the same on an in-memory f32
+//! [`Matrix`] and on a memory-mapped f16 file ([`crate::io::F16Matrix`]), and
+//! never needs the whole collection as f32 in RAM. The only full-precision
+//! copy the index can hold is the optional list-ordered one
+//! ([`IvfParams::store_rows`]).
 //!
 //! **Why "balanced".** A query's cost is the number of vectors in the lists it
 //! probes, so the *largest* list sets the latency tail. Plain k-means on text
@@ -19,7 +27,8 @@
 //! 4. [`group_by_list`]         counting sort of ids into CSR lists.
 //! 5. [`list_means`]            per-list mean of the members (parallel).
 //! 6. [`train_centroids`]       balanced spherical k-means = loop over 2–5.
-//! 7. [`Ivf::build`]            train, assign all N, pack rows in list order.
+//! 7. [`Ivf::build`]            train, assign all N, pack (ids, anchors, and
+//!    optionally rows and codes) in list order.
 //!
 //! **Determinism.** For a fixed seed the index is byte-identical whatever the
 //! thread count. Every parallel step is a pure per-item map (each output slot
@@ -32,7 +41,8 @@
 //! to the same f32 rows and [`TopK`] breaks ties by id, not by arrival order.
 
 use crate::flat::dot;
-use crate::io::Matrix;
+use crate::io::{Matrix, Rows};
+use crate::search::{CodeParams, Codes};
 use crate::topk::{Hit, TopK};
 use rayon::prelude::*;
 use std::fmt;
@@ -125,12 +135,38 @@ pub struct IvfParams {
     pub iters: usize,
     /// Seed for sampling, initialisation and split perturbations.
     pub seed: u64,
+    /// Keep a full-precision (f32) copy of every row, in list order.
+    ///
+    /// Needed by [`Ivf::search`] (exact scoring inside lists: the B1 baseline
+    /// and the reference the tests compare against). The coded path does not
+    /// use it. At 8.8M × 256 it is 9 GB, so large builds turn it off.
+    ///
+    /// The copy is f32, not f16: with f32 rows `nprobe = nlist` is
+    /// bit-identical to exact search on the input, which is the strongest
+    /// test the index has. An f16 copy would halve the memory but turn that
+    /// equality into an approximation. A build that cannot afford 4 bytes per
+    /// value should not store rows at all, and re-rank from the mmap'd f16
+    /// file by id instead ([`crate::search::Rerank::Exact`]).
+    pub store_rows: bool,
+    /// Also compute tier-1 codes and tier-2 records at build time (B2).
+    /// `None` builds the partition only.
+    pub codes: Option<CodeParams>,
 }
 
 impl IvfParams {
     /// PLAN §2.3 defaults: 64 training rows per list (max 1M), 10 iterations.
+    /// Rows are stored and no codes are computed, i.e. the B1 index.
     pub fn new(nlist: usize, slack: f64) -> Self {
-        Self { nlist, slack, train_sample_per_list: 64, max_train: 1_000_000, iters: 10, seed: 0 }
+        Self {
+            nlist,
+            slack,
+            train_sample_per_list: 64,
+            max_train: 1_000_000,
+            iters: 10,
+            seed: 0,
+            store_rows: true,
+            codes: None,
+        }
     }
 }
 
@@ -221,32 +257,40 @@ struct TopCentroids {
 /// whole build, so it is the part that runs in parallel. Each point writes
 /// only its own `m` output slots and reads only shared immutable data, so the
 /// result does not depend on the thread count.
-fn top_centroids(points: &Matrix, centroids: &Matrix) -> TopCentroids {
-    let n = points.len();
+///
+/// `for_each_init` gives every worker thread one row buffer, created once:
+/// rows are read into it through [`Rows::row_into`], so nothing is allocated
+/// per point.
+fn top_centroids<R: Rows + ?Sized>(points: &R, centroids: &Matrix) -> TopCentroids {
+    let (n, dim) = (points.len(), points.dim());
     let nlist = centroids.len();
     let m = TOP_M.min(nlist);
     let mut idx = vec![0u32; n * m];
     let mut score = vec![f32::NEG_INFINITY; n * m];
 
-    idx.par_chunks_mut(m).zip(score.par_chunks_mut(m)).enumerate().for_each(|(i, (best_idx, best_score))| {
-        let x = points.row(i);
-        for c in 0..nlist {
-            let s = dot(centroids.row(c), x);
-            // Insertion into a tiny sorted array. The comparison is strict and
-            // centroids are visited in increasing index, so an equal score
-            // never overtakes an earlier (lower-index) centroid.
-            if s > best_score[m - 1] {
-                let mut r = m - 1;
-                while r > 0 && s > best_score[r - 1] {
-                    best_score[r] = best_score[r - 1];
-                    best_idx[r] = best_idx[r - 1];
-                    r -= 1;
+    let per_point = idx.par_chunks_mut(m).zip(score.par_chunks_mut(m)).enumerate();
+    per_point.for_each_init(
+        || vec![0f32; dim],
+        |x, (i, (best_idx, best_score))| {
+            points.row_into(i, x);
+            for c in 0..nlist {
+                let s = dot(centroids.row(c), x);
+                // Insertion into a tiny sorted array. The comparison is strict and
+                // centroids are visited in increasing index, so an equal score
+                // never overtakes an earlier (lower-index) centroid.
+                if s > best_score[m - 1] {
+                    let mut r = m - 1;
+                    while r > 0 && s > best_score[r - 1] {
+                        best_score[r] = best_score[r - 1];
+                        best_idx[r] = best_idx[r - 1];
+                        r -= 1;
+                    }
+                    best_score[r] = s;
+                    best_idx[r] = c as u32;
                 }
-                best_score[r] = s;
-                best_idx[r] = c as u32;
             }
-        }
-    });
+        },
+    );
     TopCentroids { m, idx, score }
 }
 
@@ -290,7 +334,12 @@ struct Assignment {
 /// Serial on purpose: each decision depends on the list sizes left by all
 /// earlier decisions. It is `O(n log n)` for the sort plus `O(n · m)` for the
 /// loop, which is negligible next to [`top_centroids`].
-fn assign_with_capacity(points: &Matrix, centroids: &Matrix, top: &TopCentroids, cap: usize) -> Assignment {
+fn assign_with_capacity<R: Rows + ?Sized>(
+    points: &R,
+    centroids: &Matrix,
+    top: &TopCentroids,
+    cap: usize,
+) -> Assignment {
     let n = points.len();
     let nlist = centroids.len();
     let m = top.m;
@@ -320,6 +369,9 @@ fn assign_with_capacity(points: &Matrix, centroids: &Matrix, top: &TopCentroids,
 
     let mut list = vec![0u32; n];
     let (mut not_top1, mut beyond_top_m, mut score_sum) = (0usize, 0usize, 0f64);
+    // Row buffer for the fallback path, the only place this loop needs the
+    // vector itself rather than its precomputed top-m scores.
+    let mut x = vec![0f32; points.dim()];
 
     for &i in &order {
         let i = i as usize;
@@ -338,10 +390,10 @@ fn assign_with_capacity(points: &Matrix, centroids: &Matrix, top: &TopCentroids,
                 // placed yet.
                 not_top1 += 1;
                 beyond_top_m += 1;
-                let x = points.row(i);
+                points.row_into(i, &mut x);
                 let mut best = (f32::NEG_INFINITY, u32::MAX);
                 for &c in &open {
-                    let s = dot(centroids.row(c as usize), x);
+                    let s = dot(centroids.row(c as usize), &x);
                     if s > best.0 || (s == best.0 && c < best.1) {
                         best = (s, c);
                     }
@@ -402,20 +454,22 @@ fn group_by_list(assign: &[u32], nlist: usize) -> (Vec<usize>, Vec<u32>) {
 /// Parallel over lists. Each list's sum runs over its members in stored (id)
 /// order with f64 accumulators, so the result is independent of the thread
 /// count and accurate to well below f32 precision.
-fn list_means(points: &Matrix, offsets: &[usize], ids: &[u32]) -> Matrix {
-    let dim = points.dim;
+fn list_means<R: Rows + ?Sized>(points: &R, offsets: &[usize], ids: &[u32]) -> Matrix {
+    let dim = points.dim();
     let nlist = offsets.len() - 1;
     let mut means = vec![0f32; nlist * dim];
     means.par_chunks_mut(dim).enumerate().for_each_init(
-        || vec![0f64; dim], // one scratch accumulator per worker thread
-        |acc, (c, mean)| {
+        // Per worker thread: one f64 accumulator and one row buffer.
+        || (vec![0f64; dim], vec![0f32; dim]),
+        |(acc, row), (c, mean)| {
             let members = &ids[offsets[c]..offsets[c + 1]];
             if members.is_empty() {
                 return; // row stays zero
             }
             acc.fill(0.0);
             for &id in members {
-                for (a, &x) in acc.iter_mut().zip(points.row(id as usize)) {
+                points.row_into(id as usize, row);
+                for (a, &x) in acc.iter_mut().zip(row.iter()) {
                     *a += x as f64;
                 }
             }
@@ -444,8 +498,8 @@ fn list_means(points: &Matrix, offsets: &[usize], ids: &[u32]) -> Matrix {
 ///
 /// Returns the centroids and the objective (mean cosine between a sample
 /// point and the centroid of its list) measured at each iteration.
-fn train_centroids(base: &Matrix, p: &IvfParams) -> (Matrix, Vec<f32>) {
-    let (n, dim, nlist) = (base.len(), base.dim, p.nlist);
+fn train_centroids<R: Rows + ?Sized>(base: &R, p: &IvfParams) -> (Matrix, Vec<f32>) {
+    let (n, dim, nlist) = (base.len(), base.dim(), p.nlist);
     let mut rng = SplitMix64::new(p.seed);
 
     // --- Sample S distinct rows: a partial Fisher–Yates shuffle. After step
@@ -457,12 +511,12 @@ fn train_centroids(base: &Matrix, p: &IvfParams) -> (Matrix, Vec<f32>) {
         let j = i + rng.below(n - i);
         perm.swap(i, j);
     }
-    // Copy the sample into one contiguous matrix: every iteration scans it
-    // fully, so sequential memory beats chasing ids through `base`.
-    let mut data = Vec::with_capacity(s * dim);
-    for &id in &perm[..s] {
-        data.extend_from_slice(base.row(id as usize));
-    }
+    // Copy the sample into one contiguous f32 matrix: every iteration scans
+    // it fully, so sequential memory beats chasing ids through `base` (and,
+    // for an f16 source, the conversion is paid once instead of per
+    // iteration). At most `max_train` rows: 1 GB at the default 1M × 256.
+    let mut data = vec![0f32; s * dim];
+    data.par_chunks_mut(dim).zip(perm[..s].par_iter()).for_each(|(dst, &id)| base.row_into(id as usize, dst));
     let sample = Matrix::new(dim, data);
 
     // --- Init: the first `nlist` sample rows. They are distinct *rows* (the
@@ -584,8 +638,10 @@ pub struct BuildStats {
     pub score_time: Duration,
     /// Final pass: regret sort + greedy assignment (serial).
     pub assign_time: Duration,
-    /// CSR grouping, row copy, anchors.
+    /// CSR grouping, anchors, and the row copy if rows are stored.
     pub pack_time: Duration,
+    /// Tier-1 and tier-2 encoding (zero when no codes were requested).
+    pub encode_time: Duration,
 }
 
 impl fmt::Display for BuildStats {
@@ -603,15 +659,16 @@ impl fmt::Display for BuildStats {
         )?;
         write!(
             f,
-            "  time: train={:.2?} score={:.2?} assign={:.2?} pack={:.2?}",
-            self.train_time, self.score_time, self.assign_time, self.pack_time
+            "  time: train={:.2?} score={:.2?} assign={:.2?} pack={:.2?} encode={:.2?}",
+            self.train_time, self.score_time, self.assign_time, self.pack_time, self.encode_time
         )
     }
 }
 
 /// Per-query stats record (PLAN §2.5 item 7). The caller owns it and passes
-/// it in, so recording never allocates; [`Ivf::search`] overwrites every
-/// field. B3/B4 add `k′`, tier-2 reads and rerank time.
+/// it in, so recording never allocates. Both search paths overwrite every
+/// field; the exact path ([`Ivf::search`]) has no candidate stage, so it
+/// leaves `kprime`, `tier2_reads` and `rerank_ns` at zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct QueryStats {
     /// Lists scanned (= `nprobe` after clamping).
@@ -620,17 +677,26 @@ pub struct QueryStats {
     pub codes_scanned: u32,
     /// Size of the largest list this query probed.
     pub largest_list: u32,
+    /// Candidates the tier-1 scan handed to the rerank stage: `k′`, or fewer
+    /// when the probed lists hold fewer than `k′` vectors.
+    pub kprime: u32,
+    /// Tier-2 records read by the rerank (0 for the other rerank modes).
+    pub tier2_reads: u32,
     /// Time to score all centroids and select the lists to probe.
     pub centroid_ns: u64,
-    /// Time to scan the probed lists.
+    /// Time to scan the probed lists. On the coded path this includes the
+    /// per-query preparation and the `⟨q, anchor⟩` dot of each probed list.
     pub scan_ns: u64,
+    /// Time to re-rank the candidates.
+    pub rerank_ns: u64,
 }
 
 /// The index, in CSR layout: list c owns positions
-/// `offsets[c]..offsets[c+1]` of `ids` and of the rows of `vecs`.
+/// `offsets[c]..offsets[c+1]` of `ids`, of the rows of `vecs` (if stored) and
+/// of the tier-1 codes (if computed).
 ///
 /// One probe is therefore one sequential scan over contiguous memory, with no
-/// pointer chasing back into the original (id-ordered) matrix.
+/// pointer chasing back into the original (id-ordered) data.
 pub struct Ivf {
     pub dim: usize,
     pub nlist: usize,
@@ -638,16 +704,15 @@ pub struct Ivf {
     pub offsets: Vec<usize>,
     /// Original ids in list order (increasing id inside each list).
     pub ids: Vec<u32>,
-    /// The f32 rows, copied into list order. `vecs.row(j)` belongs to `ids[j]`.
-    ///
-    /// B2: tier-1 codes are added *next to* this, not instead of it, as
-    /// `tier1: Vec<u8>` in 32-code transposed blocks (PLAN §2.3 item 6). Each
-    /// list is padded up to a multiple of 32 codes, so the code array needs
-    /// its own `block_offsets[nlist + 1]`, and a padded copy of `ids` whose
-    /// padding slots hold `u32::MAX` (their score is forced to −∞). The f32
-    /// rows here stay unpadded and keep serving as the exact reference that
-    /// the `nprobe = nlist` test compares against.
-    pub vecs: Matrix,
+    /// The inverse map: `list_of[id]` = the list that holds vector `id`.
+    /// Indexed by id, so it is "warm" data like tier 2: read only for the few
+    /// hundred rerank candidates (the residual tier-2 variant needs each
+    /// candidate's anchor), never during the scan.
+    pub list_of: Vec<u32>,
+    /// The f32 rows copied into list order: `vecs.row(j)` belongs to
+    /// `ids[j]`. `None` when built with `store_rows = false`; see
+    /// [`IvfParams::store_rows`] for why it is optional and why it is f32.
+    pub vecs: Option<Matrix>,
     /// Unit centroids (`nlist × dim`) from k-means: used for routing, both at
     /// build time (assignment) and at query time (list selection).
     pub centroids: Matrix,
@@ -658,15 +723,43 @@ pub struct Ivf {
     /// the final pass leaves a trained centroid without members) gets its
     /// centroid as anchor.
     pub anchors: Matrix,
+    /// Tier-1 codes and tier-2 records, when built with
+    /// [`IvfParams::codes`]. They can also be computed afterwards with
+    /// [`Codes::encode`], which is how the bench puts several encoders on one
+    /// partition.
+    pub codes: Option<Codes>,
+    /// A 64-bit hash of the partition (`nlist`, `offsets`, `ids`), computed
+    /// once at build time. [`Codes`] remembers the fingerprint of the index
+    /// it was encoded for and checks it on every query, so codes can never
+    /// be silently used with a different partition (where every position `j`
+    /// would mean another vector).
+    pub fingerprint: u64,
     pub stats: BuildStats,
+}
+
+/// FNV-1a over the partition's layout, one 64-bit word at a time: xor the
+/// word in, multiply by the FNV prime. Not cryptographic; it only has to make
+/// an accidental match between two different partitions implausible.
+fn partition_fingerprint(nlist: usize, offsets: &[usize], ids: &[u32]) -> u64 {
+    const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+    let words = std::iter::once(nlist as u64)
+        .chain(offsets.iter().map(|&o| o as u64))
+        .chain(ids.iter().map(|&id| id as u64));
+    words.fold(FNV_OFFSET, |hash, word| (hash ^ word).wrapping_mul(FNV_PRIME))
 }
 
 impl Ivf {
     /// Build the index. `base` rows are expected to be unit vectors (cosine =
     /// inner product). The search result is exact for any input, but the
     /// clustering quality assumes it.
-    pub fn build(base: &Matrix, p: &IvfParams) -> Result<Self, IvfError> {
-        let (n, dim, nlist) = (base.len(), base.dim, p.nlist);
+    ///
+    /// `base` is any [`Rows`] source. Peak memory beyond the source itself:
+    /// the training sample (≤ `max_train` f32 rows), `n × 8` (index, score)
+    /// pairs for the assignment (64 bytes per vector), and whatever
+    /// `store_rows` / `codes` ask the index to keep.
+    pub fn build<R: Rows + ?Sized>(base: &R, p: &IvfParams) -> Result<Self, IvfError> {
+        let (n, dim, nlist) = (base.len(), base.dim(), p.nlist);
         if nlist == 0 {
             return Err(IvfError::ZeroLists);
         }
@@ -681,8 +774,19 @@ impl Ivf {
             return Err(IvfError::TooManyVectors(n));
         }
         // One pass over the data, before any expensive work. `position_first`
-        // returns the lowest offending row whatever the thread count.
-        if let Some(row) = base.data.par_chunks(dim).position_first(|r| r.iter().any(|x| !x.is_finite())) {
+        // returns the lowest offending row whatever the thread count. (An f16
+        // file can hold NaN and infinity just like f32.)
+        let bad_row = (0..n)
+            .into_par_iter()
+            .map_init(
+                || vec![0f32; dim],
+                |row, i| {
+                    base.row_into(i, row);
+                    row.iter().any(|x| !x.is_finite())
+                },
+            )
+            .position_first(|non_finite| non_finite);
+        if let Some(row) = bad_row {
             return Err(IvfError::NonFiniteRow { row });
         }
 
@@ -701,15 +805,15 @@ impl Ivf {
         let a = assign_with_capacity(base, &centroids, &top, capacity);
         let assign_time = t.elapsed();
 
-        // Phase 3: pack. Group ids by list, copy rows into list order, and
-        // compute the anchors from the final membership.
+        // Phase 3: pack. Group ids by list, compute the anchors from the final
+        // membership and, if asked to, copy the rows into list order.
         let t = Instant::now();
         let (offsets, ids) = group_by_list(&a.list, nlist);
-        let mut data = vec![0f32; n * dim];
-        data.par_chunks_mut(dim).zip(ids.par_iter()).for_each(|(dst, &id)| {
-            dst.copy_from_slice(base.row(id as usize));
+        let vecs = p.store_rows.then(|| {
+            let mut data = vec![0f32; n * dim];
+            data.par_chunks_mut(dim).zip(ids.par_iter()).for_each(|(dst, &id)| base.row_into(id as usize, dst));
+            Matrix::new(dim, data)
         });
-        let vecs = Matrix::new(dim, data);
         let mut anchors = list_means(base, &offsets, &ids);
         for c in 0..nlist {
             if offsets[c] == offsets[c + 1] {
@@ -738,8 +842,21 @@ impl Ivf {
             score_time,
             assign_time,
             pack_time,
+            encode_time: Duration::ZERO,
         };
-        Ok(Self { dim, nlist, offsets, ids, vecs, centroids, anchors, stats })
+        let fingerprint = partition_fingerprint(nlist, &offsets, &ids);
+        let mut ivf =
+            Self { dim, nlist, offsets, ids, list_of: a.list, vecs, centroids, anchors, codes: None, fingerprint, stats };
+
+        // Phase 4 (optional): tier-1 codes and tier-2 records. Encoding needs
+        // only the finished partition (ids, list_of, anchors), so it is a
+        // separate step over a complete `Ivf`.
+        if let Some(code_params) = &p.codes {
+            let t = Instant::now();
+            ivf.codes = Some(Codes::encode(&ivf, base, code_params));
+            ivf.stats.encode_time = t.elapsed();
+        }
+        Ok(ivf)
     }
 
     /// Number of vectors in list `c`.
@@ -747,23 +864,15 @@ impl Ivf {
         self.offsets[c + 1] - self.offsets[c]
     }
 
-    /// Top-k by inner product among the `nprobe` lists whose centroids score
-    /// highest for `q`. `nprobe` is clamped to `1..=nlist`.
+    /// Stage 1 of every search path: score all centroids and return the best
+    /// `nprobe` lists as `(centroid score, list)`, best first. `nprobe` is
+    /// clamped to `1..=nlist`.
     ///
-    /// Hits come back best first, ties by lower id. With `nprobe = nlist` the
-    /// result is bit-identical to `flat::search` on the original matrix.
-    ///
-    /// Timing costs three `Instant::now()` calls per query (tens of
-    /// nanoseconds each), which is noise next to the scan, so it is always on.
-    ///
-    /// Allocation: `scored` and the `TopK` heap are allocated per call. PLAN
-    /// §2.5's zero-allocation rule arrives with the per-worker `Scratch` in B4.
-    pub fn search(&self, q: &[f32], k: usize, nprobe: usize, stats: &mut QueryStats) -> Vec<Hit> {
+    /// Allocates the score vector; PLAN §2.5's zero-allocation rule arrives
+    /// with the per-worker `Scratch` in B4.
+    pub fn route(&self, q: &[f32], nprobe: usize) -> Vec<(f32, u32)> {
         assert_eq!(q.len(), self.dim, "query dimension mismatch");
         let nprobe = nprobe.clamp(1, self.nlist);
-
-        // --- Stage 1: route. Score every centroid, keep the best `nprobe`.
-        let t0 = Instant::now();
         let mut scored: Vec<(f32, u32)> =
             (0..self.nlist).map(|c| (dot(self.centroids.row(c), q), c as u32)).collect();
         // Score descending, ties by lower list index: a strict total order, so
@@ -778,18 +887,42 @@ impl Ivf {
         }
         // Scan the most promising list first. The result does not depend on
         // scan order (TopK breaks ties by id); best-first fills the heap with
-        // strong candidates early, which B2's threshold pruning will rely on.
+        // strong candidates early, which threshold pruning (B3) relies on.
         scored.sort_unstable_by(best_first);
+        scored
+    }
+
+    /// The stored f32 rows, or a clear panic if the index was built without.
+    pub fn stored_rows(&self) -> &Matrix {
+        self.vecs.as_ref().expect("this index was built with store_rows = false: exact in-list search needs the rows")
+    }
+
+    /// Top-k by inner product among the `nprobe` lists whose centroids score
+    /// highest for `q`, scoring with the stored f32 rows (exact inside the
+    /// probed lists). `nprobe` is clamped to `1..=nlist`. Panics if the index
+    /// was built with `store_rows = false`.
+    ///
+    /// Hits come back best first, ties by lower id. With `nprobe = nlist` the
+    /// result is bit-identical to `flat::search` on the original matrix.
+    ///
+    /// Timing costs three `Instant::now()` calls per query (tens of
+    /// nanoseconds each), which is noise next to the scan, so it is always on.
+    pub fn search(&self, q: &[f32], k: usize, nprobe: usize, stats: &mut QueryStats) -> Vec<Hit> {
+        let vecs = self.stored_rows();
+
+        // --- Stage 1: route. Score every centroid, keep the best `nprobe`.
+        let t0 = Instant::now();
+        let probes = self.route(q, nprobe);
         let t1 = Instant::now();
 
         // --- Stage 2: scan the probed lists with exact f32 scores.
         let mut top = TopK::new(k);
         let (mut scanned, mut largest) = (0usize, 0usize);
-        for &(_, c) in &scored {
+        for &(_, c) in &probes {
             let (start, end) = (self.offsets[c as usize], self.offsets[c as usize + 1]);
             for j in start..end {
                 // Same argument order as flat::search, so the bits match.
-                top.push(dot(self.vecs.row(j), q), self.ids[j]);
+                top.push(dot(vecs.row(j), q), self.ids[j]);
             }
             scanned += end - start;
             largest = largest.max(end - start);
@@ -798,11 +931,12 @@ impl Ivf {
         let t2 = Instant::now();
 
         *stats = QueryStats {
-            lists_probed: nprobe as u32,
+            lists_probed: probes.len() as u32,
             codes_scanned: scanned as u32,
             largest_list: largest as u32,
             centroid_ns: (t1 - t0).as_nanos() as u64,
             scan_ns: (t2 - t1).as_nanos() as u64,
+            ..QueryStats::default()
         };
         hits
     }
@@ -939,9 +1073,15 @@ mod tests {
                 sorted.sort_unstable();
                 assert!(sorted.iter().enumerate().all(|(i, &id)| id == i as u32));
                 // Rows travelled with their ids.
-                assert_eq!(ivf.vecs.len(), 3000);
+                assert_eq!(ivf.stored_rows().len(), 3000);
                 for (j, &id) in ivf.ids.iter().enumerate() {
-                    assert_eq!(ivf.vecs.row(j), base.row(id as usize));
+                    assert_eq!(ivf.stored_rows().row(j), base.row(id as usize));
+                }
+                // The id -> list map is the inverse of the CSR layout.
+                for c in 0..16 {
+                    for j in ivf.offsets[c]..ivf.offsets[c + 1] {
+                        assert_eq!(ivf.list_of[ivf.ids[j] as usize], c as u32);
+                    }
                 }
                 // Stats agree with the layout.
                 let sizes: Vec<usize> = (0..16).map(|c| ivf.list_len(c)).collect();
@@ -1008,7 +1148,7 @@ mod tests {
         for c in 0..16 {
             for j in ivf.offsets[c]..ivf.offsets[c + 1] {
                 // Independent argmax: best score, ties to the lower index.
-                let x = ivf.vecs.row(j);
+                let x = ivf.stored_rows().row(j);
                 let mut best = (f32::NEG_INFINITY, usize::MAX);
                 for cc in 0..16 {
                     let s = dot(ivf.centroids.row(cc), x);
@@ -1240,5 +1380,68 @@ mod tests {
         // With more iterations the earlier ones do split: some centroid moves.
         let ivf = Ivf::build(&base, &params(4, f64::INFINITY, 1)).unwrap();
         assert!((0..4).any(|c| far(&ivf, c)));
+    }
+
+    /// A `Rows` source that is not a `Matrix`: it rounds every value through
+    /// f16 on the way out, exactly as the mmap'd embedding files do.
+    struct ViaF16<'a>(&'a Matrix);
+
+    impl Rows for ViaF16<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn dim(&self) -> usize {
+            self.0.dim
+        }
+        fn row_into(&self, i: usize, out: &mut [f32]) {
+            for (o, &x) in out.iter_mut().zip(self.0.row(i)) {
+                *o = half::f16::from_f32(x).to_f32();
+            }
+        }
+    }
+
+    #[test]
+    fn build_reads_any_rows_source() {
+        // Building through the trait from an f16-valued source must give the
+        // same index, bit for bit, as building from the f32 matrix that holds
+        // those same f16-rounded values.
+        let base = skewed_clusters(3000, 32, 12, 21);
+        let rounded = Matrix::new(32, base.data.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect());
+        let from_matrix = Ivf::build(&rounded, &params(16, 1.2, 4)).unwrap();
+        let from_rows = Ivf::build(&ViaF16(&base), &params(16, 1.2, 4)).unwrap();
+        assert_eq!(from_matrix.ids, from_rows.ids);
+        assert_eq!(from_matrix.offsets, from_rows.offsets);
+        assert_eq!(from_matrix.list_of, from_rows.list_of);
+        assert_eq!(from_matrix.centroids.data, from_rows.centroids.data);
+        assert_eq!(from_matrix.anchors.data, from_rows.anchors.data);
+        assert_eq!(from_matrix.stored_rows().data, from_rows.stored_rows().data);
+        assert_eq!(from_matrix.fingerprint, from_rows.fingerprint);
+        // A different partition of the same data has a different fingerprint.
+        assert_ne!(Ivf::build(&rounded, &params(16, 1.2, 5)).unwrap().fingerprint, from_matrix.fingerprint);
+        // `dyn Rows` works too (the build is generic over unsized sources).
+        let dynamic: &dyn Rows = &rounded;
+        assert_eq!(Ivf::build(dynamic, &params(16, 1.2, 4)).unwrap().ids, from_matrix.ids);
+    }
+
+    #[test]
+    fn rows_are_optional() {
+        let base = skewed_clusters(2000, 32, 12, 22);
+        let with = Ivf::build(&base, &params(16, 1.2, 4)).unwrap();
+        let without = Ivf::build(&base, &IvfParams { store_rows: false, ..params(16, 1.2, 4) }).unwrap();
+        // Same partition, same anchors: the copy is the only difference.
+        assert!(without.vecs.is_none());
+        assert_eq!(with.ids, without.ids);
+        assert_eq!(with.anchors.data, without.anchors.data);
+        assert!(with.codes.is_none() && without.codes.is_none());
+        // Routing needs no rows.
+        assert_eq!(with.route(base.row(0), 4), without.route(base.row(0), 4));
+    }
+
+    #[test]
+    #[should_panic(expected = "store_rows = false")]
+    fn exact_search_without_rows_panics_clearly() {
+        let base = random_unit(500, 16, 23);
+        let ivf = Ivf::build(&base, &IvfParams { store_rows: false, ..params(4, 1.2, 1) }).unwrap();
+        ivf.search(base.row(0), 5, 2, &mut QueryStats::default());
     }
 }

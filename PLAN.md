@@ -106,6 +106,8 @@ B0: embed → 768-d f16 (13.6 GB, mmap, eval only)        q (precomputed embeddi
   Note: the MHR evidence (.422 → .521 → .568 nDCG@10) supports **global** centring (row 2); residual coding (row 3) is motivated by RaBitQ. The ablation decides. MHR's table values still need checking against the PDF.
 - **Tier 2:** 4-bit scalar code of the 256-d prefix with per-vector min/max (2 × f16), 132 B, stored by id.
   - **Ceiling test (B2 exit):** take the exact 256-d top-500, re-rank it with tier 2, and require recall@50 ≥ 0.97. Rough estimate: tier-2 dot error σ ≈ 0.007 against a likely rank spacing near rank 50 of 0.0005–0.001, so this may fail.
+  - **B2 result (dbpedia-100k, 256-d):** the 4-bit code fails, 0.915 for x and 0.930 for the residual. The bit width is now configurable, b ∈ {4, 5, 6, 8} (132 / 164 / 196 / 260 B), for both variants. On dbpedia 5 bits still fail (0.958 / 0.964) and 6 bits pass (0.978 / 0.982). Full table in the README.
+  - **Decision rule (B5):** repeat the ceiling test on MS MARCO for every (b, variant) and take the **smallest b that reaches 0.97**. Until then the default stays the 4-bit residual code. dbpedia does not decide this: it is another model, and the verdict depends on the rank-50 score gap.
   - **Fallbacks, in order:**
     1. 4-bit code of the *residual* (about 23% less error);
     2. 8-bit (260 B);

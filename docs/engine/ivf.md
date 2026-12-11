@@ -29,7 +29,8 @@ It is used in three places: drawing the training sample, picking initial centroi
 
 - `IvfParams::new(nlist, slack)` fills in the PLAN defaults: 64 training rows per list, at most 1M training rows, 10 iterations, seed 0.
 - `Ivf::build` returns `Result<Ivf, IvfError>`. It refuses `nlist == 0`, `N < nlist`, `slack < 1` (or NaN), and N above `u32::MAX`. The check `!(slack >= 1.0)` is written that way on purpose: every comparison with NaN is false, so NaN fails it.
-- `Ivf::build` takes an in-memory f32 `Matrix`. Reading the 8.8M-vector f16 prefix file through mmap, and dropping the duplicate f32 copy, come in B2/B5.
+- `IvfParams` also carries `store_rows` (keep the list-ordered f32 copy; default `true`) and `codes` (compute tier-1/tier-2 codes at build time; default `None`). The defaults give exactly the B1 index.
+- `Ivf::build` takes any `Rows` source: an in-memory f32 `Matrix` or the mmap'd f16 file (`F16Matrix`). See "`Ivf` (the struct) and `Ivf::build`" below.
 - It also refuses any row containing NaN or an infinity (`IvfError::NonFiniteRow { row }`, naming the first bad row). The check is one parallel pass before any expensive work. Without it a NaN row would compare false against everything and be filed in list 0, or trip the fallback's assertion after the full scoring pass.
 - `list_capacity(n, nlist, slack) = ⌈slack · n / nlist⌉`, clamped to `n`. Infinite slack gives `n`, meaning "a list may hold everything".
 - **Slack is f64 end to end**, parsed from the command-line string straight to f64. As an f32, 1.2 is really 1.2000000477, which turned 1.2 · 99,000 / 100 = 1,188 into 1,188.00005 and rounded up to 1,189. That was a real bug in the first version of this file.
@@ -105,7 +106,7 @@ Balanced spherical k-means on a sample.
 ### `BuildStats`, `QueryStats`
 
 - `BuildStats`: list-size min / median / max / mean, max ÷ mean, % of vectors not in their top-1 list, % outside their top-8, objective per iteration, and wall time for the four phases (train, score, assign, pack).
-- `QueryStats`: `lists_probed`, `codes_scanned`, `largest_list`, `centroid_ns`, `scan_ns`. The caller owns the record and passes `&mut`; `search` overwrites all of it. That matches PLAN §2.5's "write into a preallocated slot" and means recording never allocates.
+- `QueryStats`: `lists_probed`, `codes_scanned`, `largest_list`, `kprime`, `tier2_reads`, `centroid_ns`, `scan_ns`, `rerank_ns`. The caller owns the record and passes `&mut`; `search` overwrites all of it. That matches PLAN §2.5's "write into a preallocated slot" and means recording never allocates. The exact path has no candidate stage, so it leaves `kprime`, `tier2_reads` and `rerank_ns` at zero; the coded path (`src/search.rs`, [quant.md](quant.md)) fills them.
 
 ### `Ivf` (the struct) and `Ivf::build`
 
@@ -115,26 +116,53 @@ Fields, CSR layout:
 |---|---|---|
 | `offsets` | `nlist + 1` | list `c` owns positions `offsets[c]..offsets[c+1]` |
 | `ids` | `N` | original ids in list order |
-| `vecs` | `N × dim` | the f32 rows copied into list order |
+| `list_of` | `N` | the inverse map: `list_of[id]` = the list holding vector `id` |
+| `vecs` | `Option`, `N × dim` | the f32 rows copied into list order; `None` when `store_rows = false` |
 | `centroids` | `nlist × dim` | unit vectors, used for routing |
 | `anchors` | `nlist × dim` | un-normalised mean of each list's final members |
+| `codes` | `Option<Codes>` | tier-1 codes and tier-2 records, when `IvfParams::codes` is set (see [quant.md](quant.md)) |
 
-`build` runs three timed phases:
+**Input: the `Rows` trait (B2).** `build` is generic over `R: Rows`, defined in `src/io.rs`:
+
+```rust
+pub trait Rows: Sync {
+    fn len(&self) -> usize;
+    fn dim(&self) -> usize;
+    fn row_into(&self, i: usize, out: &mut [f32]);   // copy row i, as f32, into the caller's buffer
+}
+```
+
+- Implemented by `Matrix` (f32 in RAM; `row_into` is a `memcpy`) and by `F16Matrix` (a `memmap2` mapping of a raw little-endian f16 file; `row_into` converts with `half`).
+- Why: MS MARCO is 8.8M × 256. As f32 that is 9 GB, and B1's build held the input *and* a list-ordered copy, about 19 GB on a 16 GB laptop. Through the trait the build reads one row at a time into a per-thread buffer (`for_each_init` creates the buffer once per worker), so the 4.5 GB f16 file can stay on disk under the page cache.
+- Why copy into a caller buffer instead of returning `&[f32]`: an f16 file has no f32 slice to hand out. The copy costs one row of `memcpy` for `Matrix`, against the `nlist` dot products spent on that row.
+- What the build still allocates: the training sample as f32 (at most `max_train` = 1M rows, 1 GB at 256-d), and 64 bytes per vector for the top-8 (index, score) pairs of the final assignment (566 MB at 8.8M).
+
+**Optional rows (`IvfParams::store_rows`, default `true`).** The list-ordered f32 copy is only needed by `Ivf::search` (exact scoring inside lists: the B1 baseline and the reference in the tests). The coded path does not read it. With `store_rows = false`, `vecs` is `None` and `Ivf::search` panics with a message that says so.
+
+The stored copy is f32, not f16. With f32 rows, `nprobe = nlist` is bit-identical to exact search on the input (section 7); an f16 copy would halve the memory and turn that equality into an approximation. A build that cannot afford 4 bytes per value should store no rows and take exact scores from the mmap'd file by id (`Rerank::Exact`).
+
+`build` runs up to four timed phases:
 
 1. **Train** centroids (`train_centroids`).
 2. **Assign** all N: `top_centroids` on the full base (parallel), then `assign_with_capacity` with `L_max` (serial).
-3. **Pack:** `group_by_list`, copy rows into list order (parallel; each destination row is written by one task), compute anchors with `list_means`. An empty list gets its centroid as its anchor.
+3. **Pack:** `group_by_list`, compute anchors with `list_means`, and (if `store_rows`) copy rows into list order (parallel; each destination row is written by one task). An empty list gets its centroid as its anchor.
+4. **Encode** (only if `IvfParams::codes` is set): `Codes::encode` in `src/search.rs` computes tier-1 codes in list order and tier-2 records in id order. It needs only the finished partition, so it can also be called afterwards on an existing `Ivf`; the bench does that to put ten encoders on one partition.
 
-The comment on `vecs` marks where B2's tier-1 codes go: a separate byte array in 32-code padded blocks with its own block offsets and a padded id array (`u32::MAX` in padding slots). The f32 rows stay as the exact reference.
+Tier-1 codes are row-major for now (32 bytes per vector, in CSR order). B3 will transpose them into 32-code padded blocks with their own block offsets and a padded id array (`u32::MAX` in padding slots); the seam is marked in `src/search.rs`.
 
-### `Ivf::search`
+### `Ivf::route` and `Ivf::search`
+
+`route` is stage 1 of both search paths (exact here, coded in `src/search.rs`):
 
 1. Clamp `nprobe` to `1..=nlist`.
 2. Score all centroids with `flat::dot` into `Vec<(score, list)>`.
 3. If `nprobe < nlist`, `select_nth_unstable_by` moves the best `nprobe` to the front in O(nlist), then truncate. The comparator is (score descending, list index ascending), a strict total order, so the chosen set is unique.
-4. Sort the survivors best-first. This does not change the result. It fills the heap with strong candidates early, which B2's threshold pruning will depend on.
-5. Scan each probed list: `top.push(dot(row, q), id)`.
-6. Fill in `QueryStats` from three `Instant::now()` readings.
+4. Sort the survivors best-first. This does not change the result. It fills the heap with strong candidates early, which threshold pruning (B3) will depend on.
+
+`search` then:
+
+5. Scans each probed list with the stored f32 rows: `top.push(dot(row, q), id)`.
+6. Fills in `QueryStats` from three `Instant::now()` readings.
 
 Timing is always on: three clock reads cost tens of nanoseconds against a scan of tens of microseconds or more.
 
@@ -214,7 +242,7 @@ Notes:
 ## 9. Deviations from PLAN.md, and why
 
 - **`offsets` is `Vec<usize>`, not on-disk `u64`; no 64-byte alignment or mmap.** B1 is in-memory only. The on-disk format arrives with the codes.
-- **Build input is an in-memory f32 matrix**, not PLAN's 256-d f16 prefix file. The index also keeps a second, list-ordered f32 copy of the rows. Both change in B2/B5 (f16 mmap input, no duplicate copy).
+- **Build input is any `Rows` source** (since B2): an in-memory f32 matrix or the mmap'd 256-d f16 file PLAN asks for. The list-ordered f32 copy of the rows is optional (`store_rows`); see section 2.
 - **`build` returns `Result`** rather than panicking on bad input.
 - **`nprobe = 0` is treated as 1.**
 - **The sample is floored at `nlist` rows** so initialisation always has enough points.
@@ -265,6 +293,9 @@ Only per-item maps run in parallel, each writing its own output slot. Anything o
 
 **Why copy the vectors instead of storing ids and looking rows up?**
 A probe becomes one sequential scan, which the hardware prefetcher handles. Looking rows up by id would be a cache miss per vector. The cost is one extra copy of the data, and after B2 the scanned data is 32-byte codes anyway.
+
+**How do you build over 8.8M vectors on a 16 GB laptop?**
+The input is a 4.5 GB f16 file, memory-mapped. The build reads it through the `Rows` trait one row at a time into a per-thread f32 buffer, so the 9 GB f32 matrix never exists. What it keeps in RAM is the training sample (≤ 1 GB), 64 bytes per vector of assignment scratch, and the outputs: ids, 32-byte codes, 132-byte tier-2 records. The list-ordered f32 copy is switched off (`store_rows = false`).
 
 **What happens with duplicate vectors?**
 Duplicates tie on every score. They sort by id in the regret order, and the capacity rule may place them in different lists. Search still returns them in id order because `TopK` breaks ties by id. The duplicates test covers exactly this.
