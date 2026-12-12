@@ -75,7 +75,7 @@ def machine_note(phase: str) -> None:
     """Wait for stray measurement processes to go away, then log the state."""
     me = os.getpid()
     for _ in range(120):
-        out = subprocess.run(["pgrep", "-fl", r"target/release/(bench|load|build-index|gt)|faiss_compare|gt\.py|embed"],
+        out = subprocess.run(["pgrep", "-fl", r"target/release/(bench|load|build-index|gt)|faiss_compare|gt\.py|scripts/embed(_queries)?\.py"],
                              capture_output=True, text=True).stdout
         stray = [ln for ln in out.splitlines() if str(me) not in ln.split()[0] and "e3_runs" not in ln and "pgrep" not in ln]
         if not stray:
