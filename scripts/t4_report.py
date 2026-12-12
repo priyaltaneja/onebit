@@ -302,9 +302,14 @@ def cmd_tables(args) -> None:
 ACCEPT_KS = ("round_p50", "round_p95", "round_p99")
 ACCEPT_SEEDS = 5
 ACCEPT_CONTROL_P50 = 0.04  # coded-bal: grouping without the shared scan may cost this much at p50
+# (or less than the cell's largest A/A p50 change: the replay's own worst
+# control cell is +3.96%, so a bare 4% bar would fail on noise alone).
+# The full grid: 2 sources x 2 widths x real/shuffled = 8 cells, at 5 loads.
+ACCEPT_POINTS = 8 * 5
 
 
-def acceptance(pts: dict, arm: str = "batched-bal", control: str = "coded-bal", n_seeds: int = ACCEPT_SEEDS) -> dict:
+def acceptance(pts: dict, arm: str = "batched-bal", control: str = "coded-bal", n_seeds: int = ACCEPT_SEEDS,
+               expect_points: int | None = None) -> dict:
     """The acceptance test of the balanced split (module docs; docs/eval.md
     §7c) on analysed points `{name: point}` named `<cell>_r<rho>_<arm>`.
 
@@ -313,7 +318,9 @@ def acceptance(pts: dict, arm: str = "batched-bal", control: str = "coded-bal", 
     against `coded`, their median, the cell's largest A/A per-seed change
     and the outcome; one control row per (cell, rho) for `control` at p50.
     A check whose points or seeds are missing is `incomplete`, and an
-    incomplete test does not pass."""
+    incomplete test does not pass. With `expect_points`, fewer distinct
+    (cell, rho) points than that is incomplete too (a resumed grid analysed
+    half-way must not pass on the cells it happens to have)."""
     cells = sorted({(p["cell"], NAME.fullmatch(p["runs"][0]).group(5)) for p in pts.values()}, key=lambda x: (x[0], float(x[1])))
     checks, controls = [], []
     for cell, rho in cells:
@@ -341,10 +348,14 @@ def acceptance(pts: dict, arm: str = "batched-bal", control: str = "coded-bal", 
             row.update(outcome="incomplete")
         else:
             med = float(np.median(d))
-            row.update(outcome="pass" if med <= ACCEPT_CONTROL_P50 else "fail", median=med)
+            a = seed_deltas(aa, ref, "round_p50") if aa and ref else []
+            floor = max((abs(x) for x in a), default=0.0)
+            row.update(outcome="pass" if med <= max(ACCEPT_CONTROL_P50, floor) else "fail", median=med, aa_largest=floor)
         controls.append(row)
     rows = checks + controls
     complete = bool(rows) and all(r["outcome"] != "incomplete" for r in rows)
+    if expect_points is not None and len(cells) < expect_points:
+        complete = False
     return {"pass": complete and all(r["outcome"].startswith("pass") for r in rows), "complete": complete,
             "arm": arm, "control": control, "checks": checks, "controls": controls}
 
@@ -354,7 +365,7 @@ def cmd_accept(args) -> None:
     pts = {p.stem: json.loads(p.read_text()) for p in sorted(points.glob("*.json"))}
     if not pts:
         sys.exit(f"no analysed points in {points} (run `t4_runs.py bal`, then `t4_report.py analyze --bal`)")
-    res = acceptance(pts, n_seeds=1 if args.smoke else ACCEPT_SEEDS)
+    res = acceptance(pts, n_seeds=1 if args.smoke else ACCEPT_SEEDS, expect_points=None if args.smoke else ACCEPT_POINTS)
     pc = lambda x: f"{100 * x:+.1f}%"  # noqa: E731
     L = [f"# T4: acceptance of the balanced split ({'smoke: never a result' if args.smoke else 'Mac, provisional'})", "",
          "The test of docs/eval.md §7c. Per-seed change of round latency against `coded` of the same seed and schedule; "

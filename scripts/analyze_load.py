@@ -1026,13 +1026,22 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
         # No round of width w can beat ceil(w/c) back-to-back service times;
         # served in groups of g, ceil(ceil(w/g)/c) group service times (the
         # median is then over groups' times, the short last group included).
+        # With `--group balanced` the cap is `group` and the parts are
+        # balanced_parts(w, c, cap): one wave of groups when they fit.
         med = float(pct(service, 50))
+        split = cfg.get("group_split", "fixed")
+
+        def waves(w: int) -> int:
+            n = len(balanced_parts(int(w), c, g_cfg)) if split == "balanced" else math.ceil(w / g_cfg)
+            return math.ceil(n / c)
+
         res["burst_floor"] = [
             {
                 "width": int(w),
                 "group": g_cfg,
-                "ceil_w_over_c": math.ceil(math.ceil(w / g_cfg) / c),
-                "floor_ns": math.ceil(math.ceil(w / g_cfg) / c) * med,
+                "group_split": split,
+                "ceil_w_over_c": waves(w),
+                "floor_ns": waves(w) * med,
                 "round_p50_ns": float(pct(r_meas[lens == w], 50)),
             }
             for w in widths
@@ -1231,7 +1240,9 @@ def render_markdown(res: dict) -> str:
     lines.append("")
     if res["mode"] == "burst":
         for f in res["burst_floor"]:
-            what = "⌈w/c⌉" if f.get("group", 1) == 1 else f"⌈⌈w/g⌉/c⌉ (g = {f['group']}, group service)"
+            what = ("⌈w/c⌉" if f.get("group", 1) == 1
+                    else f"⌈parts/c⌉ (balanced split, cap {f['group']}, group service)" if f.get("group_split") == "balanced"
+                    else f"⌈⌈w/g⌉/c⌉ (g = {f['group']}, group service)")
             lines.append(
                 f"- burst floor, w = {f['width']}: {what} = {f['ceil_w_over_c']} service times "
                 f"= {_ms(f['floor_ns'])} ms (median service); measured round p50 = {_ms(f['round_p50_ns'])} ms. "

@@ -201,12 +201,13 @@
 //! boundary. The partition is static: it depends on `(w, c)` and nothing
 //! else, not on the queue, the clock or which workers are free.
 //!
-//! - **It never waits and never idles a worker.** The size is computed under
+//! - **It never waits, and never idles a worker while a part is queued.** The size is computed under
 //!   the queue lock from the head record's `(w, pos)`; the group is what is
 //!   queued. A part never holds more than `⌈w/c⌉` sub-queries and there are
 //!   `min(c, w)` parts, so on an idle server every worker gets a share of a
-//!   fresh round (or one sub-query each when `w < c`), and no group is
-//!   longer than the `⌈w/c⌉` waves FIFO needs for the round.
+//!   fresh round (or one sub-query each when `w < c`), and no group holds
+//!   more sub-queries than the `⌈w/c⌉` waves FIFO needs for the round (a
+//!   count, not a time: a part of slow sub-queries can outlast FIFO).
 //! - **Under load nothing changes**: the parts are taken in order by
 //!   whichever workers come free, exactly as FIFO hands out single
 //!   sub-queries, only `min(c, w)` dequeues per round instead of `w`.
@@ -2962,8 +2963,9 @@ mod tests {
     /// Everything asserted is an order of events the harness causes, not a
     /// duration, so the other tests of this binary (which spin on every
     /// core) cannot change the outcome. The earlier form of this test drew
-    /// Poisson arrivals on the wall clock and failed about once in 250
-    /// parallel runs: see docs/engine/batch.md §13.
+    /// Poisson arrivals on the wall clock and failed in 3 of 12 full
+    /// parallel lib runs: see docs/engine/batch.md §13. A median-latency
+    /// bound (below) catches a waiting window of a millisecond or more.
     #[test]
     fn a_grouped_worker_never_waits_for_a_companion() {
         for group_scope in [GroupScope::Round, GroupScope::Queue] {
@@ -3001,6 +3003,17 @@ mod tests {
                     assert!(w[0].t_dequeue_ns <= w[0].t_done_ns && w[0].t_done_ns < w[1].t_intended_ns, "{what}: round {r}");
                     assert!(w[1].t_enqueue_ns >= w[1].t_intended_ns, "{what}: round {} entered the queue before it was due", r + 1);
                 }
+                // A *bounded* wait (a worker holding a lone sub-query for a
+                // few ms hoping for a companion) satisfies every order above,
+                // so bound the time too. The median over 60 sub-queries of
+                // release-to-done is a few tens of µs on an idle machine (20 µs
+                // of service plus a wake-up); 1 ms is 50x that, so a busy
+                // machine cannot fail it, but a waiting window of ≥ 1 ms on
+                // most sub-queries does.
+                let mut lat: Vec<u64> = records.iter().map(|r| r.t_done_ns - r.t_intended_ns).collect();
+                lat.sort_unstable();
+                let median = lat[lat.len() / 2];
+                assert!(median < 1_000_000, "{what}: median release-to-done {median} ns: a worker waits for companions");
             }
         }
     }

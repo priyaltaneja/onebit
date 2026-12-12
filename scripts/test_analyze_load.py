@@ -979,6 +979,14 @@ def test_acceptance_of_the_balanced_split():
     assert not res["pass"] and res["complete"] and res["checks"][0]["outcome"] == "fail"
     # The control: grouping without the scan may cost up to 4% at p50, not more.
     assert run([95] * 5, ctl=[103.5] * 5)["pass"] and not run([95] * 5, ctl=[104.5] * 5)["pass"]
+    # ... or less than the cell's largest A/A p50 change (here 6%).
+    assert run([95] * 5, ctl=[105] * 5, aa=(94, 100, 100, 100, 100))["pass"]
+    # A partial grid is incomplete when the full grid is expected, never a pass.
+    pts = dict([_point(cell, "0.5", "coded", coded), _point(cell, "0.5", "coded@b", (98, 101, 103, 99, 100)),
+                _point(cell, "0.5", "batched-bal", [95] * 5), _point(cell, "0.5", "coded-bal", [101] * 5)])
+    assert t4r.acceptance(pts)["pass"]
+    res = t4r.acceptance(pts, expect_points=t4r.ACCEPT_POINTS)
+    assert not res["pass"] and not res["complete"]
     # Fewer than five paired seeds, or no A/A pair: incomplete, which is not a pass.
     res = run([95] * 5, n=4)
     assert not res["pass"] and not res["complete"] and res["checks"][0]["outcome"] == "incomplete"
