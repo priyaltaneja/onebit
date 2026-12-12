@@ -262,4 +262,4 @@ begin 11 t2ab t2ab && {
 # The state the machine ended in (a governor or an IRQ that moved during the run would show here).
 scripts/cloud/remote_setup.sh --verify > results/machine/verify_at_end.txt 2>&1 || echo "WARNING: the machine is no longer tuned at the end: results/machine/verify_at_end.txt"
 progress "ALL DONE  reports: results/t1/report.md results/t4/bal/report.md results/t4/bal/acceptance.md results/t4/report.md results/t2ab/report.md"
-echo "Pull the results (scripts/cloud/pull.sh <ip>, on the Mac), then DESTROY THE SERVER in the Vultr console: it bills until it is deleted."
+echo "Pull the results (scripts/cloud/pull.sh <ip>, on the Mac), then DELETE THE SERVER in the provider console: it bills until it is deleted."

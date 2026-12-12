@@ -1,4 +1,4 @@
-# Running the pending timed benchmarks on the Vultr bare-metal server
+# Running the pending timed benchmarks on a rented bare-metal server
 
 The Mac's timings were not reliable (battery, sleeps, thermal state), so everything timed that is still
 open runs on one rented Linux machine, pinned: the T1 grid, the T4 balanced-split acceptance grid and its
@@ -15,7 +15,11 @@ Machine: AMD EPYC 4245P (Zen 5), 6 cores / 12 threads, 32 GB, NVMe, Ubuntu 24.04
 ## The steps
 
 ```sh
-# 0. Deploy (coordinator, Vultr web console): Bare Metal, EPYC 4245P, Ubuntu 24.04 x64, the onebit SSH key.
+# 0. Deploy (coordinator, provider web console): Bare Metal, AMD EPYC, Ubuntu 24.04 x64, the onebit SSH key.
+#    Used: Scaleway Elastic Metal EM-I220E-NVMe (EPYC 8124P, 16C, 128 GB DDR5), AMS-1, hourly billing.
+#    Vultr refused the sign-up; Scaleway's EPYC 4245P box (EM-B130E) was out of stock in every zone.
+#    Scaleway's Ubuntu logs in as `ubuntu`: first copy the key to root:
+#      ssh -i ~/.ssh/onebit_vultr_ed25519 ubuntu@$IP 'sudo install -m600 ~/.ssh/authorized_keys /root/.ssh/authorized_keys'
 #    Note the IP. First boot takes a few minutes.
 IP=203.0.113.7        # <- the real one
 
@@ -54,7 +58,7 @@ scripts/cloud/watch.sh $IP -f                 # follow the PROGRESS / failure / 
 scripts/cloud/pull.sh $IP                     # -> results/linux/ and results/raw/linux/ (no CSVs)
 scripts/cloud/pull.sh $IP --raw               # optional: the per-sub-query CSVs too (several GB); do it BEFORE step 8
 
-# 8. DESTROY THE SERVER. Vultr console > Bare Metal > the server > Destroy. Check that it is gone from the list.
+# 8. DELETE THE SERVER. Provider console > Bare Metal / Elastic Metal > the server > Delete. Check that it is gone from the list.
 ```
 
 If a step fails, `run_all.sh` prints `PROGRESS … status=FAIL` and stops; fix the cause and start it again.
@@ -136,7 +140,7 @@ measures it (the Mac measured 1,240 to 2,130).
 | 2,600 | 1.8 h | 2.9 h | 2.1 h | 0.7 h | 1.4 h | 8.9 h |
 
 Add about 1 h for deploy, upload, setup, the reboot and the pull: **10 to 16 h of server time**. Multiply by
-the hourly price shown in the Vultr console when deploying (this page does not quote one: check it there),
+the hourly price shown in the provider console when deploying (this page does not quote one: check it there),
 and remember that the meter stops only at **Destroy**.
 
 ## Risks

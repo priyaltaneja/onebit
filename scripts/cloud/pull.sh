@@ -39,8 +39,8 @@ for f in t1/report.md t4/bal/report.md t4/bal/acceptance.md t4/report.md t2ab/re
 done
 if grep -aq 'ALL DONE' results/linux/linux_run.log 2>/dev/null; then
     echo
-    echo "run_all.sh has finished and the results are here. DESTROY THE SERVER NOW (Vultr console > the server > Destroy):"
-    echo "a stopped Vultr server is still billed; only a destroyed one is not."
+    echo "run_all.sh has finished and the results are here. DESTROY THE SERVER NOW (provider console > the server > Delete):"
+    echo "a stopped bare-metal server is still billed; only a deleted one is not."
 else
     echo
     echo "run_all.sh has not finished (no 'ALL DONE' in the log): pull again later. The server keeps billing until it is destroyed."
