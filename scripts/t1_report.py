@@ -53,6 +53,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent))
 import analyze_load as al  # noqa: E402
 import e3_report  # noqa: E402  (per-query recall from the offline quality run)
+import machine_guard  # noqa: E402  (platform_label: how the report heads its numbers)
 
 ROOT = Path(__file__).resolve().parent.parent
 E3_RUNS = ROOT / "results/e3/runs"
@@ -225,7 +226,7 @@ def cmd_tables(args) -> None:
         L += ["# T1 SMOKE RUN: NOT A RESULT", "",
               f"Machine state: `{json.dumps(state['state'])}`. One seed, a few hundred rounds per point, taken to "
               "exercise the code path end to end. Do not quote any number below.", ""]
-    L += [f"# T1: round-aware scheduling and admission control ({'smoke' if args.smoke else 'Mac, provisional'})", "",
+    L += [f"# T1: round-aware scheduling and admission control ({'smoke' if args.smoke else machine_guard.platform_label()})", "",
           f"- engine `{any_pt['engine']}`, c = {any_pt['workers']}, burst; saturation {sat['qps']:.0f} QPS "
           f"(median of {len(sat['passes_qps'])} passes, mean service {sat['mean_service_us'] / 1e3:.2f} ms); "
           f"git {sorted({g for p in pts.values() for g in p['git_runs']})}",

@@ -45,8 +45,14 @@ Layout: results/t1/runs/<cell>_r<rho>_<policy>__s<seed>[b].json, records in
 results/raw/t1/. Resumable: a run whose summary exists is skipped. A run
 during which the machine slept is set aside and repeated (as in E3).
 
-Timed phases refuse to start unless scripts/machine_guard.py passes (AC
-power, Low Power Mode off, caffeinate). `smoke` runs anywhere with
+Linux: every `load` is given `--pin BASE` (ONEBIT_PIN_BASE, default 2;
+`none` = no pinning): the c = 3 workers on CPUs BASE … BASE + 2 and the
+generator thread on BASE + 3, i.e. the isolated CPUs 2 to 5 that
+scripts/cloud/remote_setup.sh sets up. Nothing is added on the Mac.
+
+Timed phases refuse to start unless scripts/machine_guard.py passes (Mac: AC
+power, Low Power Mode off, caffeinate; Linux: performance governor, the
+pinned CPUs isolated, SMT off). `smoke` runs anywhere with
 ONEBIT_ALLOW_DIRTY_MACHINE=1; it writes under results/t1/smoke/ and records
 the machine state, and nothing in it is a result.
 """
@@ -119,7 +125,8 @@ def tasks_file(src: str, w) -> str:
 
 def base_args() -> list[str]:
     return ["--engine", "coded", "--index", INDEX, "--no-verify", "--queries", QUERIES[0], "--queries-meta", QUERIES[1],
-            "--nprobe", str(NPROBE), "--kprime", str(KPRIME), "--workers", str(WORKERS)]
+            "--nprobe", str(NPROBE), "--kprime", str(KPRIME), "--workers", str(WORKERS),
+            *e3_runs.machine_guard.pin_args()]  # Linux only: `--pin BASE` (ONEBIT_PIN_BASE, default 2)
 
 
 def policy_args(policy: str, deadlines: dict | None, service_est_ms: float) -> list[str]:
@@ -172,7 +179,9 @@ def run(d: Dirs, name: str, cmd: list[str]) -> None:
         time.sleep(20)
     else:
         sys.exit(f"run {name}: four attempts, a sleep in each")
-    s = json.loads(out.read_text())["run"]
+    summary = json.loads(out.read_text())
+    e3_runs.machine_guard.require_placement(summary, name)
+    s = summary["run"]
     print(f"{time.strftime('%H:%M:%S')} {name}  {wall:.0f}s  load {os.getloadavg()[0]:.1f}  "
           f"shed {s['shed_rounds']}/{s['rounds']}", flush=True)
 

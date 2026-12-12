@@ -14,6 +14,14 @@
 # The drivers re-execute themselves under `caffeinate -dims`, so the machine
 # cannot sleep while they run.
 #
+# On Linux (the bare-metal box; scripts/cloud/) there is no pmset and no
+# caffeinate: the requirement is the tuned machine of
+# scripts/cloud/remote_setup.sh (performance governor, CPUs 2-5 isolated, SMT
+# off), checked by `scripts/machine_guard.py check`, and every `load` is pinned
+# (`--pin $ONEBIT_PIN_BASE`, default 2). scripts/cloud/run_all.sh is the full
+# sequence there (tests and microbenchmarks first, the T2 A/B last); this
+# script runs the same T1 and T4 steps on either system.
+#
 # ETA on the M5 (c = 3, nprobe 220, k' 2000; `uv run scripts/t4_runs.py eta`):
 #   T1  586 runs  2.3 h   (580 grid runs + 6 calibration runs)
 #   T4  640 runs  2.6 h
@@ -32,7 +40,7 @@
 #   results/t4/report.md   results/t4/points/   results/raw/t4/
 set -eu
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
 uv run scripts/t4_runs.py eta
 [ "${1:-}" = "eta" ] && exit 0
@@ -41,6 +49,10 @@ if [ "$(uname)" = "Darwin" ]; then
     pmset -g batt | grep -q "AC Power" || { echo "run_pending_timed: on battery; plug in first" >&2; exit 1; }
     pmset -g | awk '$1 == "lowpowermode" && $2 == "1" { found = 1 } END { exit !found }' \
         && { echo "run_pending_timed: Low Power Mode is on (System Settings > Battery)" >&2; exit 1; }
+fi
+if [ "$(uname)" = "Linux" ] && [ "${ONEBIT_ALLOW_UNTUNED_LINUX:-}" != "1" ]; then
+    python3 scripts/machine_guard.py check > /dev/null \
+        || { echo "run_pending_timed: this machine is not tuned (scripts/cloud/remote_setup.sh; or ONEBIT_ALLOW_UNTUNED_LINUX=1)" >&2; exit 1; }
 fi
 if [ "${ONEBIT_ALLOW_DIRTY_MACHINE:-}" = "1" ]; then
     echo "run_pending_timed: ONEBIT_ALLOW_DIRTY_MACHINE is set; the grids only run on a clean machine" >&2

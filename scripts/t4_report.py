@@ -87,6 +87,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 import analyze_load as al  # noqa: E402
+import machine_guard  # noqa: E402  (platform_label)
 import t1_report as t1r  # noqa: E402  (formatting helpers, per-seed deltas, quality)
 from t1_report import ms, seed_deltas, val, val_ci  # noqa: E402
 
@@ -226,7 +227,7 @@ def cmd_tables(args) -> None:
               "exercise the code path end to end (grouped dequeue, the batched engine, the grouped simulation, this "
               "report). Do not quote any number below.", ""]
     n_seeds = max(len(p["runs"]) for p in pts.values())
-    L += [f"# T4: burst-batched scan under load ({'smoke' if args.smoke else 'Mac, provisional'})", "",
+    L += [f"# T4: burst-batched scan under load ({'smoke' if args.smoke else machine_guard.platform_label()})", "",
           f"- baseline engine `{any_pt['engine']}`, c = {any_pt['workers']}, burst, FIFO; saturation of the baseline "
           f"{sat['qps']:.0f} QPS (median of {len(sat['passes_qps'])} passes, mean service {sat['mean_service_us'] / 1e3:.2f} ms). "
           "ρ is a fraction of that for **every** arm: all arms of a row block were offered the same sub-query rate "
@@ -367,7 +368,7 @@ def cmd_accept(args) -> None:
         sys.exit(f"no analysed points in {points} (run `t4_runs.py bal`, then `t4_report.py analyze --bal`)")
     res = acceptance(pts, n_seeds=1 if args.smoke else ACCEPT_SEEDS, expect_points=None if args.smoke else ACCEPT_POINTS)
     pc = lambda x: f"{100 * x:+.1f}%"  # noqa: E731
-    L = [f"# T4: acceptance of the balanced split ({'smoke: never a result' if args.smoke else 'Mac, provisional'})", "",
+    L = [f"# T4: acceptance of the balanced split ({'smoke: never a result' if args.smoke else machine_guard.platform_label()})", "",
          "The test of docs/eval.md §7c. Per-seed change of round latency against `coded` of the same seed and schedule; "
          "a cell passes a percentile if the median change is ≤ 0, or is positive but below the cell's largest A/A "
          "per-seed change with fewer than 4 of 5 seeds positive. `coded-bal` must be within +4% at p50. "

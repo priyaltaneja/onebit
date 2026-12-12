@@ -25,6 +25,11 @@ over the whole session.
 A run during which the machine slept (wall clock ahead of the monotonic
 clock) is set aside under results/raw/e3/sleep_contaminated/ and repeated.
 
+On Linux every `load` gets `--pin BASE` (scripts/machine_guard.py: BASE is
+ONEBIT_PIN_BASE, default 2): worker i on CPU BASE + i, the generator thread
+on BASE + workers; a run whose summary says a thread could not be pinned is
+an error. On the Mac nothing is added (no affinity there; QoS class instead).
+
 Before each phase the script refuses to start while another bench / load /
 faiss process is running, and logs the load average and the five busiest
 processes to results/e3/machine.log. Each run's own summary carries the load
@@ -85,7 +90,9 @@ def machine_note(phase: str) -> None:
         time.sleep(10)
     else:
         sys.exit("another measurement process is still running")
-    top = subprocess.run(["ps", "-Ao", "pcpu,comm", "-r"], capture_output=True, text=True).stdout.splitlines()[1:6]
+    # Busiest first: BSD ps sorts by CPU with -r; procps (Linux) needs --sort (its -r means "running only").
+    by_cpu = ["-r"] if sys.platform == "darwin" else ["--sort=-pcpu"]
+    top = subprocess.run(["ps", "-Ao", "pcpu,comm", *by_cpu], capture_output=True, text=True).stdout.splitlines()[1:6]
     la = os.getloadavg()
     MACHINE_LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(MACHINE_LOG, "a") as f:
@@ -118,6 +125,7 @@ def run(name: str, args: list[str]) -> None:
         wall, mono = time.time() - t0, time.monotonic() - m0
         slept = wall - mono
         if slept < 1.0 and machine_guard.clean_power():
+            machine_guard.require_placement(json.loads(out.read_text()), name)
             break
         aside = RAW / "sleep_contaminated"
         aside.mkdir(exist_ok=True)
@@ -133,7 +141,8 @@ def run(name: str, args: list[str]) -> None:
 def coded_args(qset: str, cfg: dict, workers: int = 3) -> list[str]:
     q, meta = QSETS[qset]
     return ["--engine", "coded", "--index", INDEX, "--no-verify", "--queries", q, "--queries-meta", meta,
-            "--nprobe", str(cfg["nprobe"]), "--kprime", str(cfg["kprime"]), "--workers", str(workers)]
+            "--nprobe", str(cfg["nprobe"]), "--kprime", str(cfg["kprime"]), "--workers", str(workers),
+            *machine_guard.pin_args()]  # Linux: workers on CPUs BASE.., the generator after them; nothing on the Mac
 
 
 def sat_qps(key: str) -> float:
@@ -148,7 +157,7 @@ def phase_null() -> None:
     sat = RUNS / "null_saturation.json"
     if not sat.exists():
         RUNS.mkdir(parents=True, exist_ok=True)
-        subprocess.run([str(LOAD), "--engine", "null", "--workers", "3", "--saturate", "--sat-secs", "5",
+        subprocess.run([str(LOAD), "--engine", "null", "--workers", "3", *machine_guard.pin_args(), "--saturate", "--sat-secs", "5",
                         "--out", str(sat.relative_to(ROOT).with_suffix(""))], cwd=ROOT, check=True)
     qps = json.loads(sat.read_text())["saturation"]["qps"]
     # Four identical runs per point (same seed, same schedule): reps a, b, c, d,
@@ -158,7 +167,7 @@ def phase_null() -> None:
             for rho in (0.5, 0.8):
                 # >= 10k rounds after warm-up: w = 8 at rho 0.5 offers ~1.9k rounds/s.
                 run(f"null_w{w}_burst_r{rho}__s1{rep}",
-                    ["--engine", "null", "--null-us", "100", "--workers", "3", "--mode", "burst", "--width", str(w),
+                    ["--engine", "null", "--null-us", "100", "--workers", "3", *machine_guard.pin_args(), "--mode", "burst", "--width", str(w),
                      "--rho", str(rho), "--sat-qps", f"{qps:.1f}", "--duration", "12", "--warmup-secs", "1", "--seed", "1"])
 
 

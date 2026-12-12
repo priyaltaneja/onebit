@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from machine_guard import require_clean_machine  # noqa: E402
+from machine_guard import require_clean_machine, state_text, taskset_prefix  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 WL = REPO / "data" / "workloads"
@@ -44,9 +44,10 @@ def tasks(source: str, w: int, shuffled: bool) -> str:
 
 
 def run(binary: Path, out: Path, files: list[str], machine: dict, *extra: str) -> None:
-    cmd = [str(binary), "--index", INDEX, "--queries", QUERIES, "--tasks", ",".join(files),
+    # Linux: one thread on the first isolated CPU (`taskset -c BASE`); nothing on the Mac.
+    cmd = [*taskset_prefix(), str(binary), "--index", INDEX, "--queries", QUERIES, "--tasks", ",".join(files),
            "--out", str(out), "--machine", json.dumps(machine), *extra]
-    print("+ " + " ".join(cmd[:1] + cmd[1:9]) + " …", file=sys.stderr, flush=True)
+    print("+ " + " ".join(cmd[:len(taskset_prefix()) + 9]) + " …", file=sys.stderr, flush=True)
     subprocess.run(cmd, cwd=REPO, check=True)
 
 
@@ -113,8 +114,7 @@ def report(lines: list[dict]) -> str:
             md.append(f"| {l['queries']} ({label(l['tasks'])[0]}) | {l['nprobe']} | {s['mean']:.4f} [{s['repeat_mean_min']:.4f}, {s['repeat_mean_max']:.4f}] | "
                       f"{r['mean']:.4f} [{r['repeat_mean_min']:.4f}, {r['repeat_mean_max']:.4f}] | {l['ratio']:.4f} |")
     m = lines[0].get("machine") or {}
-    state = "DIRTY, provisional: " + "; ".join(m["dirty"]) if m.get("dirty") else "clean (AC, Low Power Mode off, caffeinated)"
-    md.insert(0, f"Machine state: {state}. git {lines[0].get('git')}, kernel {single[0].get('kernel')}.")
+    md.insert(0, f"Machine state: {state_text(m)}. git {lines[0].get('git')}, kernel {single[0].get('kernel')}.")
     return "\n".join(md) + "\n"
 
 
