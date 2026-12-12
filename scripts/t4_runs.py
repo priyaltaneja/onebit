@@ -223,13 +223,14 @@ def run(d: Dirs, name: str, cmd: list[str]) -> None:
     d.raw.mkdir(parents=True, exist_ok=True)
     # Wall clock ahead of the monotonic clock = the machine slept: repeat the run.
     for attempt in range(4):
+        e3_runs.machine_guard.wait_for_clean_power()
         t0, m0 = time.time(), time.monotonic()
         r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if r.returncode != 0:
             print(r.stdout[-2000:], r.stderr[-2000:])
             sys.exit(f"run {name} failed")
         wall, mono = time.time() - t0, time.monotonic() - m0
-        if wall - mono < 1.0:
+        if wall - mono < 1.0 and e3_runs.machine_guard.clean_power():
             break
         aside = d.raw / "sleep_contaminated"
         aside.mkdir(exist_ok=True)

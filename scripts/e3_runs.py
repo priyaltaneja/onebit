@@ -42,6 +42,7 @@ import sys
 import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import machine_guard  # noqa: E402
 from machine_guard import require_clean_machine  # noqa: E402  (AC power, no Low Power Mode, no sleep)
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -108,6 +109,7 @@ def run(name: str, args: list[str]) -> None:
     # keeps counting through a sleep and the monotonic clock does not, so a
     # gap between the two is a sleep: set the run aside and repeat it.
     for attempt in range(4):
+        machine_guard.wait_for_clean_power()
         t0, m0 = time.time(), time.monotonic()
         r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         if r.returncode != 0:
@@ -115,7 +117,7 @@ def run(name: str, args: list[str]) -> None:
             sys.exit(f"run {name} failed")
         wall, mono = time.time() - t0, time.monotonic() - m0
         slept = wall - mono
-        if slept < 1.0:
+        if slept < 1.0 and machine_guard.clean_power():
             break
         aside = RAW / "sleep_contaminated"
         aside.mkdir(exist_ok=True)

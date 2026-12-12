@@ -57,5 +57,26 @@ def require_clean_machine() -> dict:
     return st
 
 
+def clean_power() -> bool:
+    """True if timings taken now are valid: on AC and Low Power Mode off (always True off macOS)."""
+    st = machine_state()
+    return (not st.get("checked")) or (st["on_ac"] and not st["low_power_mode"])
+
+
+def wait_for_clean_power(poll_s: float = 30.0) -> None:
+    """Block (without measuring) until the machine is back on AC with Low Power Mode off.
+    Called before every timed run: a 2026-12-11 grid was unplugged mid-run and kept going."""
+    import time
+    warned = False
+    while not clean_power():
+        if not warned:
+            print(time.strftime("%H:%M:%S") + " machine_guard: on battery or Low Power Mode; pausing until AC is back",
+                  file=sys.stderr, flush=True)
+            warned = True
+        time.sleep(poll_s)
+    if warned:
+        print(time.strftime("%H:%M:%S") + " machine_guard: AC is back; resuming", file=sys.stderr, flush=True)
+
+
 if __name__ == "__main__":
     print(machine_state())
