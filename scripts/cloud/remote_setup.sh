@@ -248,6 +248,8 @@ def read(p):
 
 def cpus(text):
     out = set()
+    if (text or "").strip() == "(null)":  # sysfs nohz_full before the isolation reboot
+        return out
     for part in (text or "").split(","):
         if part.strip():
             a, _, b = part.strip().partition("-")

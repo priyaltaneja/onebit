@@ -925,7 +925,10 @@ def test_balanced_split_is_never_worse_on_the_e3_traces(monkeypatch):
     import t4_report as t4r
 
     monkeypatch.chdir(t4r.ROOT)
-    probe = json.loads((t4r.E3_RUNS / "subq-trecrag_real_w8_burst_r0.9__s1.json").read_text())["csv"]
+    run_json = t4r.E3_RUNS / "subq-trecrag_real_w8_burst_r0.9__s1.json"
+    if not run_json.exists():  # the cloud bundle ships no results/ (scripts/cloud/bundle.sh)
+        pytest.skip("E3 run summaries absent (results/ is not in the cloud bundle)")
+    probe = json.loads(run_json.read_text())["csv"]
     if not (t4r.ROOT / probe).exists() or not (t4r.T4 / "group_savings.json").exists():
         pytest.skip("E3's recorded traces (results/raw/e3) or the group savings are not on this machine")
     saving, sfile = t4r.load_savings()
