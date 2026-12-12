@@ -62,8 +62,14 @@ step uv run scripts/t1_runs.py grid
 step uv run scripts/t1_report.py analyze
 step uv run scripts/t1_report.py tables
 
-# ---- T4: its own saturation (same operating point, this session), grid, report
+# ---- T4: its own saturation (same operating point, this session) ----------
 step uv run scripts/t4_runs.py sat
+# The balanced-split acceptance grid first: it decides the final design
+# (docs/eval.md §7c; ~3.6 h). Then the older fixed-g grid.
+step uv run scripts/t4_runs.py bal
+step uv run scripts/t4_report.py analyze --bal
+step uv run scripts/t4_report.py tables --bal
+step uv run scripts/t4_report.py accept
 step uv run scripts/t4_runs.py grid
 step uv run scripts/t4_report.py analyze
 step uv run scripts/t4_report.py tables

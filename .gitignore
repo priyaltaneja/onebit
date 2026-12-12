@@ -3,3 +3,4 @@
 /results/raw/
 .venv
 __pycache__
+.claude/worktrees/
