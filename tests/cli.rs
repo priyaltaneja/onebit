@@ -339,6 +339,32 @@ fn build_then_bench_then_load_from_the_saved_index() {
     let err = run_refused(dir, load, &["--engine", "null", "--group", "2", "--group-scope", "window", "--rate", "100", "--tasks", "5"]);
     assert!(err.contains("--group-scope must be round or queue"), "{err}");
 
+    // ---- --group balanced: the group is sized from the round, the same answers
+    // Two workers: a round of 2 is cut 1 + 1, so every group is one sub-query
+    // (7 per pair of tasks). One worker: the whole round, as `--group 4`.
+    let (bal, bal_csv) = grouped("bal", &["--engine", "batched", "--group", "balanced"]);
+    assert_eq!((&bal["config"]["group"], &bal["config"]["group_split"]), (&serde_json::json!(4), &serde_json::json!("balanced")));
+    assert!(batched["config"].get("group_split").is_none() && batched["run"]["group_split"] == "fixed");
+    assert_eq!((bal["run"]["groups"].as_u64(), bal["run"]["mean_group_size"].as_f64()), (Some(20 * 7), Some(1.0)));
+    let (bal1, bal1_csv) = grouped("bal1", &["--engine", "batched", "--group", "balanced", "--group-cap", "3", "--workers", "1"]);
+    assert_eq!((&bal1["config"]["group"], bal1["run"]["groups"].as_u64()), (&serde_json::json!(3), Some(20 * 5)));
+    assert_eq!((bal1["run"]["group_buffers_grew"].as_bool(), bal["run"]["group_buffers_grew"].as_bool()), (Some(false), Some(false)));
+    let (fixed4, _) = grouped("g4", &["--engine", "batched", "--group", "4"]);
+    assert_ne!(fixed4["config_hash"], bal["config_hash"], "the split must be part of the config hash");
+    for (name, csv) in [("two workers", &bal_csv), ("one worker", &bal1_csv)] {
+        let d = rows(csv);
+        assert_eq!(a.len(), d.len());
+        for (i, (x, y)) in a.iter().zip(&d).enumerate() {
+            for col in [task_id, round, pos, qidx, results, codes, lists] {
+                assert_eq!(x[col], y[col], "balanced, {name}, row {i}, column {col}");
+            }
+        }
+    }
+    let err = run_refused(dir, load, &["--engine", "null", "--group", "balanced", "--group-scope", "queue", "--rate", "100", "--tasks", "5"]);
+    assert!(err.contains("--group balanced cuts one round"), "{err}");
+    let err = run_refused(dir, load, &["--engine", "null", "--group", "2", "--group-cap", "4", "--rate", "100", "--tasks", "5"]);
+    assert!(err.contains("--group-cap is for --group balanced"), "{err}");
+
     let err = run_refused(dir, load, &["--engine", "null", "--group", "2", "--mode", "dispersed", "--rate", "100", "--tasks", "5"]);
     assert!(err.contains("--group") && err.contains("burst"), "{err}");
     let err = run_refused(dir, load, &["--engine", "null", "--max-union-lists", "9", "--rate", "100", "--tasks", "5"]);

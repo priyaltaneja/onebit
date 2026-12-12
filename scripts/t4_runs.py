@@ -7,6 +7,7 @@
     uv run scripts/t4_runs.py sat      # closed-loop saturation of the *coded* engine at the operating point (3 passes)
     uv run scripts/t4_runs.py grid     # every arm at every point, interleaved within each seed
     uv run scripts/t4_runs.py all      # sat, grid
+    uv run scripts/t4_runs.py bal      # the acceptance grid of the balanced split (its own runs; see below)
     uv run scripts/t4_runs.py smoke    # a short pass over the same code path (never a result)
     uv run scripts/t4_runs.py list     # print the commands of the grid without running anything
     uv run scripts/t4_runs.py eta      # how long the T4 grid (and the pending T1 grid) will take
@@ -56,6 +57,28 @@ existed; they are now on the key cells only, so the grid is still 32 runs per
 round-scope size to test everywhere, and that the cross-round arms will not
 beat it (results/t4/whatif.md).
 
+**The balanced split (`bal`).** A fixed group size makes the median round
+slower at every load (results/t4/whatif.md §3): it idles workers or
+serialises a round. `--group balanced` sizes the group from the round at the
+dequeue instead: a round of w is cut into min(c, w) near-equal consecutive
+parts, largest first (three workers: 2 + 1 + 1 for w = 4, 3 + 3 + 2 for
+w = 8), and a free worker takes the head round's sub-queries up to the next
+part boundary. Its grid is separate from the one above, so that its baseline
+runs back to back with it:
+
+    coded              --engine coded                   baseline
+    coded@b            the baseline again: the A/A pair, on EVERY cell
+    batched-bal        --engine batched --group balanced   the balanced split with the shared scan
+    coded-bal          --engine coded --group balanced     control: the same grouping WITHOUT the
+                                                        shared scan (what grouping costs by itself)
+
+on all eight cells (trecrag / bcp x w 4, 8 x real / shuffled), rho 0.3, 0.5,
+0.7, 0.8, 0.9, five paired seeds, arms rotated as above; runs under
+results/t4/bal/runs, records under results/raw/t4/bal, rho on the scale of
+the same frozen saturation (results/t4/saturation.json). Judged by
+`t4_report.py analyze --bal`, `tables --bal` and `accept` (the acceptance
+test of docs/eval.md §7c).
+
 There is no shared-rerank arm: the profile (results/t4/rerank_profile.md)
 measured at most 1.4% of a round to gain even if repeated tier-2 reads were
 free, below the 2% gate, so it was not built.
@@ -100,6 +123,9 @@ QUERIES = ("data/workloads/subq/queries.256.f16", "data/workloads/subq/queries.m
 NPROBE, KPRIME, WORKERS = 220, 2000, 3
 
 RHOS = (0.5, 0.7, 0.8, 0.9)
+# The acceptance grid of the balanced split: its arms on every cell, and E3's lightest load too.
+BAL_RHOS = (0.3, 0.5, 0.7, 0.8, 0.9)
+BAL_ARMS = ("coded", "coded@b", "batched-bal", "coded-bal")
 SEEDS = (1, 2, 3, 4, 5)
 ROUNDS = 2100  # per run after warm-up; 5 seeds -> >= 10k rounds per point
 SOURCES = ("trecrag", "bcp")
@@ -124,6 +150,11 @@ class Dirs:
 
 FULL = Dirs(ROOT / "results/t4", ROOT / "results/raw/t4")
 SMOKE = Dirs(ROOT / "results/t4/smoke", ROOT / "results/raw/t4/smoke")
+# The balanced split's grid: its own runs, the saturation (the scale of rho) of the T4 grid.
+BAL = Dirs(ROOT / "results/t4/bal", ROOT / "results/raw/t4/bal")
+BAL.sat = FULL.sat
+SMOKE_BAL = Dirs(ROOT / "results/t4/smoke/bal", ROOT / "results/raw/t4/smoke/bal")
+SMOKE_BAL.sat = SMOKE.sat
 
 
 def cell_name(src: str, kind: str, w: int) -> str:
@@ -141,16 +172,25 @@ def arms_of(cell: tuple[str, str, int]) -> list[str]:
     return ["coded", f"batched-g{GROUP}"] + ([f"batched-g{2 * w}-queue"] if w == 4 else [])
 
 
-ARM = re.compile(r"(coded|batched)(?:-g(\d+))?(-queue)?")
+def bal_arms_of(cell: tuple[str, str, int]) -> list[str]:
+    """The arms of the balanced split's acceptance grid: the same on every cell."""
+    return list(BAL_ARMS)
+
+
+ARM = re.compile(r"(coded|batched)(?:-g(\d+)|-(bal))?(-queue)?")
 
 
 def arm_args(arm: str) -> list[str]:
-    """`coded`, `coded-gG`, `batched-gG` or `…-gG-queue` -> the engine, group and scope flags."""
+    """`coded`, `coded-gG`, `batched-gG`, `…-gG-queue`, or `coded-bal` / `batched-bal` (the
+    balanced split) -> the engine, group and scope flags."""
     m = ARM.fullmatch(arm)
-    if not m or (m.group(1) == "batched" and not m.group(2)) or (m.group(3) and not m.group(2)):
+    if not m:
         raise ValueError(arm)
-    engine, g, queue = m.groups()
-    return ["--engine", engine] + (["--group", g] if g else []) + (["--group-scope", "queue"] if queue else [])
+    engine, g, bal, queue = m.groups()
+    if (engine == "batched" and not (g or bal)) or (queue and not g):
+        raise ValueError(arm)
+    group = ["--group", "balanced"] if bal else (["--group", g] if g else [])
+    return ["--engine", engine] + group + (["--group-scope", "queue"] if queue else [])
 
 
 def common_args() -> list[str]:
@@ -261,7 +301,7 @@ def sat_of(d: Dirs) -> float:
     return json.loads(d.sat.read_text())["qps"]
 
 
-def plan(seeds=SEEDS, rhos=RHOS, cells=ALL_CELLS):
+def plan(seeds=SEEDS, rhos=RHOS, cells=ALL_CELLS, arms_of=arms_of):
     """(run name, cell, rho, seed, arm) of every grid run, in execution order."""
     for i, seed in enumerate(seeds):
         for rho in rhos:
@@ -276,17 +316,25 @@ def plan(seeds=SEEDS, rhos=RHOS, cells=ALL_CELLS):
                     yield f"{cell_name(*cell)}_r{rho}_{base}__s{seed}{rep}", cell, rho, seed, base
 
 
-def grid(d: Dirs, seeds, rhos, cells, rounds: int):
+def grid(d: Dirs, seeds, rhos, cells, rounds: int, arms_of=arms_of):
     sat = sat_of(d)
-    for name, cell, rho, seed, arm in plan(seeds, rhos, cells):
+    for name, cell, rho, seed, arm in plan(seeds, rhos, cells, arms_of):
         yield name, load_cmd(d, name, cell, rho, seed, sat, rounds, arm)
 
 
-def phase_grid(d: Dirs, seeds=SEEDS, rhos=RHOS, cells=ALL_CELLS, rounds: int = ROUNDS) -> None:
-    e3_runs.machine_note("t4 grid")
+def phase_grid(d: Dirs, seeds=SEEDS, rhos=RHOS, cells=ALL_CELLS, rounds: int = ROUNDS, arms_of=arms_of, note: str = "t4 grid") -> None:
+    e3_runs.machine_note(note)
     warm_index()
-    for name, cmd in grid(d, seeds, rhos, cells, rounds):
+    for name, cmd in grid(d, seeds, rhos, cells, rounds, arms_of):
         run(d, name, cmd)
+
+
+def phase_bal(d: Dirs = BAL) -> None:
+    """The acceptance grid of the balanced split (module docs). rho is a
+    fraction of the T4 grid's frozen saturation, measured first if it is
+    not there yet."""
+    phase_sat(FULL)
+    phase_grid(d, rhos=BAL_RHOS, arms_of=bal_arms_of, note="t4 balanced grid")
 
 
 def phase_smoke(state: dict) -> None:
@@ -298,6 +346,8 @@ def phase_smoke(state: dict) -> None:
     phase_sat(d, secs=3, passes=1)
     cells = [("trecrag", "real", 8), ("trecrag", "shuffled", 8), ("bcp", "real", 4)]
     phase_grid(d, seeds=(1,), rhos=(0.5, 0.9), cells=cells, rounds=300)
+    # And the balanced split's arms, the same way (its own directory).
+    phase_grid(SMOKE_BAL, seeds=(1,), rhos=(0.3, 0.9), cells=cells, rounds=300, arms_of=bal_arms_of, note="t4 balanced grid (smoke)")
 
 
 # --------------------------------------------------------------------------- eta
@@ -311,6 +361,11 @@ def run_seconds(rounds: int, rho: float, sat: float, w: float) -> float:
 def t4_eta(sat: float) -> tuple[int, float]:
     runs = [run_seconds(ROUNDS, rho, sat, cell[2]) for _, cell, rho, _, _ in plan()]
     return len(runs), sum(runs) + 3 * 12  # + the three saturation passes
+
+
+def bal_eta(sat: float) -> tuple[int, float]:
+    runs = [run_seconds(ROUNDS, rho, sat, cell[2]) for _, cell, rho, _, _ in plan(rhos=BAL_RHOS, arms_of=bal_arms_of)]
+    return len(runs), sum(runs)
 
 
 def t1_eta(sat: float) -> tuple[int, float]:
@@ -344,6 +399,8 @@ def phase_eta(sat: float | None = None) -> None:
     print(f"saturation {sat:.0f} QPS ({note}); {ROUNDS} measured rounds per run, {RUN_OVERHEAD_S:g} s overhead per run")
     print(f"T1 grid: {n1} runs, {fmt(s1)}")
     print(f"T4 grid: {n4} runs, {fmt(s4)}")
+    nb, sb = bal_eta(sat)
+    print(f"T4 balanced-split acceptance grid (`bal`): {nb} runs, {fmt(sb)}")
     print(f"both, plus the two analyses (~10 min): {fmt(s1 + s4 + 600)}")
     print("(a run's length is its schedule, 2,100 rounds x w / (rho x saturation): half the saturation, twice the time)")
 
@@ -354,17 +411,25 @@ def phase_list() -> None:
     print("cargo build --release")
     print("uv run scripts/t4_runs.py sat && uv run scripts/t4_runs.py grid")
     print("uv run scripts/t4_report.py analyze && uv run scripts/t4_report.py tables")
+    print("# the balanced split's acceptance grid (separate runs, the same saturation):")
+    print("uv run scripts/t4_runs.py bal")
+    print("uv run scripts/t4_report.py analyze --bal && uv run scripts/t4_report.py tables --bal && uv run scripts/t4_report.py accept")
     if not FULL.sat.exists():
         print("# the grid's commands depend on results/t4/saturation.json (phase sat); with SAT = that QPS, each run is:")
         for arm in ("coded", f"coded-g{CONTROL_GROUP}", "batched-g2", f"batched-g{GROUP}", "batched-g8",
-                    f"batched-g{GROUP}-queue", "batched-g8-queue", "batched-g16-queue"):
+                    f"batched-g{GROUP}-queue", "batched-g8-queue", "batched-g16-queue", "batched-bal", "coded-bal"):
             print(f"#   {arm:17s}: target/release/load {' '.join(arm_args(arm))} {' '.join(common_args())} --mode burst "
                   "--tasks-file <cell>.tasks.jsonl --rho <rho> --sat-qps <SAT> --tasks <n> --warmup-secs 1 --seed <seed>")
         print(f"# {sum(1 for _ in plan())} runs:")
         for name, *_ in plan():
             print(f"#   {name}")
+        print(f"# and the balanced split's grid (`bal`), {sum(1 for _ in plan(rhos=BAL_RHOS, arms_of=bal_arms_of))} runs under results/t4/bal/runs:")
+        for name, *_ in plan(rhos=BAL_RHOS, arms_of=bal_arms_of):
+            print(f"#   {name}")
         return
     for _, cmd in grid(FULL, SEEDS, RHOS, ALL_CELLS, ROUNDS):
+        print(" ".join(cmd))
+    for _, cmd in grid(BAL, SEEDS, BAL_RHOS, ALL_CELLS, ROUNDS, bal_arms_of):
         print(" ".join(cmd))
 
 
@@ -387,4 +452,7 @@ if __name__ == "__main__":
         which = ["sat", "grid"]
     e3_runs.MACHINE_LOG = FULL.base / "machine.log"
     for name in which:
-        {"sat": phase_sat, "grid": phase_grid}[name](FULL)
+        if name == "bal":
+            phase_bal()
+        else:
+            {"sat": phase_sat, "grid": phase_grid}[name](FULL)

@@ -86,6 +86,16 @@ members of a group share `worker`, `t_dequeue_ns` and `t_done_ns`.
   `1 − Σ group_list_loads ÷ Σ lists_probed` (0 for an engine that shares
   nothing, and for `g = 1`).
 
+Balanced groups (`load --group balanced`). The group is sized from the
+round at the dequeue: a round of w is cut, by position, into min(c, w)
+near-equal consecutive parts, largest first (c = 3: 2 + 1 + 1 for w = 4,
+3 + 3 + 2 for w = 8), and a free worker takes the head round's queued
+sub-queries up to the next part boundary (`balanced_take`, the mirror of
+`loadgen::balanced_take`). The CSV is that of any grouped run and is analysed
+the same way: with burst arrival the parts do not depend on timing either.
+`simulate_balanced` is the ideal queue that forms these groups itself (the
+replay prediction of `t4_report.py whatif`, and the tests).
+
 Cross-round groups (`load --group g --group-scope queue`). A group may then
 hold sub-queries of several rounds (the next g in the queue, in discipline
 order). Nothing in the CSV changes; what changes is what a group *is*:
@@ -322,6 +332,94 @@ def simulate_queue_scope(arrival, service, rnd, c: int, g: int, group_service=No
         total = sum(s[i:j])
         spans = any(r[m] != r[i] for m in range(i + 1, j))
         d = t + (total if group_service is None else group_service(total, j - i, spans))
+        heapq.heapreplace(free, d)
+        for m in range(i, j):
+            start[m], done[m], job[m] = t, d, j_id
+        i, j_id = j, j_id + 1
+    out = [np.empty(n, dtype=np.float64), np.empty(n, dtype=np.float64), np.empty(n, dtype=np.int64)]
+    out[0][order], out[1][order], out[2][order] = start, done, job
+    return tuple(out)
+
+
+def balanced_take(w: int, pos: int, c: int, cap: int) -> int:
+    """How many sub-queries a free worker takes from a round of `w` whose
+    next unserved sub-query is at position `pos`, with `c` workers and groups
+    of at most `cap`: the mirror of `loadgen::balanced_take`.
+
+    The round is cut, by position, into min(c, w) consecutive parts of
+    ceil(w / parts) or floor(w / parts) sub-queries, the larger ones first;
+    the answer is the distance from `pos` to the end of its part. If the
+    largest part would exceed `cap`, the round is cut into runs of `cap`
+    instead (a fixed group size)."""
+    if not 0 <= pos < w:
+        raise ValueError(f"position {pos} is outside a round of {w}")
+    if c < 1 or cap < 1:
+        raise ValueError("need a worker and a group of at least one")
+    parts = min(c, w)
+    small, larger = divmod(w, parts)  # `larger` parts of small + 1, then the rest of `small`
+    if small + (1 if larger else 0) > cap:
+        return min(cap, w - pos)
+    boundary = larger * (small + 1)
+    if pos < boundary:
+        end = (pos // (small + 1) + 1) * (small + 1)
+    else:
+        end = boundary + ((pos - boundary) // small + 1) * small
+    return end - pos
+
+
+def balanced_parts(w: int, c: int, cap: int) -> list[int]:
+    """The groups a round of `w` is served in under the balanced split."""
+    out, pos = [], 0
+    while pos < w:
+        out.append(balanced_take(w, pos, c, cap))
+        pos += out[-1]
+    return out
+
+
+def simulate_balanced(arrival, service, rnd, c: int, cap: int = 4, group_service=None):
+    """Ideal c-server FIFO queue with the **balanced split**
+    (`load --group balanced`, cap `cap`): whenever a server is free and
+    something is queued, it takes the head round's queued sub-queries up to
+    the next boundary of that round's balanced partition (`balanced_take`)
+    and holds them for one group service time; all of them complete
+    together. It never waits for a sub-query that has not been released and
+    never takes sub-queries of two rounds.
+
+    A sub-query's round is `rnd`; its position is its rank among the rows of
+    its round in the input order, and the round's width is their number
+    (rows of one round must share an arrival time, as a burst does).
+    `group_service(total, n)` gives the group's service time from the sum of
+    its members' service times and its size; the default is the sum
+    (grouping without a saving).
+
+    Returns (start, done, job) in the input order; `job` numbers the groups
+    in the order they were served.
+    """
+    arrival = np.asarray(arrival, dtype=np.float64)
+    order = np.argsort(arrival, kind="stable")
+    a = arrival[order].tolist()
+    s = np.asarray(service, dtype=np.float64)[order].tolist()
+    r = np.asarray(rnd)[order].tolist()
+    n = len(a)
+    width: dict = {}
+    for x in r:
+        width[x] = width.get(x, 0) + 1
+    seen: dict = {}
+    pos = [0] * n
+    for i, x in enumerate(r):
+        pos[i] = seen.get(x, 0)
+        seen[x] = pos[i] + 1
+    free = [-math.inf] * c
+    start, done, job = [0.0] * n, [0.0] * n, [0] * n
+    i = j_id = 0
+    while i < n:
+        t = max(free[0], a[i])
+        take = balanced_take(width[r[i]], pos[i], c, cap)
+        j = i + 1
+        while j < n and j - i < take and r[j] == r[i] and a[j] <= t:
+            j += 1
+        total = sum(s[i:j])
+        d = t + (total if group_service is None else group_service(total, j - i))
         heapq.heapreplace(free, d)
         for m in range(i, j):
             start[m], done[m], job[m] = t, d, j_id

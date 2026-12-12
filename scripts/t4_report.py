@@ -4,9 +4,10 @@
 # ///
 """T4 report: the burst-batched scan under load.
 
-    uv run scripts/t4_report.py analyze [--smoke]   # results/t4/points/<point>.json
-    uv run scripts/t4_report.py tables  [--smoke]   # results/t4/report.md
-    uv run scripts/t4_report.py savings             # results/t4/group_savings.json (roundbench on groups of 2, 4, 8)
+    uv run scripts/t4_report.py analyze [--smoke] [--bal]   # results/t4/points/<point>.json
+    uv run scripts/t4_report.py tables  [--smoke] [--bal]   # results/t4/report.md
+    uv run scripts/t4_report.py accept  [--smoke]   # results/t4/bal/acceptance.md: the balanced split's acceptance test
+    uv run scripts/t4_report.py savings             # results/t4/group_savings.json (roundbench on groups of 2, 3, 4, 8)
     uv run scripts/t4_report.py savings-cross       # results/t4/group_savings_cross.json (two whole rounds per group)
     uv run scripts/t4_report.py whatif              # results/t4/whatif.md  (no T4 run needed: replays E3's traces)
     uv run scripts/t4_report.py rerank-profile      # results/t4/rerank_profile.md (would a shared tier-2 rerank pay?)
@@ -20,9 +21,11 @@ Arms (scripts/t4_runs.py): `coded` is the baseline, one sub-query per
 dequeue; `batched-gG` hands a worker up to G queued sub-queries of one round
 and scans their lists once; `coded-gG` groups the same way without sharing;
 `batched-gG-queue` is the separately labelled cross-round variant
-(`--group-scope queue`): the next G queued sub-queries of any round. All arms
-of a point were offered the same sub-query rate with the same arrival
-schedule.
+(`--group-scope queue`): the next G queued sub-queries of any round;
+`batched-bal` sizes the group from the round (`--group balanced`: a round of
+w cut into min(c, w) near-equal parts) and `coded-bal` is its control
+without sharing. All arms of a point were offered the same sub-query rate
+with the same arrival schedule.
 
 How a gain is judged (PLAN §4.4, as in T1). Arms ran back to back within
 each seed, so the comparison is paired by seed:
@@ -41,6 +44,20 @@ and nothing is shed, so recall is that of the offline run at the same index
 and parameters, the same for every arm. It is printed per point from the
 sub-queries the run actually served.
 
+`--bal` reads the acceptance grid of the balanced split (`t4_runs.py bal`,
+under results/t4/bal/): coded, its A/A copy, batched-bal and coded-bal on
+every cell. `accept` applies the acceptance test of docs/eval.md §7c to it:
+
+    for every cell x rho x percentile (round p50, p95, p99), with
+    d(seed) = batched-bal(seed) / coded(seed) - 1 over the five paired seeds:
+        pass  if  median(d) <= 0
+        pass  if  0 < median(d) < the cell's largest A/A per-seed change
+                  (of that rho and percentile)  and  fewer than 4 of 5 seeds
+                  are positive
+        fail  otherwise
+    and coded-bal (the same grouping without the shared scan) must be within
+    +4% at p50: median per-seed change of round p50 <= +4% in every cell.
+
 `savings` and `whatif` are the prediction made before any timed T4 run:
 
     savings  roundbench (one thread) on the rounds of the load test cut into
@@ -49,11 +66,14 @@ sub-queries the run actually served.
     whatif   E3's recorded FIFO traces replayed with grouped service: each
              round's sub-queries in runs of g, one job per group, lasting
              the sum of its members' recorded service times x (1 - saving).
+             The balanced arm replays the same traces with the round cut
+             into its balanced parts (`analyze_load.simulate_balanced`).
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -78,21 +98,35 @@ NAME = re.compile(r"(subq-(\w+?)_(real|shuffled)_w(\d+))_r([\d.]+)_([\w-]+?)__s(
 # g = 4 as in the round-scope arm, and g = 2w, the size at which a group can
 # hold two whole rounds (scripts/t4_runs.py).
 QUEUE_GS = {4: (4, 8), 8: (4, 16)}
+# Group sizes `savings` measures: the fixed-g arms (2, 4, 8) and 3, the
+# larger part of the balanced split of a round of 8 over three workers.
+SAVING_GS = (2, 3, 4, 8)
+# The replay grid of `whatif`: E3's loads, three workers, and the group cap
+# of `--group balanced` (loadgen::BALANCED_DEFAULT_CAP).
+WHATIF_RHOS = (0.3, 0.5, 0.7, 0.8, 0.9)
+WHATIF_C = 3
+BALANCED_CAP = 4
 INDEX = "data/index/msmarco_n2200_s1.2_b6"
 QUERIES = "data/workloads/subq/queries.256.f16"
 
 
-def dirs(smoke: bool):
+def dirs(smoke: bool, bal: bool = False):
+    """(base, runs, points) of the T4 grid, or with `bal` of the balanced
+    split's acceptance grid (its own runs, the same frozen saturation)."""
     base = T4 / ("smoke" if smoke else "")
+    if bal:
+        base = base / "bal"
     return base, base / "runs", base / "points"
 
 
 def arm_key(arm: str):
-    """Sort key: coded arms, then batched by group size, the round scope before the queue scope."""
-    m = re.fullmatch(r"(coded|batched)(?:-g(\d+))?(-queue)?", arm)
+    """Sort key: coded arms, then batched; the balanced split before the
+    fixed group sizes, the round scope before the queue scope."""
+    m = re.fullmatch(r"(coded|batched)(?:-g(\d+)|-(bal))?(-queue)?", arm)
     if not m:
-        return (2, 0, arm)
-    return (int(m.group(1) != "coded"), int(m.group(2) or 1), bool(m.group(3)))
+        return (2, 0.0, False, arm)
+    size = 1.5 if m.group(3) else float(m.group(2) or 1)
+    return (int(m.group(1) != "coded"), size, bool(m.group(4)), arm)
 
 
 # --------------------------------------------------------------------------- analyze
@@ -109,7 +143,7 @@ def discover(runs: Path) -> dict[str, list[Path]]:
 
 
 def cmd_analyze(args) -> None:
-    _, runs, points = dirs(args.smoke)
+    _, runs, points = dirs(args.smoke, args.bal)
     points.mkdir(parents=True, exist_ok=True)
     os.chdir(ROOT)  # the summaries name their CSVs relative to the repository
     for name, paths in discover(runs).items():
@@ -174,11 +208,12 @@ def delta_cell(pt: dict, ref: dict, k: str) -> str:
 
 
 def cmd_tables(args) -> None:
-    base, _, points = dirs(args.smoke)
+    base, _, points = dirs(args.smoke, args.bal)
     pts = {p.stem: json.loads(p.read_text()) for p in sorted(points.glob("*.json"))}
     if not pts:
         sys.exit(f"no analysed points in {points} (run `t4_report.py analyze` first)")
-    sat = json.loads((base / "saturation.json").read_text())
+    # The acceptance grid has no saturation of its own: rho is on the T4 grid's scale.
+    sat = json.loads((dirs(args.smoke)[0] / "saturation.json").read_text())
     cell_order = lambda c: (int(c.rsplit("_w", 1)[1]), "shuffled" in c, c)  # noqa: E731
     cells = sorted({p["cell"] for p in pts.values()}, key=cell_order)
     rhos = sorted({NAME.fullmatch(r).group(5) for p in pts.values() for r in p["runs"]}, key=float)
@@ -202,7 +237,10 @@ def cmd_tables(args) -> None:
           "round and scans their lists once. `coded-gG` = the same grouping without a shared scan (what serialising "
           "costs by itself). **`batched-gG-queue` = cross-round groups** (`--group-scope queue`, a separately "
           "labelled variant): the worker takes the next G queued sub-queries of *any* round, in queue order; it "
-          "still never waits for one to arrive. Members of a group complete together (no streaming of results); "
+          "still never waits for one to arrive. **`batched-bal` = the balanced split** (`--group balanced`): the "
+          "group is sized from the round at the dequeue, a round of w cut into min(c, w) near-equal parts "
+          "(2 + 1 + 1 for w = 4, 3 + 3 + 2 for w = 8 with three workers); `coded-bal` is the same grouping without "
+          "a shared scan. Members of a group complete together (no streaming of results); "
           "round latency is always each sub-query's own round's.",
           "- **group** = mean group size realised; **x-round** = share of the multi-member groups whose members come "
           "from more than one round (0 by construction unless the scope is `queue`); **shared** = shared-scan "
@@ -259,19 +297,111 @@ def cmd_tables(args) -> None:
     print(f"wrote {out}")
 
 
+# --------------------------------------------------------------------------- acceptance of the balanced split
+
+ACCEPT_KS = ("round_p50", "round_p95", "round_p99")
+ACCEPT_SEEDS = 5
+ACCEPT_CONTROL_P50 = 0.04  # coded-bal: grouping without the shared scan may cost this much at p50
+
+
+def acceptance(pts: dict, arm: str = "batched-bal", control: str = "coded-bal", n_seeds: int = ACCEPT_SEEDS) -> dict:
+    """The acceptance test of the balanced split (module docs; docs/eval.md
+    §7c) on analysed points `{name: point}` named `<cell>_r<rho>_<arm>`.
+
+    Returns {"pass": bool, "complete": bool, "checks": [...], "control": [...]}:
+    one check per (cell, rho, percentile) with the per-seed changes of `arm`
+    against `coded`, their median, the cell's largest A/A per-seed change
+    and the outcome; one control row per (cell, rho) for `control` at p50.
+    A check whose points or seeds are missing is `incomplete`, and an
+    incomplete test does not pass."""
+    cells = sorted({(p["cell"], NAME.fullmatch(p["runs"][0]).group(5)) for p in pts.values()}, key=lambda x: (x[0], float(x[1])))
+    checks, controls = [], []
+    for cell, rho in cells:
+        ref, aa = pts.get(f"{cell}_r{rho}_coded"), pts.get(f"{cell}_r{rho}_coded@b")
+        pt, ctl = pts.get(f"{cell}_r{rho}_{arm}"), pts.get(f"{cell}_r{rho}_{control}")
+        for k in ACCEPT_KS:
+            row = {"cell": cell, "rho": rho, "k": k}
+            d = seed_deltas(pt, ref, k) if pt and ref else []
+            a = seed_deltas(aa, ref, k) if aa and ref else []
+            if len(d) < n_seeds or len(a) < n_seeds:
+                row.update(outcome="incomplete", seeds=d, aa=a)
+            else:
+                med, floor, positive = float(np.median(d)), max(abs(x) for x in a), sum(1 for x in d if x > 0)
+                if med <= 0:
+                    outcome = "pass"
+                elif med < floor and positive < math.ceil(0.8 * len(d)):
+                    outcome = "pass (within A/A)"
+                else:
+                    outcome = "fail"
+                row.update(outcome=outcome, median=med, aa_largest=floor, positive_seeds=positive, seeds=d, aa=a)
+            checks.append(row)
+        d = seed_deltas(ctl, ref, "round_p50") if ctl and ref else []
+        row = {"cell": cell, "rho": rho, "k": "round_p50", "seeds": d}
+        if len(d) < n_seeds:
+            row.update(outcome="incomplete")
+        else:
+            med = float(np.median(d))
+            row.update(outcome="pass" if med <= ACCEPT_CONTROL_P50 else "fail", median=med)
+        controls.append(row)
+    rows = checks + controls
+    complete = bool(rows) and all(r["outcome"] != "incomplete" for r in rows)
+    return {"pass": complete and all(r["outcome"].startswith("pass") for r in rows), "complete": complete,
+            "arm": arm, "control": control, "checks": checks, "controls": controls}
+
+
+def cmd_accept(args) -> None:
+    base, _, points = dirs(args.smoke, True)
+    pts = {p.stem: json.loads(p.read_text()) for p in sorted(points.glob("*.json"))}
+    if not pts:
+        sys.exit(f"no analysed points in {points} (run `t4_runs.py bal`, then `t4_report.py analyze --bal`)")
+    res = acceptance(pts, n_seeds=1 if args.smoke else ACCEPT_SEEDS)
+    pc = lambda x: f"{100 * x:+.1f}%"  # noqa: E731
+    L = [f"# T4: acceptance of the balanced split ({'smoke: never a result' if args.smoke else 'Mac, provisional'})", "",
+         "The test of docs/eval.md §7c. Per-seed change of round latency against `coded` of the same seed and schedule; "
+         "a cell passes a percentile if the median change is ≤ 0, or is positive but below the cell's largest A/A "
+         "per-seed change with fewer than 4 of 5 seeds positive. `coded-bal` must be within +4% at p50. "
+         "Ids are bit-identical by the test suite at the commit of the runs (`cargo test --release`), not by this report.", "",
+         f"**{'PASS' if res['pass'] else 'FAIL' if res['complete'] else 'INCOMPLETE'}**: "
+         f"{sum(r['outcome'].startswith('pass') for r in res['checks'])} of {len(res['checks'])} cell × ρ × percentile checks pass "
+         f"({sum(r['outcome'] == 'pass (within A/A)' for r in res['checks'])} of them within A/A, "
+         f"{sum(r['outcome'] == 'incomplete' for r in res['checks'])} incomplete); "
+         f"control: {sum(r['outcome'] == 'pass' for r in res['controls'])} of {len(res['controls'])}.", "",
+         "| cell | ρ | percentile | batched-bal: median (lowest to highest seed) | seeds > 0 | largest A/A | outcome |",
+         "|---|---:|---|---|---:|---:|---|"]
+    for r in res["checks"]:
+        if r["outcome"] == "incomplete":
+            L.append(f"| {r['cell']} | {r['rho']} | {r['k']} | {len(r['seeds'])} seed(s), A/A {len(r['aa'])} | – | – | incomplete |")
+        else:
+            L.append(f"| {r['cell']} | {r['rho']} | {r['k']} | {pc(r['median'])} ({pc(min(r['seeds']))} to {pc(max(r['seeds']))}) | "
+                     f"{r['positive_seeds']} of {len(r['seeds'])} | {pc(r['aa_largest'])} | "
+                     f"{'**fail**' if r['outcome'] == 'fail' else r['outcome']} |")
+    L += ["", "| cell | ρ | coded-bal: Δ round p50, median (lowest to highest seed) | outcome (≤ +4%) |", "|---|---:|---|---|"]
+    for r in res["controls"]:
+        L.append(f"| {r['cell']} | {r['rho']} | " + (f"{pc(r['median'])} ({pc(min(r['seeds']))} to {pc(max(r['seeds']))})"
+                                                    if "median" in r else f"{len(r['seeds'])} seed(s)") +
+                 f" | {'**fail**' if r['outcome'] == 'fail' else r['outcome']} |")
+    (base / "acceptance.md").write_text("\n".join(L) + "\n")
+    (base / "acceptance.json").write_text(json.dumps(res, indent=1) + "\n")
+    print(f"{'PASS' if res['pass'] else 'FAIL' if res['complete'] else 'INCOMPLETE'}: wrote {base / 'acceptance.md'}")
+
+
 # --------------------------------------------------------------------------- savings (roundbench on groups)
 
 
 def split_tasks(src_file: Path, g: int, out: Path) -> int:
     """Cut every round of a tasks file into consecutive groups of `g`: the
-    groups a worker is handed with `--group g`. Returns the number of groups."""
+    groups a worker is handed with `--group g`. Only whole groups: where `g`
+    does not divide the round (g = 3), the shorter remainder is left out, so
+    the file measures groups of exactly `g` (the balanced split of a round
+    of 8, 3 + 3 + 2, is two of these and one group of 2). Returns the number
+    of groups."""
     lines = []
     for line in src_file.read_text().splitlines():
         if not line.strip():
             continue
         t = json.loads(line)
         for r in t["rounds"]:
-            for at in range(0, len(r), g):
+            for at in range(0, len(r) - g + 1, g):
                 lines.append(json.dumps({"task_id": f"{t['task_id']}-g{g}-{at // g}", "source": t.get("source", ""),
                                          "rounds": [r[at:at + g]]}))
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -297,7 +427,7 @@ def cmd_savings(args) -> None:
         for kind in ("real", "shuffled"):
             for w in (4, 8):
                 orig = ROOT / e3_runs.tasks_file(src, kind, w)
-                for g in (2, 4, 8):
+                for g in SAVING_GS:
                     if g > w:
                         continue
                     if g == w:
@@ -503,6 +633,7 @@ def load_savings() -> tuple[dict, dict]:
 # --------------------------------------------------------------------------- what-if (no T4 run needed)
 
 
+@functools.lru_cache(maxsize=None)
 def e3_point(src: str, kind: str, w: int, rho: float):
     paths = [E3_RUNS / f"subq-{src}_{kind}_w{w}_burst_r{rho}__s{s}.json" for s in (1, 2, 3, 4, 5)]
     loaded = [al.load_run(p) for p in paths if p.exists()]
@@ -532,8 +663,9 @@ def replay_grouped(df, g: int, saving: float, c: int) -> np.ndarray:
 
 def group_saving(saving: dict, src: str, kind: str, w: int, n: int) -> float:
     """Service saved by a group of `n` sub-queries of (src, kind, w) rounds:
-    measured for n = 2, 4, 8 (`savings`), 0 for a single query, linear in
-    between (a group of 3 lies between the groups of 2 and of 4)."""
+    measured for n = 2, 3, 4, 8 (`savings`), 0 for a single query, linear
+    between the measured sizes (a table without the groups of 3 puts them
+    between the groups of 2 and of 4)."""
     if n <= 1:
         return 0.0
     known = sorted(g for (s_, k_, w_, g) in saving if (s_, k_, w_) == (src, kind, w))
@@ -545,6 +677,66 @@ def group_saving(saving: dict, src: str, kind: str, w: int, n: int) -> float:
         return saving[(src, kind, w, lo)]
     a, b = saving[(src, kind, w, lo)], saving[(src, kind, w, hi)]
     return a + (b - a) * (n - lo) / (hi - lo)
+
+
+def replay_balanced(df, saving: dict | None, src: str, kind: str, w: int, c: int, cap: int = BALANCED_CAP, scale: float = 1.0,
+                    interpolate: bool = False):
+    """Completion time of every sub-query under the **balanced split**
+    (`--group balanced`): an ideal `c`-server FIFO queue in which a free
+    server takes the head round's sub-queries up to the next boundary of the
+    round's balanced partition (`analyze_load.simulate_balanced`; c = 3:
+    2 + 1 + 1 for w = 4, 3 + 3 + 2 for w = 8). A group of n lasts the sum of
+    its members' recorded service times × (1 − saving of a group of n);
+    `saving=None` is the grouping without a saving (the control arm
+    `coded-bal`), `scale` multiplies every saving (sensitivity), and
+    `interpolate` ignores the measured groups of 3 and puts them on the line
+    between the groups of 2 and 4, as the design simulation did before they
+    were measured. Returns (done, mean group size)."""
+    table = saving
+    if saving is not None and interpolate:
+        table = {k: v for k, v in saving.items() if k[3] != 3}
+
+    def service(total: float, n: int) -> float:
+        if table is None:
+            return total
+        return total * (1.0 - scale * group_saving(table, src, kind, w, n))
+
+    _, done, job = al.simulate_balanced(df["t_intended_ns"].to_numpy(), df["service"].to_numpy(dtype=np.float64),
+                                        df["rid"].to_numpy(), c, cap, service)
+    return done, float(len(job) / (int(job.max()) + 1))
+
+
+def balanced_cells(saving: dict, rhos=WHATIF_RHOS, c: int = WHATIF_C, variants: dict | None = None) -> dict:
+    """The replay of the balanced split on every E3 cell: for each variant
+    (keyword arguments of `replay_balanced`; default: the measured savings
+    and the control without a saving), `{(kind, w, rho): {"seeds": array of
+    shape (sources × seeds, 3), "median": [Δp50, Δp95, Δp99], "group": mean
+    group size}}`, the changes being relative to the replayed FIFO baseline
+    of the same seed. The convention of whatif.md §3: the median over the
+    per-seed changes of a cell, two sources × five seeds."""
+    variants = variants or {"balanced": {}, "grouping only": {"no_saving": True}}
+    out: dict = {name: {} for name in variants}
+    for kind in ("real", "shuffled"):
+        for w in (4, 8):
+            for rho in rhos:
+                acc: dict = {name: ([], []) for name in variants}
+                for src in ("trecrag", "bcp"):
+                    df = e3_point(src, kind, w, rho)
+                    if df is None:
+                        continue
+                    base = round_stats(df, replay_grouped(df, 1, 0.0, c))
+                    for name, kw in variants.items():
+                        kw = dict(kw)
+                        table = None if kw.pop("no_saving", False) else saving
+                        done, size = replay_balanced(df, table, src, kind, w, c, **kw)
+                        st = round_stats(df, done)
+                        acc[name][0].append(np.array([st["per_run"][r] / base["per_run"][r] - 1 for r in base["per_run"]]))
+                        acc[name][1].append(size)
+                for name, (changes, sizes) in acc.items():
+                    if changes:
+                        seeds = np.concatenate(changes)
+                        out[name][(kind, w, rho)] = {"seeds": seeds, "median": np.median(seeds, axis=0), "group": float(np.mean(sizes))}
+    return out
 
 
 def load_cross_savings() -> tuple[dict, dict]:
@@ -614,13 +806,122 @@ def fmt_change(x: dict) -> str:
     return f"{x['median'] * 100:+.0f}% ({x['min'] * 100:+.0f} to {x['max'] * 100:+.0f}); {x['pooled'] * 100:+.0f}%"
 
 
+BALANCED_VARIANTS = {
+    "balanced": {},
+    "grouping only": {"no_saving": True},
+    "half the saving": {"scale": 0.5},
+    "groups of 3 interpolated": {"interpolate": True},
+}
+_balanced_cache: dict = {}
+
+
+def balanced_all(saving: dict, rhos, c: int) -> dict:
+    key = (id(saving), tuple(rhos), c)
+    if key not in _balanced_cache:
+        _balanced_cache[key] = balanced_cells(saving, rhos, c, BALANCED_VARIANTS)
+    return _balanced_cache[key]
+
+
+def balanced_verdict(cells: dict) -> dict:
+    """Over the cells (kind × w × ρ) and the three percentiles: how many
+    cell medians are above zero, the worst one, and how many single
+    (seed, percentile) changes are above +2%."""
+    worst, where, positive, n, single, n_single, worst_seed = -math.inf, None, 0, 0, 0, 0, -math.inf
+    for (kind, w, rho), cell in sorted(cells.items()):
+        for i, k in enumerate(("p50", "p95", "p99")):
+            m = float(cell["median"][i])
+            n += 1
+            positive += m > 0
+            if m > worst:
+                worst, where = m, f"{kind} w{w} ρ {rho} {k}"
+        single += int((cell["seeds"] > 0.02).sum())
+        n_single += cell["seeds"].size
+        worst_seed = max(worst_seed, float(cell["seeds"].max()))
+    return {"cells": n, "cells_above_zero": int(positive), "worst_cell_median": worst, "worst_cell": where,
+            "seed_changes": n_single, "seed_changes_above_2pct": single, "worst_seed_change": worst_seed}
+
+
+def balanced_summary(saving: dict, rhos, c: int) -> dict:
+    out = {}
+    for name, cells in balanced_all(saving, rhos, c).items():
+        out[name] = {"verdict": balanced_verdict(cells),
+                     "cells": [{"kind": kind, "w": w, "rho": rho, "d_p50": float(x["median"][0]), "d_p95": float(x["median"][1]),
+                                "d_p99": float(x["median"][2]),
+                                "d_range": [[float(x["seeds"][:, i].min()), float(x["seeds"][:, i].max())] for i in range(3)],
+                                "mean_group_size": x["group"]}
+                               for (kind, w, rho), x in sorted(cells.items())]}
+    return out
+
+
+def balanced_section(saving: dict, sfile: dict, rhos, c: int) -> list[str]:
+    """§4 of whatif.md: the balanced split, every cell, with its controls."""
+    res = balanced_all(saving, rhos, c)
+    s3 = {(r["src"], r["kind"]): r["saving"] for r in sfile["rows"] if r["w"] == 8 and r["g"] == 3}
+    interp = {k: group_saving({kk: v for kk, v in saving.items() if kk[3] != 3}, k[0], k[1], 8, 3) for k in s3}
+    L = ["## 4. The balanced split (`--group balanced`): every cell", "",
+         "**A replay prediction, like everything above.** The rule: a round of w is cut, by position, into min(c, w) "
+         f"consecutive parts whose sizes differ by at most one, largest first (c = {c}: "
+         f"{' + '.join(map(str, al.balanced_parts(4, c, BALANCED_CAP)))} for w = 4, "
+         f"{' + '.join(map(str, al.balanced_parts(8, c, BALANCED_CAP)))} for w = 8), and a free worker takes the head round's "
+         "sub-queries up to the next part boundary. No worker idles while a round has work, and no group is longer than "
+         "the ⌈w/c⌉ waves FIFO needs for the round. Replayed by `analyze_load.simulate_balanced` on the same traces; a "
+         "group of n is credited the saving measured for groups of n in §1 (groups of 3 are measured, not interpolated: "
+         + ", ".join(f"{src} {kind} {100 * s3[(src, kind)]:.1f}% (the line between 2 and 4 gave {100 * interp[(src, kind)]:.1f}%)"
+                     for (src, kind) in sorted(s3)) + ").", "",
+         "Median over the ten per-seed changes of a cell (two sources × five seeds); for p95 the lowest and highest seed.", "",
+         "| rounds | w | arm | " + " | ".join(f"ρ {r}: Δp50 / Δp95 (range) / Δp99" for r in rhos) + " | mean group |",
+         "|---|---:|---|" + "---|" * (len(rhos) + 1)]
+    labels = {"balanced": "**batched-bal** (measured savings)", "grouping only": "coded-bal (grouping only, no saving)",
+              "half the saving": "batched-bal, half the saving", "groups of 3 interpolated": "batched-bal, groups of 3 interpolated"}
+    for kind in ("real", "shuffled"):
+        for w in (4, 8):
+            for name in BALANCED_VARIANTS:
+                if name == "groups of 3 interpolated" and 3 not in al.balanced_parts(w, c, BALANCED_CAP):
+                    continue
+                cells, sizes = [], []
+                for rho in rhos:
+                    x = res[name].get((kind, w, rho))
+                    if x is None:
+                        cells.append("–")
+                        continue
+                    m, sd = x["median"] * 100, x["seeds"] * 100
+                    cells.append(f"{m[0]:+.1f}% / {m[1]:+.1f}% ({sd[:, 1].min():+.0f} to {sd[:, 1].max():+.0f}) / {m[2]:+.1f}%")
+                    sizes.append(x["group"])
+                L.append(f"| {kind} | {w} | {labels[name]} | " + " | ".join(cells) + f" | {np.mean(sizes):.2f} |")
+    L += ["", "| arm | cell medians above 0 | worst cell median | single (seed, percentile) changes above +2% | worst single seed |",
+          "|---|---:|---|---:|---:|"]
+    for name in BALANCED_VARIANTS:
+        v = balanced_verdict(res[name])
+        L.append(f"| {labels[name]} | {v['cells_above_zero']} of {v['cells']} | {100 * v['worst_cell_median']:+.1f}% ({v['worst_cell']}) | "
+                 f"{v['seed_changes_above_2pct']} of {v['seed_changes']} | {100 * v['worst_seed_change']:+.0f}% |")
+    v = balanced_verdict(res["balanced"])
+    ctl = balanced_verdict(res["grouping only"])
+    ok = v["cells_above_zero"] == 0
+    L += ["",
+          (f"**Prediction: no percentile worse.** All {v['cells']} cell medians (p50 / p95 / p99 × ρ × w × real / shuffled) are "
+           f"at or below zero; the one closest to zero is {100 * v['worst_cell_median']:+.1f}% ({v['worst_cell']})." if ok else
+           f"**The prediction \"no percentile worse\" does not hold in the replay**: {v['cells_above_zero']} of {v['cells']} cell "
+           f"medians are above zero, the worst {100 * v['worst_cell_median']:+.1f}% ({v['worst_cell']})."),
+          f"Single seeds can still be worse: {v['seed_changes_above_2pct']} of the {v['seed_changes']} per-seed changes are above "
+          f"+2% (the worst {100 * v['worst_seed_change']:+.0f}%), so the timed grid is judged on cell medians against its A/A "
+          "pairs (docs/eval.md §7c).", "",
+          f"The control says where the gain comes from. Grouping alone costs a little (coded-bal: up to "
+          f"{100 * ctl['worst_cell_median']:+.1f}% on a cell median, {ctl['worst_cell']}): the parts of a round complete "
+          "together instead of one by one, and a part of 3 holds its worker as long as three singles. Everything below "
+          "zero in the batched-bal rows is the scan saving, so it scales with it (the half-saving rows), and rounds of 4 "
+          "gain least: with three workers only one of their three groups has two members.", "",
+          "What the replay cannot show is listed at the top of this file; all of it applies. In particular the saving "
+          "is the single-thread one, and the service times are those recorded with single sub-queries per dequeue.", ""]
+    return L
+
+
 def cmd_whatif(args) -> None:
     """Predicted effect of the batched scan on round latency, from E3's
     recorded runs. A simulation labelled as such; see the module docs."""
     os.chdir(ROOT)
     saving, sfile = load_savings()
     cross, cfile = load_cross_savings()
-    rhos, c = (0.5, 0.7, 0.8, 0.9), 3
+    rhos, c = WHATIF_RHOS, WHATIF_C
     dirty = (sfile.get("machine") or {}).get("dirty")
     out_rows = []
     L = ["# T4 what-if: predicted round latency with the burst-batched scan", "",
@@ -630,7 +931,9 @@ def cmd_whatif(args) -> None:
          "FIFO queue (`analyze_load.simulate_fifo`), once as recorded and once with **grouped service**: every "
          "round's sub-queries in consecutive groups of g, one job per group on one worker, lasting the sum of its "
          "members' recorded service times × (1 − saving), all members done together. That is what "
-         "`load --engine batched --group g` does (docs/eval.md §7c). The rows **scope = queue** are the "
+         "`load --engine batched --group g` does (docs/eval.md §7c). The rows **balanced** are "
+         "`--group balanced`: the round cut into min(c, w) near-equal parts (2 + 1 + 1 for w = 4, 3 + 3 + 2 for "
+         "w = 8), each part one job (§4). The rows **scope = queue** are the "
          "cross-round variant (`--group-scope queue`): an ideal queue in which a free server takes the next up to "
          "g released sub-queries of *any* round. A one-round group is credited the saving of its own rounds, a "
          "group of two whole rounds the saving measured for exactly that (§1b). Times in ms. Changes are relative to the "
@@ -645,7 +948,8 @@ def cmd_whatif(args) -> None:
          "~1.5× from ρ 0.3 to 0.9), which favours batching and is not credited either.", "",
          "## 1. The saving per group (measured, one thread)", "",
          f"`uv run scripts/t4_report.py savings`: roundbench at nprobe {sfile['nprobe']}, k′ 2000, on the load test's "
-         "rounds cut into the groups a worker is handed (groups of g out of rounds of w; g = w is the whole round). "
+         "rounds cut into the groups a worker is handed (groups of g out of rounds of w; g = w is the whole round; "
+         "for g = 3 the whole groups of three only, two per round of 8 and one per round of 4). "
          f"Machine state: {'DIRTY, provisional: ' + '; '.join(dirty) if dirty else 'clean (AC, Low Power Mode off, caffeinated)'}.", "",
          "| rounds | w | group of | groups | unbatched ms per group | batched ms per group | service saved | shared-scan fraction |",
          "|---|---:|---:|---:|---:|---:|---:|---:|"]
@@ -715,6 +1019,27 @@ def cmd_whatif(args) -> None:
                         first = False
                         L.append(f"{lead} batched g = {g} (−{100 * s:.1f}%) | {ms(st['p50'])} / {ms(st['p95'])} / {ms(st['p99'])} | "
                                  f"{d50['median'] * 100:+.0f}% | {fmt_change(d95)} | {fmt_change(d99)} | {row['grouping_only_d_p95'] * 100:+.0f}% |")
+                    # The balanced split (`--group balanced`): the parts of the round.
+                    done, mean_size = replay_balanced(df, saving, src, kind, w, c)
+                    st = round_stats(df, done)
+                    only = round_stats(df, replay_balanced(df, None, src, kind, w, c)[0])
+                    d50, d95, d99 = (change(base, st, k) for k in ("p50", "p95", "p99"))
+                    parts = al.balanced_parts(w, c, BALANCED_CAP)
+                    credit = ", ".join(f"−{100 * group_saving(saving, src, kind, w, n):.1f}% of {n}" for n in sorted(set(parts), reverse=True) if n > 1)
+                    row = {"src": src, "kind": kind, "w": w, "rho": rho, "g": "balanced", "scope": "round", "parts": parts,
+                           "saving_by_size": {str(n): group_saving(saving, src, kind, w, n) for n in sorted(set(parts))},
+                           "mean_group_size": mean_size, "rounds": base["n"],
+                           "baseline_ms": [base[k] / 1e6 for k in ("p50", "p95", "p99")],
+                           "batched_ms": [st[k] / 1e6 for k in ("p50", "p95", "p99")],
+                           "d_p50": d50, "d_p95": d95, "d_p99": d99,
+                           "grouping_only_d_p50": change(base, only, "p50")["median"],
+                           "grouping_only_d_p95": change(base, only, "p95")["median"],
+                           "grouping_only_d_p99": change(base, only, "p99")["median"]}
+                    out_rows.append(row)
+                    summary[(kind, w, "balanced", "round", rho)].append(row)
+                    L.append(f"| | | | | | | batched balanced, {' + '.join(map(str, parts))} ({credit}) | "
+                             f"{ms(st['p50'])} / {ms(st['p95'])} / {ms(st['p99'])} | {d50['median'] * 100:+.0f}% | {fmt_change(d95)} | "
+                             f"{fmt_change(d99)} | {row['grouping_only_d_p95'] * 100:+.0f}% |")
                     # The cross-round variant (`--group-scope queue`): the arms of the grid.
                     for g in QUEUE_GS[w]:
                         done, mean_size, x_round = replay_queue_scope(df, g, saving, src, kind, w, c, cross)
@@ -746,8 +1071,8 @@ def cmd_whatif(args) -> None:
     summ_out = []
     for kind in ("real", "shuffled"):
         for w in (4, 8):
-            for g, scope in ((2, "round"), (4, "round"), (4, "queue"), (8, "round"), (8, "queue"), (16, "queue")):
-                if (scope == "round" and g > w) or (scope == "queue" and g not in QUEUE_GS[w]):
+            for g, scope in (("balanced", "round"), (2, "round"), (4, "round"), (4, "queue"), (8, "round"), (8, "queue"), (16, "queue")):
+                if g != "balanced" and ((scope == "round" and g > w) or (scope == "queue" and g not in QUEUE_GS[w])):
                     continue
                 cells = []
                 for rho in rhos:
@@ -798,9 +1123,11 @@ def cmd_whatif(args) -> None:
           "groups are two rounds. Compare the `8 (queue)` row with `4` at w = 4 and `16 (queue)` with `8` at w = 8.",
           "- What the replay cannot credit is the same as above, plus one thing in favour of large groups: fewer, "
           "longer scans leave the other workers' memory bandwidth alone for longer. The timed grid decides.", ""]
+    L += balanced_section(saving, sfile, rhos, c)
     (T4 / "whatif.md").write_text("\n".join(L) + "\n")
     (T4 / "whatif.json").write_text(json.dumps(
-        {"savings": sfile, "savings_cross": cfile, "rows": out_rows, "summary": summ_out}, indent=1) + "\n")
+        {"savings": sfile, "savings_cross": cfile, "rows": out_rows, "summary": summ_out,
+         "balanced": balanced_summary(saving, rhos, c)}, indent=1) + "\n")
     print(f"wrote {T4 / 'whatif.md'} and whatif.json")
 
 
@@ -812,8 +1139,12 @@ def main() -> int:
     a.add_argument("--boot", type=int, default=1000)
     a.add_argument("--only", help="regex on the point name")
     a.add_argument("--force", action="store_true")
+    a.add_argument("--bal", action="store_true", help="the balanced split's acceptance grid (results/t4/bal)")
     t = sub.add_parser("tables")
     t.add_argument("--smoke", action="store_true")
+    t.add_argument("--bal", action="store_true", help="the balanced split's acceptance grid (results/t4/bal)")
+    ac = sub.add_parser("accept")
+    ac.add_argument("--smoke", action="store_true")
     s = sub.add_parser("savings")
     s.add_argument("--nprobe", type=int, default=220)
     s.add_argument("--reps", type=int, default=5)
@@ -826,7 +1157,7 @@ def main() -> int:
     rp.add_argument("--reps", type=int, default=5)
     rp.add_argument("--report-only", action="store_true")
     args = ap.parse_args()
-    {"analyze": cmd_analyze, "tables": cmd_tables, "savings": cmd_savings, "whatif": cmd_whatif,
+    {"analyze": cmd_analyze, "tables": cmd_tables, "accept": cmd_accept, "savings": cmd_savings, "whatif": cmd_whatif,
      "savings-cross": cmd_savings_cross, "rerank-profile": cmd_rerank_profile}[args.cmd](args)
     return 0
 

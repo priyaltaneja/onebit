@@ -842,6 +842,176 @@ def test_a_cross_round_job_cannot_start_before_its_last_member_is_released():
     assert res["grouping"]["n_cross_round_groups"] == 1
 
 
+# --- T4 fix: the balanced split (--group balanced) ------------------------------
+
+
+def test_balanced_parts_are_min_c_w_in_number_sum_to_w_and_differ_by_at_most_one():
+    # The mirror of loadgen::balanced_take, and its test.
+    assert al.balanced_parts(4, 3, 4) == [2, 1, 1] and al.balanced_parts(8, 3, 4) == [3, 3, 2]
+    assert al.balanced_parts(4, 1, 4) == [4] and al.balanced_parts(1, 3, 4) == [1] and al.balanced_parts(2, 3, 4) == [1, 1]
+    for w in range(1, 49):
+        for c in range(1, 10):
+            for cap in range(1, 10):
+                parts = al.balanced_parts(w, c, cap)
+                assert sum(parts) == w
+                if -(-w // min(c, w)) > cap:  # wider than c groups of `cap`: runs of `cap`
+                    assert parts == [cap] * (w // cap) + ([w % cap] if w % cap else [])
+                    continue
+                assert len(parts) == min(c, w) and max(parts) - min(parts) <= 1
+                assert parts == sorted(parts, reverse=True) and max(parts) == -(-w // c)
+                start = 0
+                for n in parts:  # from inside a part: the rest of that part
+                    assert [al.balanced_take(w, pos, c, cap) for pos in range(start, start + n)] == list(range(n, 0, -1))
+                    start += n
+    with pytest.raises(ValueError):
+        al.balanced_take(4, 4, 3, 4)
+
+
+def test_balanced_simulator_by_hand():
+    # Two servers. Round A = 4 sub-queries at t = 0 (1, 2, 3, 4 units): parts
+    # 2 + 2, jobs of 3 and 7 units, one on each server. Round B = 3
+    # sub-queries at t = 1 (1 unit each): parts 2 + 1; the first waits for
+    # the server that frees at 3, the second for the same server at 5.
+    # Round C = one sub-query at t = 10: alone, at once.
+    arr, svc, rnd = [0, 0, 0, 0, 1, 1, 1, 10], [1, 2, 3, 4, 1, 1, 1, 2], [0, 0, 0, 0, 1, 1, 1, 2]
+    start, done, job = al.simulate_balanced(arr, svc, rnd, 2)
+    assert start.tolist() == [0, 0, 0, 0, 3, 3, 5, 10]
+    assert done.tolist() == [3, 3, 7, 7, 5, 5, 6, 12]
+    assert job.tolist() == [0, 0, 1, 1, 2, 2, 3, 4]
+    # A saving for groups of two or more only: half.
+    half = lambda total, n: total * (0.5 if n > 1 else 1.0)  # noqa: E731
+    assert al.simulate_balanced(arr, svc, rnd, 2, 4, half)[1].tolist() == [1.5, 1.5, 3.5, 3.5, 2.5, 2.5, 3.5, 12]
+    # Four servers: A is 1 + 1 + 1 + 1, every server takes one (no worker
+    # idles while the round has work); B is 1 + 1 + 1 behind them.
+    start, done, job = al.simulate_balanced(arr, svc, rnd, 4)
+    assert done.tolist() == [1, 2, 3, 4, 2, 3, 3, 12] and job.tolist() == list(range(8))
+    # One server takes the whole round (up to the cap), like --group 4.
+    assert al.simulate_balanced(arr, svc, rnd, 1)[1].tolist() == [10, 10, 10, 10, 13, 13, 13, 15]
+    # A cap of one is the plain FIFO queue.
+    for c in (1, 2, 3):
+        assert np.array_equal(al.simulate_balanced(arr, svc, rnd, c, cap=1)[1], al.simulate_fifo(arr, svc, c)[1])
+
+
+def test_balanced_simulator_is_fifo_over_the_parts():
+    # The partition is static, so with burst arrival the balanced queue is
+    # the FIFO queue whose jobs are the parts, in order: no worker idles
+    # while a part is queued, and a round is never served in fewer, longer
+    # groups than its parts.
+    rng = np.random.default_rng(5)
+    for w, c in ((8, 3), (4, 3), (7, 4), (5, 2), (2, 3)):
+        n_rounds = 2000
+        release = np.repeat(np.cumsum(rng.exponential(w * 50.0 / (0.8 * c), n_rounds)), w)
+        service = rng.exponential(50.0, n_rounds * w)
+        rnd = np.repeat(np.arange(n_rounds), w)
+        saving = lambda total, n: total * (1.0 - 0.03 * (n - 1))  # noqa: E731
+        start, done, job = al.simulate_balanced(release, service, rnd, c, 4, saving)
+        parts = al.balanced_parts(w, c, 4)
+        assert np.array_equal(np.bincount(job), np.tile(parts, n_rounds))  # every round, exactly its parts
+        j_arr = release[np.r_[True, job[1:] != job[:-1]]]
+        j_svc = np.array([saving(t, n) for t, n in zip(np.bincount(job, weights=service), np.bincount(job))])
+        j_start, j_done = al.simulate_fifo(j_arr, j_svc, c)
+        assert np.allclose(done, j_done[job]) and np.allclose(start, j_start[job])
+        assert (start >= release).all()
+
+
+def test_balanced_split_is_never_worse_on_the_e3_traces(monkeypatch):
+    """The claim the balanced split was built on, as a test: replayed on
+    E3's recorded traces with the measured group savings
+    (results/t4/group_savings.json), **every** cell median is at or below
+    zero: Δp50, Δp95 and Δp99 × ρ 0.3 to 0.9 × w 4 and 8 × real and
+    shuffled rounds, each the median over the ten per-seed changes of the
+    cell (two sources × five seeds, the convention of results/t4/whatif.md
+    §3). A prediction; the timed grid is judged by docs/eval.md §7c."""
+    import t4_report as t4r
+
+    monkeypatch.chdir(t4r.ROOT)
+    probe = json.loads((t4r.E3_RUNS / "subq-trecrag_real_w8_burst_r0.9__s1.json").read_text())["csv"]
+    if not (t4r.ROOT / probe).exists() or not (t4r.T4 / "group_savings.json").exists():
+        pytest.skip("E3's recorded traces (results/raw/e3) or the group savings are not on this machine")
+    saving, sfile = t4r.load_savings()
+    assert {r["g"] for r in sfile["rows"]} >= {2, 3, 4}, "the groups of 3 must be measured, not interpolated"
+    res = t4r.balanced_cells(saving)
+    cells = res["balanced"]
+    assert sorted(cells) == sorted((kind, w, rho) for kind in ("real", "shuffled") for w in (4, 8) for rho in t4r.WHATIF_RHOS)
+    assert t4r.WHATIF_RHOS == (0.3, 0.5, 0.7, 0.8, 0.9)
+    worse = {f"{kind} w{w} rho {rho} {k}": round(100 * float(cell["median"][i]), 2)
+             for (kind, w, rho), cell in cells.items() for i, k in enumerate(("p50", "p95", "p99")) if cell["median"][i] > 0}
+    assert all(cell["seeds"].shape == (10, 3) for cell in cells.values())
+    assert not worse, f"cell medians above zero (%): {worse}"
+    # The control: the same grouping without a saving is not free, so the
+    # result above is the scan saving and not an artefact of the replay.
+    assert max(float(cell["median"].max()) for cell in res["grouping only"].values()) > 0
+
+
+def _point(cell, rho, arm, p50, p95=None, p99=None):
+    """An analysed point with five seeds, as `t4_report.py analyze` writes it."""
+    rep = "b" if arm.endswith("@b") else ""
+    base = arm.split("@")[0]
+    per_run = [{"run": i, "round_p50": float(a), "round_p95": float(b), "round_p99": float(c)}
+               for i, (a, b, c) in enumerate(zip(p50, p95 or p50, p99 or p50))]
+    return f"{cell}_r{rho}_{arm}", {"cell": cell, "arm": base, "per_run": per_run,
+                                    "runs": [f"{cell}_r{rho}_{base}__s{i + 1}{rep}" for i in range(len(per_run))]}
+
+
+def test_acceptance_of_the_balanced_split():
+    import t4_report as t4r
+
+    cell = "subq-trecrag_real_w8"
+    coded = [100.0] * 5
+
+    def run(bal, ctl=(101,) * 5, aa=(98, 101, 103, 99, 100), n=5):
+        pts = dict([_point(cell, "0.5", "coded", coded[:n]), _point(cell, "0.5", "coded@b", aa[:n]),
+                    _point(cell, "0.5", "batched-bal", bal[:n]), _point(cell, "0.5", "coded-bal", ctl[:n])])
+        return t4r.acceptance(pts)
+
+    # Median at or below zero: passes, whatever single seeds do.
+    res = run([95, 96, 100, 104, 99])
+    assert res["pass"] and res["complete"] and [r["outcome"] for r in res["checks"]] == ["pass"] * 3
+    assert res["checks"][0]["median"] == pytest.approx(-0.01) and res["checks"][0]["aa_largest"] == pytest.approx(0.03)
+    assert len(res["controls"]) == 1 and res["controls"][0]["median"] == pytest.approx(0.01)
+    # Positive, but below the largest A/A change (3%) and only 3 of 5 seeds positive: within A/A.
+    res = run([102, 102, 102, 99, 98])
+    assert res["pass"] and res["checks"][0]["outcome"] == "pass (within A/A)" and res["checks"][0]["positive_seeds"] == 3
+    # Positive and below A/A, but 4 of 5 seeds agree: fails.
+    assert not run([102, 102, 102, 101, 98])["pass"]
+    # Positive and above the largest A/A change: fails, even with few positive seeds.
+    res = run([104, 104, 104, 90, 90])
+    assert not res["pass"] and res["complete"] and res["checks"][0]["outcome"] == "fail"
+    # The control: grouping without the scan may cost up to 4% at p50, not more.
+    assert run([95] * 5, ctl=[103.5] * 5)["pass"] and not run([95] * 5, ctl=[104.5] * 5)["pass"]
+    # Fewer than five paired seeds, or no A/A pair: incomplete, which is not a pass.
+    res = run([95] * 5, n=4)
+    assert not res["pass"] and not res["complete"] and res["checks"][0]["outcome"] == "incomplete"
+    pts = dict([_point(cell, "0.5", "coded", coded), _point(cell, "0.5", "batched-bal", [95] * 5), _point(cell, "0.5", "coded-bal", [100] * 5)])
+    assert not t4r.acceptance(pts)["complete"]
+
+
+def test_the_grid_names_the_balanced_arms():
+    import t4_report as t4r
+    import t4_runs
+
+    assert t4_runs.arm_args("batched-bal") == ["--engine", "batched", "--group", "balanced"]
+    assert t4_runs.arm_args("coded-bal") == ["--engine", "coded", "--group", "balanced"]
+    assert t4_runs.arm_args("coded") == ["--engine", "coded"] and t4_runs.arm_args("batched-g4") == ["--engine", "batched", "--group", "4"]
+    assert t4_runs.arm_args("batched-g8-queue") == ["--engine", "batched", "--group", "8", "--group-scope", "queue"]
+    for bad in ("batched", "coded-queue", "batched-bal-queue", "bal"):
+        with pytest.raises(ValueError):
+            t4_runs.arm_args(bad)
+    # The acceptance grid: the four arms on all eight cells at E3's five loads, five seeds.
+    runs = list(t4_runs.plan(rhos=t4_runs.BAL_RHOS, arms_of=t4_runs.bal_arms_of))
+    assert len(runs) == 8 * 5 * 5 * 4 and len({name for name, *_ in runs}) == len(runs)
+    assert {arm for *_, arm in runs} == {"coded", "batched-bal", "coded-bal"}
+    assert sum(name.endswith("b") for name, *_ in runs) == 8 * 5 * 5  # the A/A copies
+    assert {rho for _, _, rho, _, _ in runs} == {0.3, 0.5, 0.7, 0.8, 0.9}
+    # The unchanged T4 grid has none of them.
+    assert not any("bal" in name for name, *_ in t4_runs.plan())
+    # Report order: coded arms first, the balanced split before the fixed sizes.
+    arms = ["batched-g4", "coded-bal", "batched-bal", "coded", "batched-g8-queue", "coded-g4", "batched-g2"]
+    assert sorted(arms, key=t4r.arm_key) == ["coded", "coded-bal", "coded-g4", "batched-bal", "batched-g2", "batched-g4", "batched-g8-queue"]
+    m = t4r.NAME.fullmatch("subq-bcp_shuffled_w4_r0.3_batched-bal__s3")
+    assert m and (m.group(1), m.group(5), m.group(6), m.group(7)) == ("subq-bcp_shuffled_w4", "0.3", "batched-bal", "3")
+
+
 def test_ungrouped_records_are_unchanged_by_the_group_columns():
     # A run without --group: adding the two columns as the generator writes
     # them (group = 1, loads = lists probed) changes no number.

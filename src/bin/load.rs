@@ -75,6 +75,15 @@
 //!                                                      sub-query and up to G-1 more queued sub-queries of
 //!                                                      the same round, and answers them in one call. Never
 //!                                                      waits for one to arrive. Burst mode only. 1 = off)
+//!           --group balanced [--group-cap G [4]]      (the balanced split: the group is sized from the
+//!                                                      round at the dequeue. A round of w is cut into
+//!                                                      min(workers, w) near-equal consecutive parts,
+//!                                                      largest first (3 workers: 2+1+1 for w 4, 3+3+2 for
+//!                                                      w 8), and a free worker takes the round's queued
+//!                                                      sub-queries up to the next part boundary. No worker
+//!                                                      idles while a round has work, no group is longer
+//!                                                      than FIFO's ceil(w/workers) waves, nothing waits.
+//!                                                      G caps a group; round scope only)
 //!           --group-scope round|queue [round]         (with --group: `queue` fills the group with the next
 //!                                                      queued sub-queries of ANY round, in the discipline's
 //!                                                      order: the picked round's first, then the next
@@ -99,7 +108,7 @@ use onebit::engine::{BatchedEngine, CodedEngine, Engine, FlatEngine, IvfEngine, 
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{self, F16Matrix, Matrix};
 use onebit::ivf::{Ivf, IvfParams};
-use onebit::loadgen::{self, Admit, GroupScope, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Sched, Think};
+use onebit::loadgen::{self, Admit, GroupScope, GroupSplit, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Sched, Think};
 use onebit::search::{CodeParams, SearchParams, Searcher};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -286,9 +295,10 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     if args.has("serve-late") && !args.has("deadline-ms") {
         die("--serve-late is for --deadline-ms");
     }
-    let group = group_size(args);
+    let (group, group_split) = group_size(args);
     let group_scope = match args.str("group-scope").unwrap_or("round") {
         "round" => GroupScope::Round,
+        "queue" if group_split == GroupSplit::Balanced => die("--group balanced cuts one round: it is for --group-scope round"),
         "queue" if group > 1 => GroupScope::Queue,
         "queue" => die("--group-scope queue is for --group G with G > 1"),
         other => die(&format!("--group-scope must be round or queue, got '{other}'")),
@@ -305,6 +315,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
         service_init_ns: (args.or("service-est-ms", 0.0f64) * 1e6) as u64,
         group,
         group_scope,
+        group_split,
         idle: match args.str("idle").unwrap_or("park") {
             "park" => Idle::Park,
             "spin" => Idle::Spin,
@@ -483,13 +494,19 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     if group_scope != GroupScope::Round {
         config["group_scope"] = json!(group_scope.as_str());
     }
+    // And the split only when it is not the fixed size: `group` is then the
+    // cap, and a `--group G` run hashes as it did before the balanced split.
+    if group_split != GroupSplit::Fixed {
+        config["group_split"] = json!(group_split.as_str());
+    }
     println!(
-        "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed} sched={} admit={} group={group}",
+        "plan: mode={} tasks={n_tasks} sub-queries={} offered={query_rate:.0} QPS{} seed={seed} sched={} admit={} group={group}{}",
         mode.as_str(),
         plan.n_queries(),
         rho.map_or(String::new(), |r| format!(" (rho={r})")),
         sched.as_str(),
-        admit.as_str()
+        admit.as_str(),
+        if group_split == GroupSplit::Balanced { " (cap; balanced split)" } else { "" }
     );
 
     // ---- run --------------------------------------------------------------
@@ -546,9 +563,10 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     }
     if group > 1 {
         println!(
-            "  groups: {:.0} of mean size {mean_group:.2} (--group {group}, scope {}; {cross_round_groups} span more than one round); \
+            "  groups: {:.0} of mean size {mean_group:.2} (--group {}, scope {}; {cross_round_groups} span more than one round); \
              shared-scan fraction realised {shared:.3}; 'service' below is the group's, on each member{}",
             n_groups,
+            if group_split == GroupSplit::Balanced { format!("balanced, cap {group}") } else { group.to_string() },
             group_scope.as_str(),
             if out.group_buffers_grew { "; WARNING: a group buffer grew (allocation in the timed path)" } else { "" }
         );
@@ -593,6 +611,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
             "group": group, "groups": n_groups.round() as u64, "mean_group_size": mean_group,
             "shared_scan_fraction": shared, "group_buffers_grew": out.group_buffers_grew,
             "group_scope": group_scope.as_str(), "cross_round_groups": cross_round_groups,
+            "group_split": group_split.as_str(),
         },
         "quick_us": { "response": response, "wait": wait, "service": service, "generator_lag": lag },
     });
@@ -601,11 +620,22 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     Ok(())
 }
 
-/// `--group G`: sub-queries of one round a worker takes at once (T4).
-fn group_size(args: &Args) -> usize {
+/// `--group G`: sub-queries of one round a worker takes at once (T4), or
+/// `--group balanced [--group-cap G]`: the balanced split with at most `G`
+/// per group. Returns the size (the cap, for the split) and the rule.
+fn group_size(args: &Args) -> (usize, GroupSplit) {
+    if args.str("group") == Some("balanced") {
+        return match args.or("group-cap", loadgen::BALANCED_DEFAULT_CAP) {
+            0 | 1 => die("--group-cap must be at least 2 (a cap of 1 is no grouping: leave --group out)"),
+            cap => (cap, GroupSplit::Balanced),
+        };
+    }
+    if args.has("group-cap") {
+        die("--group-cap is for --group balanced");
+    }
     match args.or("group", 1usize) {
         0 => die("--group must be at least 1"),
-        g => g,
+        g => (g, GroupSplit::Fixed),
     }
 }
 
@@ -618,7 +648,7 @@ fn batched<'a>(searcher: Searcher<'a>, params: SearchParams<'a>, args: &Args) ->
         Some(n) => n,
         None => usize::MAX,
     };
-    BatchedEngine { searcher, params, max_w: group_size(args), max_union_lists }
+    BatchedEngine { searcher, params, max_w: group_size(args).0, max_union_lists }
 }
 
 /// The f16 query file named by `--queries`, converted to f32 in memory

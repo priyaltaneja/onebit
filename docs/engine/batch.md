@@ -10,10 +10,11 @@ Milestone T4. Spec: [PLAN.md](../../PLAN.md) §5 (the T4 paragraph: gate, design
 - `tests/zero_alloc.rs`: the round path does not allocate.
 - `src/loadgen.rs`: `GroupScope`, `SchedQueue::pop_group_any`, `serve_cross_round_group`: cross-round groups (§11).
 - `roundbench --rerank-profile`, `scripts/t4_report.py rerank-profile`: the shared-rerank profile (§12).
+- `src/loadgen.rs`: `GroupSplit`, `balanced_take`, `SchedQueue::pop_group_by`: the balanced split (§13). `scripts/analyze_load.py`: `simulate_balanced`, its replay.
 
-Two follow-up ideas were tried after the kernel, each as a separately labelled variant: **cross-round groups** (§11: built, tested, in the timed grid, predicted not to help) and a **shared tier-2 rerank** (§12: profiled, below its gate, not built).
+Two follow-up ideas were tried after the kernel, each as a separately labelled variant: **cross-round groups** (§11: built, tested, in the timed grid, predicted not to help) and a **shared tier-2 rerank** (§12: profiled, below its gate, not built). §13 is the fix for what the replay found wrong with a fixed group size: the **balanced split**, which sizes the group from the round (built and tested; predicted to make no percentile worse; its timed grid is pending).
 
-Every time in this document was taken on an Apple M5 laptop **on battery**, with another build and test job running on the machine. Times are **provisional** (`ONEBIT_ALLOW_DIRTY_MACHINE=1`; the run records it). Work counters, sharing fractions and the bit-identity are deterministic.
+Every time in this document, except those of §13 (AC power, a quiet machine), was taken on an Apple M5 laptop **on battery**, with another build and test job running on the machine. Times are **provisional** (`ONEBIT_ALLOW_DIRTY_MACHINE=1`; the run records it). Work counters, sharing fractions and the bit-identity are deterministic.
 
 ## 1. The idea in six sentences
 
@@ -74,7 +75,7 @@ There are three ways to nest "lists, blocks, queries", and `kernel::RoundLoop` h
 |---|---|---|
 | **list-outer**: for each member, scan the whole list | the list from **L2** (130 KB does not fit L1) | `Kernel::scan_list`, unchanged, called `m` times |
 | **block-outer**: for each 1 KB block, score it for each member | the block from **L1** | `score_block`, unchanged, called `m` times per block |
-| **interleaved**: block-outer, members four (then two) at a time; for each of the block's 64 nibble positions, load the 16-byte vector and split it into low and high nibbles **once**, then look it up in each of the four queries' tables | the nibble vectors from **registers** | `neon::score_block_multi`: one integer pass for `N` queries, then `N` float stages |
+| **interleaved**: block-outer, members four at a time and the last three or two together (§13); for each of the block's 64 nibble positions, load the 16-byte vector and split it into low and high nibbles **once**, then look it up in each of the four queries' tables | the nibble vectors from **registers** | `neon::score_block_multi`: one integer pass for `N` queries, then `N` float stages |
 
 The integer stage of the single-query kernel does, per nibble position: load 16 code bytes, AND, shift (the split), load the table, two `TBL`, four widening adds: ten operations, of which the first three do not depend on the query. Interleaving four queries does them once instead of four times, so a member of a full group costs 7.75 operations per position instead of 10. The four queries' sixteen u16 accumulators, the two index vectors and the temporaries fit the 32 NEON registers; eight queries (32 accumulators) would not, which is why the group is four.
 
@@ -114,7 +115,7 @@ On a replicated index the same vector can be offered twice (two lists, two estim
 - with dedup, the candidates are first sorted by (id, score), one per id is kept and the best `k′` by the total order are selected: again a function of the multiset;
 - with no rerank and no dedup, the collector is asked for sorted output.
 
-*(Test: `rounds_are_bit_identical_to_single_queries`, a property test over fixture (plain, replicated closest, replicated SOAR), all ten encoder presets, w ∈ {1, 2, 3, 8, 16, 32}, overlapping / disjoint / repeated queries, fixed and ε budgets from 1 list to all, k′ from 1 to beyond N, k, the three rerank modes, forced dedup, the three loop nests, the scalar kernel, the union cap, and a cold or warm, under- or correctly-sized scratch. It compares hits (ids and score bits), candidate sets, probes and work counters. Two deliberate bugs, each a one-line change, were used to check that it can fail: giving the interleaved kernel member 0's exact term, and dropping the last member of every list. Both fail four tests.)*
+*(Test: `rounds_are_bit_identical_to_single_queries`, a property test over fixture (plain, replicated closest, replicated SOAR), all ten encoder presets, w ∈ {1, 2, 3, 4, 7, 8, 11, 16, 32}, overlapping / disjoint / repeated queries, fixed and ε budgets from 1 list to all, k′ from 1 to beyond N, k, the three rerank modes, forced dedup, the three loop nests, the scalar kernel, the union cap, and a cold or warm, under- or correctly-sized scratch. It compares hits (ids and score bits), candidate sets, probes and work counters. Two deliberate bugs, each a one-line change, were used to check that it can fail: giving the interleaved kernel member 0's exact term, and dropping the last member of every list. Both fail four tests.)*
 
 What is *not* identical: the order of `Scratch::candidates()` in unsorted mode, the number of collector compactions, and the stage times.
 
@@ -365,3 +366,85 @@ Two deliberate bugs were used to check that the tests can fail: stopping `pop_gr
 5. **Cross-round groups have nothing to share**: unrelated queries ask for the same record about 1% of the time.
 
 The prototype stays in `roundbench` as the measuring tool; nothing in the library changed.
+
+## 13. The balanced split (`--group balanced`): the group sized from the round
+
+Built and tested; **the timed grid has not been run**. The numbers below are one-thread roundbench measurements (AC power, Low Power Mode off, caffeinated; still a laptop, so provisional) and a replay prediction, each labelled.
+
+**The problem.** §7 left the group size `g` as "the real design question", and a fixed `g` answers it badly. With `c` workers an idle server finishes a round of `w` single sub-queries in `⌈w/c⌉` waves of one service each. A fixed `g`:
+
+- **idles workers**: `g = w` hands the whole round to one worker while `c − 1` stand by (a round of 8 on three workers takes about 6.8 single services instead of 3); `g = 4` at `w = 8` uses two of three workers and takes 3.6;
+- or **serialises**: any `g > ⌈w/c⌉` makes one worker's share longer than a FIFO wave.
+
+The replay of E3's traces (`results/t4/whatif.md` §3) shows the price: with a fixed `g` the *median* round is slower at every load (real rounds, w = 8, g = 4: +19 to +22% at ρ 0.3 to 0.7, +1% at ρ 0.9), and p95 is worse at low load (+11 to +17% at ρ ≤ 0.5). The scan saving has to pay that back in the queue, and only does at ρ ≥ 0.7.
+
+**The rule.** `loadgen::balanced_take(w, pos, c, cap)`. A round of `w` is cut, by position, into `min(c, w)` consecutive parts of `⌈w/parts⌉` or `⌊w/parts⌋` sub-queries, the larger ones first:
+
+| w | c = 3 | c = 4 |
+|---:|---|---|
+| 1 | 1 | 1 |
+| 2 | 1 + 1 | 1 + 1 |
+| 4 | 2 + 1 + 1 | 1 + 1 + 1 + 1 |
+| 7 | 3 + 2 + 2 | 2 + 2 + 2 + 1 |
+| 8 | 3 + 3 + 2 | 2 + 2 + 2 + 2 |
+| 12 | 4 + 4 + 4 | 3 + 3 + 3 + 3 |
+
+A free worker takes the picked round's queued sub-queries **up to the next part boundary**: `balanced_take` returns the distance from the head record's position to the end of its part. `RunCfg::group` is the cap (default 4, one full pass of the interleaved kernel; it sizes the worker's buffers and the engine's round scratch). A round whose largest part would exceed the cap (`⌈w/c⌉ > cap`, i.e. `w > 12` here) is cut into runs of `cap` like a fixed `g`.
+
+The partition is **static**: a function of `(w, c, cap)` and the position, nothing else. It does not look at how many workers are free, at the queue behind the round, or at a service-time estimate. (The design simulation compared it with a rule that does estimate, "take `n` if that does not delay the round's predicted completion": the two differ by at most a point in any cell, so the simpler one was built.)
+
+**Why it cannot idle a worker, and cannot wait.**
+
+1. *It never waits.* The size is computed inside the dequeue's critical section from the head record (`SchedQueue::pop_group_by`: the head of the FIFO ring, or the next unserved record of the heap's root under round-SRPT / EDF) and the plan's static `(first record, width)` of its round. The group is then what is queued, as for a fixed `g` (§7): the worker blocks only on an **empty** queue. There is no timer and no condition on other workers.
+2. *No worker idles while a round has work.* A round has `min(c, w)` parts, so as long as fewer than `min(c, w)` dequeues have touched it, a part is still queued and any free worker takes it. On an idle server a fresh round therefore occupies `min(c, w)` workers at once: all of them when `w ≥ c`, and one sub-query each when `w < c`. (`on_an_idle_server_every_worker_takes_a_group_of_a_fresh_round` makes that a condition of the round completing at all, see Tests.)
+3. *No group is longer than a FIFO wave count.* The largest part is `⌈w/c⌉`: the number of single services FIFO needs for the round on an idle server. So even with **no** saving a part costs at most what its worker would have spent on the round under FIFO; what is lost is only that a part's members complete together, at the part's end (the `coded-bal` control: up to +4.0% on a cell median of the replay, largest at p50 and low load).
+4. *Under load it degenerates gracefully.* With a queue, parts are taken in order by whichever worker comes free, exactly as FIFO hands out sub-queries, in `min(c, w)` dequeues per round instead of `w`. Nothing is held back to form a larger batch: the batch does not grow under load. That is deliberate: growing it is what the fixed sizes and the cross-round variant do, and it is where their median and low-load cost comes from.
+
+**Exactness.** Unchanged, and nothing new to prove: a part is a set of queries handed to `search_round`, and §4 holds for *any* set of queries. The one change in the scan is below (the three-query pass), covered by the same tests as the two- and four-query passes. Under load, `grouped_and_batched_runs_return_the_results_of_the_plain_coded_run` compares the ids every sub-query gets with the balanced split (parts of 3 + 2 and 4 + 4 on two workers) with those of the plain coded run.
+
+**The three-query pass.** Parts of three are the common case at `w = 8`, `c = 3`, and a group of three with every list shared gives lists with three members. The interleaved nest used to take members four at a time, then two, then singly, so the third member of such a list ran alone through `score_block` and loaded and split every nibble vector again. `neon::scan_list_round` now finishes a list with one pass over whatever is left after the fours: **three, two or one**. `round_group::<3>` is the same const-generic code as `::<2>` and `::<4>` (`score_block_multi`); it keeps 12 u16 accumulators in registers, against 16 for four, and the disassembly of the release build has no vector-register stack traffic inside the table-lookup loop of any of the three passes. A member of a three-pass costs (3 + 3·7)/3 = 8 operations per nibble position, between 8.5 for a pair and 7.75 for four (§3).
+
+**Allocation.** None in the timed path. `balanced_take` is integer arithmetic; `pop_group_by` drains the ring or advances the heap root in place, like `pop_group`; the worker's buffers and the `RoundScratch` are sized for the cap before the clock starts. `tests/zero_alloc.rs`: `the_balanced_dequeue_path_allocates_nothing` (dequeue by `balanced_take`, refill the query references, answer; both engines, three disciplines; rounds of 8 arrive as 3 + 3 + 2, so the shared scan runs the three-query pass with every list probed), and the round tests now include widths 7 and 11 (fours and a three).
+
+**The saving of a group of three, measured** (`uv run scripts/t4_report.py savings`: roundbench, one thread, nprobe 220, k′ 2,000, the first 105 rounds of each file cut into whole groups; AC power; `results/t4/group_savings.json`):
+
+| rounds | w | group of 2 | group of 3 | group of 4 | whole round of 8 |
+|---|---:|---:|---:|---:|---:|
+| trecrag, real | 4 | 6.4% | 9.6% | 11.2% | |
+| bcp, real | 4 | 6.2% | 9.5% | 11.7% | |
+| trecrag, real | 8 | 6.5% | 9.3% | 12.1% | 14.9% |
+| bcp, real | 8 | 5.9% | 9.2% | 11.4% | 15.2% |
+| trecrag, shuffled | 4 | 2.8% | 5.1% | 6.5% | |
+| bcp, shuffled | 4 | 3.9% | 5.9% | 7.8% | |
+| trecrag, shuffled | 8 | 2.9% | 5.3% | 7.5% | 10.7% |
+| bcp, shuffled | 8 | 3.7% | 6.0% | 8.2% | 11.5% |
+
+A group of three lies on or slightly above the line between two and four (real rounds of 8: 9.2 to 9.3% measured against 8.7 to 9.3% interpolated), which is what the design simulation had assumed before the pass existed. The whole table was re-measured in this session on AC power; the earlier one (on battery) had 4.9 to 6.2% / 9.2 to 10.9% / 14.5 to 14.8% for real groups of 2 / 4 / 8.
+
+**Prediction** (`results/t4/whatif.md` §4: E3's recorded FIFO traces replayed through an ideal 3-server queue that forms the balanced parts, `analyze_load.simulate_balanced`, each part lasting the sum of its members' recorded services × (1 − the measured saving of a group of its size). **A replay, not a measurement**). Change of round latency against the unbatched replay, median of the ten per-seed changes of a cell (two sources × five seeds), Δp50 / Δp95 / Δp99:
+
+| rounds | w | ρ 0.3 | ρ 0.5 | ρ 0.7 | ρ 0.8 | ρ 0.9 |
+|---|---:|---|---|---|---|---|
+| real | 4 | −3.9 / −3.8 / −4.5% | −4.5 / −5.0 / −5.3% | −4.6 / −7.4 / −7.6% | −6.3 / −10.8 / −11.5% | −9.3 / −11.6 / −12.4% |
+| real | 8 | −6.1 / −10.4 / −10.9% | −8.0 / −10.8 / −13.7% | −11.0 / −18.8 / −19.0% | −17.6 / −19.9 / −23.7% | −19.1 / −30.1 / −29.2% |
+| shuffled | 4 | −0.7 / −1.0 / −1.6% | −0.9 / −2.0 / −2.7% | −0.9 / −4.5 / −4.7% | −2.4 / −5.4 / −4.9% | −5.2 / −7.5 / −6.2% |
+| shuffled | 8 | −3.3 / −6.0 / −6.5% | −3.7 / −6.5 / −7.5% | −7.4 / −11.4 / −12.6% | −9.6 / −14.4 / −16.9% | −12.5 / −18.9 / −21.5% |
+
+- **All 60 cell medians are at or below zero**; the closest to zero is −0.7% (shuffled, w = 4, ρ 0.3, p50). `test_balanced_split_is_never_worse_on_the_e3_traces` asserts it on the traces.
+- **Single seeds are not all below zero**: 3 of the 600 per-seed changes are above +2%, the worst +9%. The acceptance test for the timed grid is therefore on cell medians against the cell's own A/A pair (docs/eval.md §7c).
+- **Everything below zero is the scan saving.** The same grouping without a saving (`coded-bal`) is above zero on 56 of the 60 cell medians, by up to +4.0%. With half the measured saving, 5 of 60 medians are above zero (the worst +0.9%, shuffled w = 4 at ρ 0.3): the claim "no percentile worse" has that much margin and no more, and it is thinnest where the saving is smallest (rounds of 4 have one group of two and two single sub-queries; shuffled rounds share at the chance rate).
+- **At w = 4 it gives up the fixed size's best tail.** At ρ 0.9, `g = 4` is predicted at p99 −29% against −12% for the split, because a whole round of 4 on one worker saves 11% of four services where the split saves 6% of two. The split buys the median and low load with that: `g = 4` is +20 to +77% at p50 and +32 to +59% at p95 for ρ ≤ 0.5, the split −4 to −9% and −4 to −5%. At w = 8 nothing is given up: p95 / p99 at ρ 0.9 are −30 / −29% for the split and −30 / −31% for `g = 4`.
+- What the replay cannot credit is listed in `whatif.md`; all of it applies here (single-thread saving, services recorded with one sub-query per dequeue, nprobe 256 against 220).
+
+**A second flaky test, and the first.** `a_grouped_worker_never_waits_for_a_companion` used to draw 60 lone sub-queries as Poisson arrivals on the wall clock (100 per second, 20 µs of service, two workers) and assert that every one was served in a group of one. Its fixed-seed schedule has two pairs of arrivals 16 µs and 27 µs apart. With `GroupScope::Queue` two sub-queries that are in the queue at the same dequeue *are* one group, by design; whether the second of such a pair is still queued when a worker gets to the first depends on how long a parked worker takes to wake, which is a few µs on an idle machine and tens of µs when the other tests of the binary spin on every core. So the assertion failed whenever a wake-up took longer than 16 µs: 3 of 12 full `cargo test --release --lib` runs on the unchanged tree, every time at the `Queue` scope's `group == 1`. Nothing waited; the test asserted something about timing that the code does not promise. It is now one task of 60 chained rounds of one sub-query: round `r + 1` is released 200 µs after round `r` *completes*, so at most one sub-query exists at any instant, a companion can only be released by the completion of the one a waiting worker would be holding, and "served alone, before the next is due" is an order of events the harness causes rather than a duration (all 60 are asserted, where two thirds used to be; a worker that did wait would never finish, which a watchdog reports). What it no longer detects is a waiting window *bounded in time* and shorter than its watchdog: no test can tell that from a slow wake-up without a wall-clock threshold, which is what made this one flaky; the queue-level tests assert that a dequeue returns what is queued.
+
+`groups_span_rounds_only_with_queue_scope` had the same disease (3 of 26 runs of the loadgen tests on the unchanged tree): it asserted that in a threaded run at ρ ≈ 0.4 some group spans two rounds, which is usual and not guaranteed. That assertion is gone from the threaded test; `a_cross_round_group_is_booked_to_each_members_own_round` drives the dispatcher's and the worker's functions on one thread (three rounds enqueued, dequeues of up to 4) and asserts exactly which groups form, that both span rounds, and that each member is booked to its own round.
+
+**Tests** (`cargo test --release`, `uv run scripts/test_analyze_load.py`):
+
+- `the_balanced_parts_are_min_c_w_in_number_sum_to_w_and_differ_by_at_most_one`: every `w ≤ 48`, `c ≤ 9`, cap ≤ 9: the parts are `min(c, w)` in number, sum to `w`, differ by at most one, are largest first, never exceed `⌈w/c⌉`; from inside a part the answer is the rest of that part; above the cap, runs of `cap`. The Python mirror (`analyze_load.balanced_take`) has the same test.
+- `balanced_dequeues_hand_out_the_parts_of_each_round_under_every_discipline`: FIFO, round-SRPT, EDF, ten mixed widths; each round leaves the queue as its parts, whole, in position order; the buffer does not grow; an empty queue asks for no size.
+- `on_an_idle_server_every_worker_takes_a_group_of_a_fresh_round`: whole runs with the null engine behind a rendezvous (a group's service starts only when `min(c, w)` workers are inside the engine with a group each). A chained task releases each round to an idle server; the round can complete only if that many *different* workers took a part of it, whatever the threads' timing. Five (w, c) shapes (8, 4, 2 and 12 on three workers, 7 on four) × three disciplines; the parts and the distinct workers are asserted per round.
+- `the_balanced_split_leaves_single_sub_queries_alone` (w = 1 is a group of one), `the_balanced_split_refuses_queue_scope`, `a_grouped_worker_never_waits_for_a_companion` (fixed and balanced), `grouped_and_batched_runs_return_the_results_of_the_plain_coded_run` (ids, balanced arm), the CLI test (`--group balanced`: `group_split` in the config and its hash, row-for-row results, two refusals).
+- Kernel and round: `round_kernels_are_bit_identical_to_single` (1 to 11 members: 3 = one three-pass, 7 = 4 + 3, 11 = 4 + 4 + 3), `rounds_are_bit_identical_to_single_queries` (widths now 1, 2, 3, 4, 7, 8, 11, 16, 32), `lists_with_three_members_are_bit_identical_on_every_axis` (every fixture × encoder × rerank mode × three budgets × three union caps; asserts that the lists really had three members). Replacing the three-pass by a two-pass that drops the third member fails nine tests.
+- The replay: `test_balanced_simulator_by_hand`, `test_balanced_simulator_is_fifo_over_the_parts` (the static partition makes the balanced queue the FIFO queue over the parts), `test_balanced_split_is_never_worse_on_the_e3_traces`; `simulate_balanced` reproduces the design simulation's static-split policy to the nanosecond on all 40 E3 points.

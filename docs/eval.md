@@ -247,12 +247,14 @@ A free worker takes the next sub-query under the queue discipline **plus up to g
 | `--engine batched` | `BatchedEngine`: the coded pipeline with the shared scan. Same flags as `coded` (`--index` or `--data`, `--nprobe` / `--eps`, `--kprime`), same results bit for bit. It shares a scan only among sub-queries handed to it together, i.e. with `--group`. |
 | `--max-union-lists N` | Batched engine: cap on the distinct lists of one shared scan (default none). |
 | `--group G` | Grouped dequeue, default 1 (off). Works with any engine: `--engine coded --group 4` is the control that groups without sharing. |
+| `--group balanced` | The **balanced split**: the group is sized from the round at the dequeue. A round of w is cut into min(c, w) near-equal consecutive parts, largest first (c = 3: 2 + 1 + 1 for w = 4, 3 + 3 + 2 for w = 8), and a free worker takes the picked round's queued sub-queries up to the next part boundary. `--group-cap G` (default 4) caps a group. Never waits; round scope only. See "The balanced split" below. |
 | `--group-scope round\|queue` | With `--group`. `round` (default): a group is sub-queries of one round, as above. `queue`: the next G queued sub-queries of **any** round, in the discipline's order (see "Cross-round groups" below). A separately labelled variant; never waits either. Refused without `--group` > 1. |
 
 - **CSV**: two last columns. `group` = sub-queries answered together with this one, itself included (1 without `--group`, 0 for a shed row). `group_list_loads` = lists that group loaded, the same on each member (the row's own `lists_probed` when ungrouped). Rows of one group share `worker`, `t_dequeue_ns`, `t_done_ns`.
 - **Summary** (`run`): `group`, `groups`, `mean_group_size`, `shared_scan_fraction`, `group_buffers_grew`. `utilisation` counts a group's time once.
 - **Summary** (`run`), cross-round: `group_scope`, `cross_round_groups` (groups whose members come from more than one round; 0 unless the scope is `queue`).
-- **Config**: `group` enters `config`, and so the hash, only when it is above 1; `group_scope` only when it is `queue`. A run without the flags hashes as before T4, and a `--group G` run as before the scope existed. The batched engine's description names `max_w` (= `--group`) and `max_union_lists`.
+- **Summary** (`run`), balanced: `group_split` (`fixed` or `balanced`); `group` is then the cap.
+- **Config**: `group` enters `config`, and so the hash, only when it is above 1; `group_scope` only when it is `queue`; `group_split` only when it is `balanced` (with `group` = the cap). A run without the flags hashes as before T4, and a `--group G` run as before the scope existed. The batched engine's description names `max_w` (= `--group`) and `max_union_lists`.
 
 ### What the analysis does with grouped records
 
@@ -294,17 +296,21 @@ How to read it:
 ### Tests
 
 ```sh
-cargo test --release --lib loadgen          # 40 tests; the T4 ones (the cross-round ones are listed in batch.md §11):
+cargo test --release --lib loadgen          # 47 tests; the T4 ones (the cross-round ones are listed in batch.md §11):
 #   a_group_of_one_is_pop_under_every_discipline              pop_group(1) == pop, random interleavings, mixed widths
 #   a_group_is_one_round_and_only_what_is_queued              never mixes rounds, takes from the picked round, never waits
 #   grouped_runs_never_mix_rounds_and_take_all_that_is_queued whole runs, 3 group sizes x 4 disciplines + shedding; capacities unchanged
-#   a_grouped_worker_never_waits_for_a_companion              lone sub-queries are served before the next one is due
+#   a_grouped_worker_never_waits_for_a_companion              chained lone sub-queries: each served alone, before the next is due (no wall-clock assertion)
+#   the balanced split (batch.md §13): the_balanced_parts_are_min_c_w_in_number_sum_to_w_and_differ_by_at_most_one,
+#     balanced_dequeues_hand_out_the_parts_of_each_round_under_every_discipline,
+#     on_an_idle_server_every_worker_takes_a_group_of_a_fresh_round, the_balanced_split_leaves_single_sub_queries_alone
 #   grouped_and_batched_runs_return_the_results_of_the_plain_coded_run   ids per query under load, small deterministic index
 #   the_grouped_worker_with_groups_of_one_is_the_plain_worker same records as the plain worker
 #   grouped_dequeue_refuses_dispersed_mode, csv_carries_the_group_columns
-cargo test --release --test zero_alloc      # 24 tests; the_grouped_dequeue_path_allocates_nothing
+cargo test --release --test zero_alloc      # 25 tests; the_grouped_dequeue_path_allocates_nothing, the_balanced_dequeue_path_allocates_nothing
 cargo test --release --test cli             # load --engine batched --group 3 against --engine coded, row for row
-uv run scripts/test_analyze_load.py         # 35 tests; grouped simulator by hand, group_jobs, grouped trace -> ratio 1,
+uv run scripts/test_analyze_load.py         # 41 tests (balanced: parts, simulator by hand, = FIFO over the parts, the E3 replay
+                                            #   is never worse on any cell median, the acceptance rule, the grid's arms); grouped simulator by hand, group_jobs, grouped trace -> ratio 1,
                                             #   ungrouped records unchanged by the new columns; cross-round: the queue-scope
                                             #   simulator by hand, ideal cross-round trace -> ratio 1 with each member's own
                                             #   round, a job never starts before its last member's release
@@ -363,6 +369,46 @@ target/release/load --engine batched --group 4 --index data/index/msmarco_n2200_
 
 **Found while smoking: a cold page cache poisons the saturation.** Every run maps the index with `--no-verify`, which reads nothing. The first smoke measured a "saturation" of 79 QPS (38 ms per query: page-ins from disk) where the warm figure is 1,934; ρ is a fraction of that number, so every run of that session would have been at 4% of the intended load. `t4_runs.py` now reads the index and query files before `sat` and before `grid`, and refuses to freeze a saturation whose three passes differ by more than 15%. `run_pending_timed.sh` does the same read before T1's `sat`, whose median of three passes otherwise absorbs one cold pass but not two.
 
+### The balanced split (`--group balanced`): the fix for the fixed group size
+
+Design, the argument that it cannot idle a worker, exactness, allocation and tests are in docs/engine/batch.md §13; this is the harness view. **Built and tested; its timed grid has not been run.**
+
+- **The problem.** The replay above says a fixed `g` makes the median round slower at every load and the tail worse at low load: it leaves workers idle (g = w), or uses two of three (g = 4 at w = 8), or makes one worker's share longer than a FIFO wave.
+- **The rule.** `loadgen::balanced_take(w, pos, c, cap)`: a round of `w` is cut, by position, into `min(c, w)` consecutive parts whose sizes differ by at most one, largest first; a free worker takes the picked round's queued sub-queries up to the next part boundary (`SchedQueue::pop_group_by`, the size read from the head record under the dequeue's lock, for the FIFO ring and the heap disciplines alike). With c = 3: 2 + 1 + 1 for w = 4, 3 + 3 + 2 for w = 8. `--group-cap` (default 4) bounds a group; a round whose largest part would exceed it is cut into runs of the cap.
+- **What it guarantees.** It never waits (the group is what is queued; the size is arithmetic on the round). No worker idles while a round has work (a round has `min(c, w)` parts). No group is longer than the `⌈w/c⌉` waves FIFO needs for the round. A round of one sub-query is a group of one, answered by the unbatched search. Results are bit-identical, nothing allocates in the timed path, the union cap applies as before.
+- **Records and analysis.** As for any round-scope group: the CSV, `group_jobs` and the grouped simulation need nothing new, because the parts of a burst do not depend on timing. The summary has `group_split = balanced` and `group` = the cap; the config hash includes the split.
+- **Arms** (`scripts/t4_runs.py bal`, a grid of its own so that its baseline runs back to back with it): `coded`, `coded@b` (the A/A copy), **`batched-bal`** (`--engine batched --group balanced`) and its no-saving control **`coded-bal`** (`--engine coded --group balanced`: the same grouping, each sub-query scanned alone), on all eight cells (trecrag, bcp × w 4, 8 × real, shuffled), ρ 0.3, 0.5, 0.7, 0.8, 0.9 of the T4 grid's frozen saturation, five paired seeds, the arm order rotated by seed: 800 runs under `results/t4/bal/runs`, about 3.6 h at the smoke run's saturation (`t4_runs.py eta`).
+
+**Prediction** (`results/t4/whatif.md` §4; a replay of E3's traces with the measured group savings, **not a measurement**). The saving of a group of 3 is now measured (roundbench, one thread, AC power): 9.2 to 9.6% for real rounds, 5.1 to 6.0% for shuffled, against 5.9 to 6.5% / 2.8 to 3.9% for a group of 2 and 11.2 to 12.1% / 6.5 to 8.2% for 4. Change of round latency against the unbatched replay, median of the ten per-seed changes of a cell, Δp50 / Δp95 / Δp99:
+
+| rounds | w | ρ 0.3 | ρ 0.5 | ρ 0.7 | ρ 0.8 | ρ 0.9 |
+|---|---:|---|---|---|---|---|
+| real | 4 | −3.9 / −3.8 / −4.5% | −4.5 / −5.0 / −5.3% | −4.6 / −7.4 / −7.6% | −6.3 / −10.8 / −11.5% | −9.3 / −11.6 / −12.4% |
+| real | 8 | −6.1 / −10.4 / −10.9% | −8.0 / −10.8 / −13.7% | −11.0 / −18.8 / −19.0% | −17.6 / −19.9 / −23.7% | −19.1 / −30.1 / −29.2% |
+| shuffled | 4 | −0.7 / −1.0 / −1.6% | −0.9 / −2.0 / −2.7% | −0.9 / −4.5 / −4.7% | −2.4 / −5.4 / −4.9% | −5.2 / −7.5 / −6.2% |
+| shuffled | 8 | −3.3 / −6.0 / −6.5% | −3.7 / −6.5 / −7.5% | −7.4 / −11.4 / −12.6% | −9.6 / −14.4 / −16.9% | −12.5 / −18.9 / −21.5% |
+
+All 60 cell medians are at or below zero (the closest, −0.7%: shuffled, w = 4, ρ 0.3, p50), and `test_balanced_split_is_never_worse_on_the_e3_traces` asserts that on the traces. Three of the 600 single per-seed changes are above +2% (the worst +9%). The control `coded-bal` is predicted *above* zero on 56 of the 60 cell medians, by up to +4.0% (real, w = 8, ρ 0.3, p50): grouping is not free, and everything below zero in the table is the scan saving. With half the measured saving 5 of the 60 medians turn positive (up to +0.9%).
+
+**The acceptance test for the timed runs** (`uv run scripts/t4_report.py accept`, after `t4_runs.py bal` and `t4_report.py analyze --bal`; written down before any timed run):
+
+- **Arms**: `coded`, `coded@b` (A/A), `batched-bal`, `coded-bal`; real and shuffled rounds; w = 4 and 8; ρ 0.3, 0.5, 0.7, 0.8, 0.9; five paired seeds (the same seed gives every arm the same arrival schedule), on AC power under the machine guard.
+- **Per cell (source × real/shuffled × w), ρ and percentile (round p50, p95, p99)**: with `d(seed) = batched-bal(seed) ÷ coded(seed) − 1`, the check **passes** if the median of the five `d` is ≤ 0, **or** if it is positive but smaller than the cell's largest A/A per-seed change (`|coded@b(seed) ÷ coded(seed) − 1|` at the same ρ and percentile) **and** fewer than 4 of the 5 seeds are positive. Otherwise it fails. The test passes if every check passes: 8 cells × 5 loads × 3 percentiles = 120 checks.
+- **The control**: `coded-bal` must be within about +4% at p50 (median per-seed change of round p50 ≤ +4% in every cell and load). More than that would mean grouping costs more than the replay's model of it (parts complete together, nothing else), and the prediction above would not carry over.
+- **Ids must be bit-identical**: `cargo test --release` at the commit of the runs (the property tests of the round scan, and the ids of every sub-query under load with the balanced split against the plain coded run). The timed runs record result counts, not ids.
+- Fewer than five paired seeds, or a missing A/A pair, is *incomplete*, which is not a pass. A failed check is reported as measured; the rule is not adjusted afterwards.
+
+```sh
+uv run scripts/t4_runs.py bal               # 800 runs; needs results/t4/saturation.json (measures it first if missing); resumable
+uv run scripts/t4_report.py analyze --bal   # results/t4/bal/points/*.json
+uv run scripts/t4_report.py tables --bal    # results/t4/bal/report.md
+uv run scripts/t4_report.py accept          # results/t4/bal/acceptance.{md,json}: PASS / FAIL / INCOMPLETE, every check listed
+# One run of it:
+#   target/release/load --engine batched --group balanced  <the common flags of the grid above>   (coded-bal: --engine coded --group balanced)
+```
+
+The fixed-g tables earlier in this section ("Expected effect", "Cross-round groups") were written from the first measurement of the group savings, taken on battery. `results/t4/whatif.md` has since been regenerated from savings re-measured on AC power together with the groups of 3 (real rounds: 5.9 to 6.5% / 11.2 to 12.1% / 14.9 to 15.2% for groups of 2 / 4 / 8, where the battery run had 4.9 to 6.2% / 9.2 to 10.9% / 14.5 to 14.8%), and now includes ρ 0.3; its fixed-g rows differ from the tables here by up to about five points (a larger saving, so somewhat better tails), and the conclusions drawn here are unchanged.
+
 ### Cross-round groups (`--group-scope queue`): a separately labelled variant
 
 Design, correctness and tests are in docs/engine/batch.md §11; this is the harness view.
@@ -390,7 +436,7 @@ Design, correctness and tests are in docs/engine/batch.md §11; this is the harn
 ### Limitations
 
 - **No streaming.** A member's response is its group's. The round's is exact. With cross-round groups the group can hold another round's sub-queries, so a round can also wait for work that is not its own.
-- **g is fixed per run**, not chosen from the queue state. The prediction says that costs p50 at every load and p95 at low load.
+- **A fixed g is fixed per run**, not chosen from the queue state. The prediction says that costs p50 at every load and p95 at low load. `--group balanced` (above) sizes the group from the round instead; it does not look at the queue either.
 - **Groups are consecutive records of a round**, not chosen by overlap (batch.md §9).
 - **The control arm `coded-g4` runs on the two key cells only**, and so do the round-scope sizes 2 and 8 and the w = 8 cross-round arms. Elsewhere the price of grouping is read from the simulation. There is no cross-round control without sharing (`coded-g8-queue`).
 - **Grouped tail attribution** attributes a group's service to the group's total work; it cannot say which member was slow.

@@ -183,6 +183,42 @@
 //! work records, result counts), allocated for `g` before the clock starts;
 //! [`RunOutput::group_buffers_grew`] reports whether any of them grew.
 //!
+//! ## Balanced groups ([`GroupSplit::Balanced`], `--group balanced`)
+//!
+//! A fixed `g` is wrong at both ends. With `c` workers and a round of `w`,
+//! `g = w` hands the whole round to one worker while the others idle (the
+//! round takes `w` services, less the saving, instead of `⌈w/c⌉`), and any
+//! fixed `g` that does not cut the round into `c` parts either leaves a
+//! worker without a share of a fresh round or makes one worker's share
+//! longer than a FIFO wave. The replay of E3's traces shows the price: the
+//! median round is slower at every load (results/t4/whatif.md).
+//!
+//! The balanced split sizes the group **from the round, at the dequeue**
+//! ([`balanced_take`]): a round of `w` is cut, by position, into
+//! `min(c, w)` consecutive parts whose sizes differ by at most one, largest
+//! first (`c = 3`: 2 + 1 + 1 for `w = 4`, 3 + 3 + 2 for `w = 8`), and a free
+//! worker takes the picked round's queued sub-queries up to the next part
+//! boundary. The partition is static: it depends on `(w, c)` and nothing
+//! else, not on the queue, the clock or which workers are free.
+//!
+//! - **It never waits and never idles a worker.** The size is computed under
+//!   the queue lock from the head record's `(w, pos)`; the group is what is
+//!   queued. A part never holds more than `⌈w/c⌉` sub-queries and there are
+//!   `min(c, w)` parts, so on an idle server every worker gets a share of a
+//!   fresh round (or one sub-query each when `w < c`), and no group is
+//!   longer than the `⌈w/c⌉` waves FIFO needs for the round.
+//! - **Under load nothing changes**: the parts are taken in order by
+//!   whichever workers come free, exactly as FIFO hands out single
+//!   sub-queries, only `min(c, w)` dequeues per round instead of `w`.
+//! - [`RunCfg::group`] is the **cap** (the size the group buffers and the
+//!   engine's round scratch are built for; 4 = one pass of the interleaved
+//!   kernel). A round so wide that its largest part would exceed the cap
+//!   (`⌈w/c⌉ > cap`) is cut into runs of `cap` like a fixed `g`.
+//! - Round scope only: a part is a piece of one round. Everything else
+//!   (timestamps, the service average, deadline drops, burst mode only) is
+//!   as for a fixed `g`. A round of one sub-query is a group of one, which
+//!   the engine answers with its unbatched search.
+//!
 //! ## Cross-round groups ([`GroupScope::Queue`], `--group-scope queue`)
 //!
 //! A separately labelled variant. The default ([`GroupScope::Round`]) is
@@ -735,6 +771,67 @@ impl GroupScope {
     }
 }
 
+/// How a grouped dequeue ([`RunCfg::group`] `> 1`) sizes a group (module
+/// docs, "Balanced groups").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupSplit {
+    /// Up to [`RunCfg::group`] queued sub-queries of the round: the T4
+    /// baseline.
+    Fixed,
+    /// The picked round's sub-queries up to the next boundary of its
+    /// balanced partition over the workers ([`balanced_take`]), at most
+    /// [`RunCfg::group`].
+    Balanced,
+}
+
+impl GroupSplit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GroupSplit::Fixed => "fixed",
+            GroupSplit::Balanced => "balanced",
+        }
+    }
+}
+
+/// The group cap of `--group balanced` when none is given: one pass of the
+/// interleaved kernel.
+pub const BALANCED_DEFAULT_CAP: usize = 4;
+
+/// **The balanced split.** How many sub-queries a free worker takes from a
+/// round of `w` whose next unserved sub-query is at position `pos`, with `c`
+/// workers and groups of at most `cap`.
+///
+/// The round is cut, by position, into `min(c, w)` consecutive parts of
+/// `⌈w/parts⌉` or `⌊w/parts⌋` sub-queries, the larger ones first; the
+/// answer is the distance from `pos` to the end of the part it lies in. So
+/// from a part boundary it is the whole part, and the parts
+///
+/// - are `min(c, w)` in number, sum to `w` and differ by at most one;
+/// - never exceed `⌈w/c⌉`, the number of waves FIFO needs for the round.
+///
+/// If the largest part would exceed `cap` (a round wider than `c · cap`),
+/// the round is cut into runs of `cap` instead, as a fixed group size does:
+/// `min(cap, w − pos)`.
+///
+/// A pure function of its arguments: it reads no queue, no clock and no
+/// worker state, so it cannot wait. Always in `1 ..= min(cap, w − pos)`.
+pub fn balanced_take(w: usize, pos: usize, c: usize, cap: usize) -> usize {
+    assert!(pos < w, "position {pos} is outside a round of {w}");
+    assert!(c >= 1 && cap >= 1, "need a worker and a group of at least one");
+    let parts = c.min(w);
+    let (small, larger) = (w / parts, w % parts); // `larger` parts of `small + 1`, then the rest of `small`
+    if small + (larger > 0) as usize > cap {
+        return cap.min(w - pos);
+    }
+    let boundary = larger * (small + 1); // where the parts of `small` begin
+    let end = if pos < boundary {
+        (pos / (small + 1) + 1) * (small + 1)
+    } else {
+        boundary + ((pos - boundary) / small + 1) * small
+    };
+    end - pos
+}
+
 /// `age_ns` large enough that [`Sched::RoundSrpt`] is pure SRPT (fewest
 /// unserved first, ties by release) for any run shorter than 2^40 ns ≈ 18
 /// minutes, and small enough that `unserved × age` cannot overflow.
@@ -857,11 +954,29 @@ impl SchedQueue {
     /// so that is the round's queued remainder); otherwise the unserved
     /// range of the heap's root. `pop_group(1, …)` is [`SchedQueue::pop`].
     pub fn pop_group(&mut self, max: usize, same_round: impl Fn(u32, u32) -> bool, out: &mut Vec<u32>) -> usize {
-        debug_assert!(max >= 1);
+        self.pop_group_by(|_| max, same_round, out)
+    }
+
+    /// [`SchedQueue::pop_group`] with the size chosen **from the head
+    /// record**: `max_of(first)` is called once, with the record the
+    /// discipline serves next (under FIFO the head of the ring, otherwise
+    /// the next unserved record of the heap's root), and at most that many
+    /// records of its round are taken. This is how the balanced split
+    /// ([`balanced_take`]) reads the round's width and the position inside
+    /// it, under the same lock as the dequeue. An empty queue returns 0
+    /// without calling `max_of`.
+    pub fn pop_group_by(
+        &mut self,
+        max_of: impl FnOnce(u32) -> usize,
+        same_round: impl Fn(u32, u32) -> bool,
+        out: &mut Vec<u32>,
+    ) -> usize {
         out.clear();
         match self.sched {
             Sched::Fifo => {
                 let Some(first) = self.fifo.pop_front() else { return 0 };
+                let max = max_of(first);
+                debug_assert!(max >= 1);
                 out.push(first);
                 while out.len() < max {
                     match self.fifo.front() {
@@ -875,6 +990,8 @@ impl SchedQueue {
             }
             _ => {
                 let Some(g) = self.heap.peek().map(|g| g.0) else { return 0 };
+                let max = max_of(g.next);
+                debug_assert!(max >= 1);
                 let n = (max.min(u32::MAX as usize) as u32).min(g.end - g.next);
                 let key_after = self.key(g.release_ns, g.end - g.next - n);
                 let mut top = self.heap.peek_mut().expect("peeked above");
@@ -1018,6 +1135,11 @@ pub struct RunCfg {
     /// default, the T4 baseline) or from the whole queue in discipline
     /// order. Ignored when `group` is 1.
     pub group_scope: GroupScope,
+    /// Grouped dequeue: `group` sub-queries per dequeue (the default), or
+    /// the round's balanced split over the workers with `group` as the cap
+    /// (module docs, "Balanced groups"; round scope only). Ignored when
+    /// `group` is 1.
+    pub group_split: GroupSplit,
     pub idle: Idle,
     /// macOS: raise worker and dispatcher threads to QOS_CLASS_USER_INTERACTIVE.
     pub qos: bool,
@@ -1040,6 +1162,7 @@ impl RunCfg {
             service_init_ns: 0,
             group: 1,
             group_scope: GroupScope::Round,
+            group_split: GroupSplit::Fixed,
             idle: Idle::Park,
             qos: true,
             pin_base: None,
@@ -1275,17 +1398,25 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
 }
 
 /// [`pop`] for grouped dequeue: fill `out` with the next sub-query and up to
-/// `max − 1` more queued sub-queries: of its round ([`SchedQueue::pop_group`])
-/// or, with [`GroupScope::Queue`], of any round in discipline order
-/// ([`SchedQueue::pop_group_any`]).
+/// `max − 1` more queued sub-queries: of its round ([`SchedQueue::pop_group`];
+/// with [`GroupSplit::Balanced`] only up to the round's next part boundary,
+/// [`balanced_take`]) or, with [`GroupScope::Queue`], of any round in
+/// discipline order ([`SchedQueue::pop_group_any`]).
 /// Returns false once the queue is empty *and* the dispatcher has finished.
 /// It blocks (or spins) only while the queue is **empty**: with one record
 /// queued it returns a group of one at once.
-fn pop_group(sh: &Shared, idle: Idle, max: usize, scope: GroupScope, plan: &Plan, out: &mut Vec<u32>) -> bool {
+fn pop_group(sh: &Shared, cfg: &RunCfg, plan: &Plan, out: &mut Vec<u32>) -> bool {
+    let (idle, max, workers) = (cfg.idle, cfg.group, cfg.workers);
     let same_round = |a: u32, b: u32| plan.queries[a as usize].round_gid == plan.queries[b as usize].round_gid;
-    let take = |q: &mut SchedQueue, out: &mut Vec<u32>| match scope {
-        GroupScope::Round => q.pop_group(max, same_round, out),
-        GroupScope::Queue => q.pop_group_any(max, out),
+    // The balanced split: the head record's round and its position in it.
+    let part = |first: u32| {
+        let round = &plan.rounds[plan.queries[first as usize].round_gid as usize];
+        balanced_take(round.len as usize, (first - round.first_rec) as usize, workers, max)
+    };
+    let take = |q: &mut SchedQueue, out: &mut Vec<u32>| match (cfg.group_scope, cfg.group_split) {
+        (GroupScope::Round, GroupSplit::Fixed) => q.pop_group(max, same_round, out),
+        (GroupScope::Round, GroupSplit::Balanced) => q.pop_group_by(part, same_round, out),
+        (GroupScope::Queue, _) => q.pop_group_any(max, out),
     };
     match idle {
         Idle::Park => {
@@ -1339,7 +1470,7 @@ fn worker_loop_grouped<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, quer
     let mut late: Vec<u32> = Vec::with_capacity(if cfg.group_scope == GroupScope::Queue { g } else { 0 });
     let caps = (recs.capacity(), qrefs.capacity(), late.capacity());
     ready.wait();
-    while pop_group(sh, cfg.idle, g, cfg.group_scope, plan, &mut recs) {
+    while pop_group(sh, cfg, plan, &mut recs) {
         let epoch = *sh.epoch.get().expect("epoch set before any dispatch");
         let t_dequeue = ns_since(epoch);
         if cfg.group_scope == GroupScope::Queue {
@@ -1634,80 +1765,38 @@ fn dispatcher_loop(sh: &Shared, epoch: Instant, plan: &Plan, cfg: &RunCfg) {
     }
 }
 
-/// Run `plan` against `engine` and return one record per sub-query.
-///
-/// Blocks until every sub-query has completed. The calling thread becomes the
-/// dispatcher; `cfg.workers` scoped threads are the server.
-pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -> RunOutput {
-    // `group = 1` never enters the grouped worker: the path of every run
-    // before T4, instruction for instruction.
-    run_with(engine, queries, plan, cfg, cfg.group > 1)
+impl Shared {
+    /// The state of a run of `plan`, before anything is enqueued: every
+    /// structure at its final capacity.
+    fn new(plan: &Plan, cfg: &RunCfg) -> Shared {
+        let n = plan.n_queries();
+        // Dispatch units: rounds in burst mode, single sub-queries when dispersed.
+        let n_groups = match plan.mode {
+            Mode::Burst => plan.rounds.len(),
+            Mode::Dispersed => n,
+        };
+        Shared {
+            queue: Mutex::new(SchedQueue::with_capacity(cfg.sched, n, n_groups, cfg.srpt_age_ns, cfg.deadline_ns.unwrap_or(0))),
+            cv: Condvar::new(),
+            queued: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            epoch: OnceLock::new(),
+            slots: (0..n).map(|_| Slot::default()).collect(),
+            round_remaining: plan.rounds.iter().map(|r| AtomicU32::new(r.len)).collect(),
+            round_done_max: plan.rounds.iter().map(|_| AtomicU64::new(0)).collect(),
+            inbox: Mutex::new(Vec::with_capacity(plan.n_tasks() + 1)),
+            inbox_len: AtomicUsize::new(0),
+            placement_ok: AtomicBool::new(true),
+            ewma_service: AtomicU64::new(cfg.service_init_ns),
+            shed_rounds: AtomicUsize::new(0),
+            group_buffers_grew: AtomicBool::new(false),
+        }
+    }
 }
 
-/// [`run`] with the choice of worker loop made explicit (`grouped` = the
-/// grouped-dequeue worker even for `group = 1`), so a test can check that
-/// the grouped worker with groups of one is the plain one.
-fn run_with<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg, grouped: bool) -> RunOutput {
-    assert!(cfg.workers > 0, "need at least one worker");
-    assert!(cfg.group >= 1, "group size must be at least 1");
-    assert!(cfg.group == 1 || plan.mode == Mode::Burst, "grouped dequeue takes sub-queries of one round: burst mode only");
-    assert!(cfg.sched != Sched::Edf || cfg.deadline_ns.is_some(), "EDF needs a deadline");
-    assert!(cfg.admit == Admit::None || cfg.deadline_ns.is_some(), "admission control needs a deadline");
-    assert!(cfg.admit == Admit::None || plan.mode == Mode::Burst, "admission control is per round: burst mode only");
-    let n = plan.n_queries();
-    // Dispatch units: rounds in burst mode, single sub-queries when dispersed.
-    let n_groups = match plan.mode {
-        Mode::Burst => plan.rounds.len(),
-        Mode::Dispersed => n,
-    };
-    let sh = Shared {
-        queue: Mutex::new(SchedQueue::with_capacity(cfg.sched, n, n_groups, cfg.srpt_age_ns, cfg.deadline_ns.unwrap_or(0))),
-        cv: Condvar::new(),
-        queued: AtomicUsize::new(0),
-        shutdown: AtomicBool::new(false),
-        epoch: OnceLock::new(),
-        slots: (0..n).map(|_| Slot::default()).collect(),
-        round_remaining: plan.rounds.iter().map(|r| AtomicU32::new(r.len)).collect(),
-        round_done_max: plan.rounds.iter().map(|_| AtomicU64::new(0)).collect(),
-        inbox: Mutex::new(Vec::with_capacity(plan.n_tasks() + 1)),
-        inbox_len: AtomicUsize::new(0),
-        placement_ok: AtomicBool::new(true),
-        ewma_service: AtomicU64::new(cfg.service_init_ns),
-        shed_rounds: AtomicUsize::new(0),
-        group_buffers_grew: AtomicBool::new(false),
-    };
-    let queue_cap_before = sh.queue.lock().unwrap().capacity();
-    let inbox_cap_before = sh.inbox.lock().unwrap().capacity();
-    let ready = Barrier::new(cfg.workers + 1);
-
-    std::thread::scope(|s| {
-        for wid in 0..cfg.workers {
-            let (sh, ready) = (&sh, &ready);
-            if grouped {
-                s.spawn(move || worker_loop_grouped(sh, ready, engine, queries, plan, cfg, wid as u32));
-            } else {
-                s.spawn(move || worker_loop(sh, ready, engine, queries, plan, cfg, wid as u32));
-            }
-        }
-        place_thread(&sh.placement_ok, cfg, cfg.workers);
-        ready.wait();
-        let epoch = Instant::now();
-        sh.epoch.set(epoch).expect("epoch set once");
-
-        dispatcher_loop(&sh, epoch, plan, cfg);
-
-        // Everything is enqueued. Workers drain the queue, then exit. The
-        // flag is set under the queue lock so a worker cannot check it, miss
-        // it, and then park forever.
-        {
-            let _q = sh.queue.lock().unwrap();
-            sh.shutdown.store(true, Ordering::Relaxed);
-        }
-        sh.cv.notify_all();
-    });
-
-    let records: Vec<Record> = sh
-        .slots
+/// The records of a finished run, in [`Plan::queries`] order.
+fn records_of(sh: &Shared, cfg: &RunCfg) -> Vec<Record> {
+    sh.slots
         .iter()
         .map(|s| {
             let t_intended_ns = s.t_intended.load(Ordering::Relaxed);
@@ -1743,7 +1832,65 @@ fn run_with<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg, 
                 },
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Run `plan` against `engine` and return one record per sub-query.
+///
+/// Blocks until every sub-query has completed. The calling thread becomes the
+/// dispatcher; `cfg.workers` scoped threads are the server.
+pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -> RunOutput {
+    // `group = 1` never enters the grouped worker: the path of every run
+    // before T4, instruction for instruction.
+    run_with(engine, queries, plan, cfg, cfg.group > 1)
+}
+
+/// [`run`] with the choice of worker loop made explicit (`grouped` = the
+/// grouped-dequeue worker even for `group = 1`), so a test can check that
+/// the grouped worker with groups of one is the plain one.
+fn run_with<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg, grouped: bool) -> RunOutput {
+    assert!(cfg.workers > 0, "need at least one worker");
+    assert!(cfg.group >= 1, "group size must be at least 1");
+    assert!(cfg.group == 1 || plan.mode == Mode::Burst, "grouped dequeue takes sub-queries of one round: burst mode only");
+    assert!(
+        cfg.group_split == GroupSplit::Fixed || cfg.group_scope == GroupScope::Round,
+        "the balanced split cuts one round: round scope only"
+    );
+    assert!(cfg.sched != Sched::Edf || cfg.deadline_ns.is_some(), "EDF needs a deadline");
+    assert!(cfg.admit == Admit::None || cfg.deadline_ns.is_some(), "admission control needs a deadline");
+    assert!(cfg.admit == Admit::None || plan.mode == Mode::Burst, "admission control is per round: burst mode only");
+    let sh = Shared::new(plan, cfg);
+    let queue_cap_before = sh.queue.lock().unwrap().capacity();
+    let inbox_cap_before = sh.inbox.lock().unwrap().capacity();
+    let ready = Barrier::new(cfg.workers + 1);
+
+    std::thread::scope(|s| {
+        for wid in 0..cfg.workers {
+            let (sh, ready) = (&sh, &ready);
+            if grouped {
+                s.spawn(move || worker_loop_grouped(sh, ready, engine, queries, plan, cfg, wid as u32));
+            } else {
+                s.spawn(move || worker_loop(sh, ready, engine, queries, plan, cfg, wid as u32));
+            }
+        }
+        place_thread(&sh.placement_ok, cfg, cfg.workers);
+        ready.wait();
+        let epoch = Instant::now();
+        sh.epoch.set(epoch).expect("epoch set once");
+
+        dispatcher_loop(&sh, epoch, plan, cfg);
+
+        // Everything is enqueued. Workers drain the queue, then exit. The
+        // flag is set under the queue lock so a worker cannot check it, miss
+        // it, and then park forever.
+        {
+            let _q = sh.queue.lock().unwrap();
+            sh.shutdown.store(true, Ordering::Relaxed);
+        }
+        sh.cv.notify_all();
+    });
+
+    let records = records_of(&sh, cfg);
     let last_done = records.iter().map(|r| r.t_done_ns).max().unwrap_or(0);
     RunOutput {
         records,
@@ -2803,37 +2950,59 @@ mod tests {
         assert!(out.records.iter().all(|r| r.group == 1 && r.group_list_loads == r.work.lists_probed) && !out.group_buffers_grew);
     }
 
+    /// A grouped worker never holds a sub-query back for a companion, at the
+    /// level of a run. The plan is one task of 60 rounds of **one**
+    /// sub-query each, chained: round `r + 1` is released 200 µs after round
+    /// `r` *completes*. So at every instant at most one sub-query exists,
+    /// and the only companion a worker could wait for is one that its own
+    /// completion releases. A worker with a waiting window would therefore
+    /// never finish (the watchdog below reports it instead of hanging), and
+    /// a correct one serves every sub-query alone, before the next is due.
+    ///
+    /// Everything asserted is an order of events the harness causes, not a
+    /// duration, so the other tests of this binary (which spin on every
+    /// core) cannot change the outcome. The earlier form of this test drew
+    /// Poisson arrivals on the wall clock and failed about once in 250
+    /// parallel runs: see docs/engine/batch.md §13.
     #[test]
     fn a_grouped_worker_never_waits_for_a_companion() {
-        // Rounds of one sub-query, 10 ms apart on average, 20 µs of service,
-        // g = 8. A worker that held a sub-query back until companions
-        // arrived (a waiting window) would finish it after the next arrival.
-        // It must not: each is served alone, before the next one is due.
-        let tasks = synthetic_tasks(60, 1, 1, 10, 4);
-        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 100.0, 60, Think::Fixed(0)));
-        let engine = NullEngine::new(Duration::from_micros(20));
-        for scope in [GroupScope::Round, GroupScope::Queue] {
-            a_lone_sub_query_is_served_alone(&p, &engine, scope);
-        }
-    }
-
-    fn a_lone_sub_query_is_served_alone(p: &Plan, engine: &NullEngine, group_scope: GroupScope) {
-        let out = run(engine, &dummy_queries(10), p, &RunCfg { group: 8, group_scope, ..RunCfg::new(2) });
-        assert!(out.records.iter().all(|r| r.group == 1), "{group_scope:?}");
-        let mut by_time: Vec<&Record> = out.records.iter().collect();
-        by_time.sort_by_key(|r| r.t_intended_ns);
-        let (mut spaced, mut before_next) = (0, 0);
-        for w in by_time.windows(2) {
-            if w[1].t_intended_ns - w[0].t_intended_ns > 5_000_000 {
-                spaced += 1;
-                before_next += (w[0].t_done_ns < w[1].t_intended_ns) as usize;
+        for group_scope in [GroupScope::Round, GroupScope::Queue] {
+            for (group, group_split) in [(8, GroupSplit::Fixed), (4, GroupSplit::Balanced)] {
+                if (group_scope, group_split) == (GroupScope::Queue, GroupSplit::Balanced) {
+                    continue; // not a configuration (`run` refuses it)
+                }
+                let what = format!("{group_scope:?}, {group_split:?}");
+                // On its own thread, so that a worker that did wait shows as
+                // a failure with a message rather than as a test that hangs.
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let tasks = synthetic_tasks(1, 60, 1, 10, 4);
+                    let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 100.0, 1, Think::Fixed(200_000)));
+                    let engine = NullEngine::new(Duration::from_micros(20));
+                    let cfg = RunCfg { group, group_scope, group_split, ..RunCfg::new(2) };
+                    let out = run(&engine, &dummy_queries(10), &p, &cfg);
+                    let _ = tx.send((p, out.records));
+                });
+                let (p, records) = rx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|e| match e {
+                    std::sync::mpsc::RecvTimeoutError::Timeout => {
+                        panic!("{what}: the run did not finish: a worker is holding a lone sub-query back")
+                    }
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => panic!("{what}: the run panicked"),
+                });
+                assert_eq!((p.rounds.len(), records.len()), (60, 60));
+                // Served alone, each of them.
+                assert!(records.iter().all(|r| r.group == 1 && !r.dropped && !r.shed), "{what}");
+                // And before the next one was due, each of them: the next
+                // round's release is this one's completion plus the think
+                // time, so a sub-query held back for a companion would have
+                // had to finish before the companion existed.
+                for (r, w) in records.windows(2).enumerate() {
+                    assert_eq!(w[1].t_intended_ns, w[0].t_done_ns + 200_000, "{what}: round {} was not released by round {r}", r + 1);
+                    assert!(w[0].t_dequeue_ns <= w[0].t_done_ns && w[0].t_done_ns < w[1].t_intended_ns, "{what}: round {r}");
+                    assert!(w[1].t_enqueue_ns >= w[1].t_intended_ns, "{what}: round {} entered the queue before it was due", r + 1);
+                }
             }
         }
-        assert!(spaced >= 15, "the schedule should leave gaps ({spaced})");
-        // A waiting worker would score 0. Not all are required: the other
-        // tests of this binary run at the same time and can hold a worker's
-        // wake-up back by milliseconds.
-        assert!(before_next * 3 >= spaced * 2, "only {before_next} of {spaced} were served before the next arrival");
     }
 
     /// Deterministic unit vectors for a toy index.
@@ -2943,9 +3112,13 @@ mod tests {
         assert!(want.iter().all(|ids| ids.as_ref().is_some_and(|ids| ids.len() == 10)), "every row answered with k ids");
         assert!(reference.records.iter().all(|r| r.n_results == 10 && r.group == 1));
 
-        for (g, group_scope) in [1usize, 3, 8].into_iter().flat_map(|g| [(g, GroupScope::Round), (g, GroupScope::Queue)]) {
+        let fixed = [1usize, 3, 8].into_iter().flat_map(|g| [(g, GroupScope::Round), (g, GroupScope::Queue)]);
+        // And the balanced split (cap 4): two workers cut the rounds of 5
+        // and 8 into 3 + 2 and 4 + 4.
+        let arms = fixed.map(|(g, scope)| (g, scope, GroupSplit::Fixed)).chain([(4, GroupScope::Round, GroupSplit::Balanced)]);
+        for (g, group_scope, group_split) in arms {
             for sched in [Sched::Fifo, Sched::RoundSrpt] {
-                let cfg = RunCfg { k: 10, group: g, group_scope, sched, ..RunCfg::new(2) };
+                let cfg = RunCfg { k: 10, group: g, group_scope, group_split, sched, ..RunCfg::new(2) };
                 // The batched engine: a shared scan per group.
                 let batched = Tap::new(BatchedEngine { searcher, params, max_w: g, max_union_lists: usize::MAX }, &queries, true, batched_ids);
                 let out = run_with(&batched, &queries, &p, &cfg, true);
@@ -2962,9 +3135,13 @@ mod tests {
                     }
                     assert!(!o.group_buffers_grew, "{name}, g = {g}");
                     assert_eq!(o.queue_capacity.0, o.queue_capacity.1);
-                    match group_scope {
-                        GroupScope::Round => drop(groups_of(&p, &o.records)),
-                        GroupScope::Queue => drop(cross_round_groups_of(&p, &o.records, g)),
+                    match (group_scope, group_split) {
+                        (GroupScope::Round, GroupSplit::Fixed) => drop(groups_of(&p, &o.records)),
+                        (GroupScope::Round, GroupSplit::Balanced) => {
+                            let sizes = groups_of(&p, &o.records);
+                            assert!(sizes.iter().all(|s| *s == [3, 2] || *s == [4, 4]), "{name}, balanced: {sizes:?}");
+                        }
+                        (GroupScope::Queue, _) => drop(cross_round_groups_of(&p, &o.records, g)),
                     }
                 }
                 // Sharing: the control loads every list it scans; the batched
@@ -3033,6 +3210,260 @@ mod tests {
         }
         assert_eq!(order(&plain), order(&queue), "queue scope, g = 1: same order of service");
         assert!(!queue.group_buffers_grew);
+    }
+
+    // --- T4 fix: the balanced split (GroupSplit::Balanced) -----------------------
+
+    /// The parts `balanced_take` cuts a round into, walking from position 0.
+    fn parts_of(w: usize, c: usize, cap: usize) -> Vec<usize> {
+        let (mut pos, mut parts) = (0, Vec::new());
+        while pos < w {
+            let n = balanced_take(w, pos, c, cap);
+            assert!((1..=cap.min(w - pos)).contains(&n), "w {w}, pos {pos}, c {c}, cap {cap}: took {n}");
+            parts.push(n);
+            pos += n;
+        }
+        parts
+    }
+
+    #[test]
+    fn the_balanced_parts_are_min_c_w_in_number_sum_to_w_and_differ_by_at_most_one() {
+        // The two shapes of the T4 grid, three workers.
+        assert_eq!(parts_of(4, 3, 4), [2, 1, 1]);
+        assert_eq!(parts_of(8, 3, 4), [3, 3, 2]);
+        for w in 1..=48usize {
+            for c in 1..=9usize {
+                for cap in 1..=9usize {
+                    let parts = parts_of(w, c, cap);
+                    let what = format!("w {w}, c {c}, cap {cap}: {parts:?}");
+                    assert_eq!(parts.iter().sum::<usize>(), w, "{what}");
+                    if w.div_ceil(c.min(w)) > cap {
+                        // Wider than c groups of `cap`: runs of `cap`, the last one shorter.
+                        assert!(parts[..parts.len() - 1].iter().all(|&n| n == cap) && parts.len() == w.div_ceil(cap), "{what}");
+                        continue;
+                    }
+                    assert_eq!(parts.len(), c.min(w), "{what}");
+                    let (min, max) = (*parts.iter().min().unwrap(), *parts.iter().max().unwrap());
+                    assert!(max - min <= 1, "{what}");
+                    assert!(parts.windows(2).all(|p| p[0] >= p[1]), "{what}: largest first");
+                    // No group is longer than the waves FIFO needs for the round.
+                    assert_eq!(max, w.div_ceil(c), "{what}");
+                    // From inside a part: the rest of that part, never across its end.
+                    let mut start = 0;
+                    for &n in &parts {
+                        for pos in start..start + n {
+                            assert_eq!(balanced_take(w, pos, c, cap), start + n - pos, "{what}, pos {pos}");
+                        }
+                        start += n;
+                    }
+                }
+            }
+        }
+        // One worker: the whole round (up to the cap). One sub-query: itself.
+        assert_eq!((parts_of(4, 1, 4), parts_of(1, 3, 4), parts_of(2, 3, 4)), (vec![4], vec![1], vec![1, 1]));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside a round")]
+    fn the_balanced_split_refuses_a_position_outside_the_round() {
+        balanced_take(4, 4, 3, 4);
+    }
+
+    /// `pop_group_by` with the balanced size, under every discipline: each
+    /// round leaves the queue as its parts, whole, in position order, and a
+    /// dequeue never returns less than what the rule allows of what is
+    /// queued (it does not wait), nor grows the buffer.
+    #[test]
+    fn balanced_dequeues_hand_out_the_parts_of_each_round_under_every_discipline() {
+        let widths = [8u32, 4, 1, 2, 7, 3, 13, 8, 5, 4];
+        let (c, cap) = (3usize, 4usize);
+        let first_of: Vec<u32> = widths.iter().scan(0, |at, &w| { *at += w; Some(*at - w) }).collect();
+        let round_of: Vec<u32> = widths.iter().enumerate().flat_map(|(r, &w)| std::iter::repeat_n(r as u32, w as usize)).collect();
+        let size = |rec: u32| {
+            let r = round_of[rec as usize] as usize;
+            balanced_take(widths[r] as usize, (rec - first_of[r]) as usize, c, cap)
+        };
+        for sched in [Sched::Fifo, Sched::RoundSrpt, Sched::Edf] {
+            let mut q = SchedQueue::with_capacity(sched, round_of.len(), widths.len(), 1_000, 50_000);
+            let capacity = q.capacity();
+            for (r, &w) in widths.iter().enumerate() {
+                q.push_round(100 * r as u64, first_of[r], w);
+            }
+            let mut out = Vec::with_capacity(cap);
+            let mut got: Vec<Vec<usize>> = vec![Vec::new(); widths.len()];
+            let mut next: Vec<u32> = first_of.clone();
+            while q.pop_group_by(size, |a, b| round_of[a as usize] == round_of[b as usize], &mut out) > 0 {
+                let r = round_of[out[0] as usize] as usize;
+                assert!(out.iter().all(|&x| round_of[x as usize] as usize == r), "{sched:?}: a group mixed rounds");
+                assert!(out.iter().enumerate().all(|(i, &x)| x == next[r] + i as u32), "{sched:?}: round {r} out of position order");
+                assert_eq!(out.capacity(), cap, "{sched:?}: the group buffer grew");
+                next[r] += out.len() as u32;
+                got[r].push(out.len());
+            }
+            for (r, &w) in widths.iter().enumerate() {
+                assert_eq!(got[r], parts_of(w as usize, c, cap), "{sched:?}: round {r} of {w}");
+            }
+            assert!(q.is_empty() && q.capacity() == capacity, "{sched:?}");
+            // An empty queue gives nothing and does not ask for a size.
+            assert_eq!(q.pop_group_by(|_| panic!("no head record"), |_, _| true, &mut out), 0);
+        }
+        // A fixed size through the same door is `pop_group`.
+        let (mut a, mut b) = (queue(Sched::RoundSrpt, 1_000, 0), queue(Sched::RoundSrpt, 1_000, 0));
+        for q in [&mut a, &mut b] {
+            q.push_round(0, 0, 8);
+            q.push_round(5, 8, 3);
+        }
+        let same = |x: u32, y: u32| (x < 8) == (y < 8);
+        let (mut oa, mut ob) = (Vec::with_capacity(4), Vec::with_capacity(4));
+        while a.pop_group(4, same, &mut oa) > 0 {
+            assert_eq!((b.pop_group_by(|_| 4, same, &mut ob), &ob), (oa.len(), &oa));
+        }
+        assert!(b.is_empty());
+    }
+
+    /// The null engine behind a rendezvous: a group's service begins only
+    /// once `parties` workers are inside the engine with a group each. A
+    /// round of at least `parties` parts therefore completes only if that
+    /// many **different** workers took a part of it (a worker inside the
+    /// rendezvous cannot dequeue), whatever the threads' timing. If a worker
+    /// stayed away, the others give up after `PATIENCE` and say so.
+    struct Rendezvous {
+        inner: NullEngine,
+        parties: usize,
+        /// (workers waiting, meetings held).
+        state: Mutex<(usize, u64)>,
+        cv: Condvar,
+        gave_up: AtomicBool,
+    }
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    impl Rendezvous {
+        fn new(parties: usize) -> Self {
+            Self {
+                inner: NullEngine::new(Duration::from_micros(20)),
+                parties,
+                state: Mutex::new((0, 0)),
+                cv: Condvar::new(),
+                gave_up: AtomicBool::new(false),
+            }
+        }
+
+        fn meet(&self) {
+            let mut st = self.state.lock().unwrap();
+            st.0 += 1;
+            if st.0 == self.parties {
+                *st = (0, st.1 + 1);
+                self.cv.notify_all();
+                return;
+            }
+            let meeting = st.1;
+            while st.1 == meeting {
+                let (guard, timeout) = self.cv.wait_timeout(st, PATIENCE).unwrap();
+                st = guard;
+                if timeout.timed_out() && st.1 == meeting {
+                    // Let the run end; the test reads the flag.
+                    self.gave_up.store(true, Ordering::Relaxed);
+                    *st = (0, st.1 + 1);
+                    self.cv.notify_all();
+                    return;
+                }
+            }
+        }
+    }
+
+    impl Engine for Rendezvous {
+        type Scratch = ();
+
+        fn describe(&self) -> String {
+            format!("rendezvous({})", self.parties)
+        }
+
+        fn new_scratch(&self) {}
+
+        fn search(&self, q: &[f32], k: usize, scratch: &mut (), rec: &mut WorkRecord) -> usize {
+            self.inner.search(q, k, scratch, rec)
+        }
+
+        fn search_round_counted(
+            &self,
+            queries: &[&[f32]],
+            k: usize,
+            scratch: &mut (),
+            recs: &mut [WorkRecord],
+            n_results: &mut [u32],
+        ) -> crate::engine::GroupWork {
+            self.meet();
+            self.inner.search_round_counted(queries, k, scratch, recs, n_results)
+        }
+    }
+
+    /// On an idle server every worker takes a group of a fresh round: no
+    /// worker idles while the round has work. One task whose rounds are
+    /// chained on completion, so each round is released to a server with
+    /// nothing queued and nothing in service; the rendezvous engine makes
+    /// "all of them took a part" a condition of the round completing at all
+    /// (deterministic: it does not depend on who wakes first).
+    #[test]
+    fn on_an_idle_server_every_worker_takes_a_group_of_a_fresh_round() {
+        for (w, c, want) in [(8usize, 3usize, vec![3u32, 3, 2]), (4, 3, vec![2, 1, 1]), (2, 3, vec![1, 1]), (7, 4, vec![2, 2, 2, 1]), (12, 3, vec![4, 4, 4])] {
+            for sched in [Sched::Fifo, Sched::RoundSrpt, Sched::Edf] {
+                let what = format!("w {w}, c {c}, {sched:?}");
+                let tasks = synthetic_tasks(1, 6, w, 10, 9);
+                let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 1000.0, 1, Think::Fixed(50_000)));
+                let engine = Rendezvous::new(c.min(w));
+                let cfg = RunCfg {
+                    group: BALANCED_DEFAULT_CAP,
+                    group_split: GroupSplit::Balanced,
+                    sched,
+                    deadline_ns: (sched == Sched::Edf).then_some(10_000_000_000),
+                    serve_late: true,
+                    ..RunCfg::new(c)
+                };
+                let out = run(&engine, &dummy_queries(10), &p, &cfg);
+                assert!(!engine.gave_up.load(Ordering::Relaxed), "{what}: a worker idled while a round had work");
+                assert!(!out.group_buffers_grew, "{what}: a group buffer grew");
+                let sizes = groups_of(&p, &out.records);
+                assert_eq!(sizes.len(), 6, "{what}");
+                for (r, round) in p.rounds.iter().enumerate() {
+                    assert_eq!(sizes[r], want, "{what}: round {r}");
+                    // One worker per part, all different.
+                    let (mut workers, mut pos) = (Vec::new(), round.first_rec as usize);
+                    for &n in &sizes[r] {
+                        workers.push(out.records[pos].worker);
+                        pos += n as usize;
+                    }
+                    workers.sort_unstable();
+                    workers.dedup();
+                    assert_eq!(workers.len(), c.min(w), "{what}: round {r} was served by workers {workers:?}");
+                }
+            }
+        }
+    }
+
+    /// A round of one sub-query under the balanced split is a group of one,
+    /// record for record what the plain worker does with it; and the split
+    /// is refused where it has no meaning.
+    #[test]
+    fn the_balanced_split_leaves_single_sub_queries_alone() {
+        let tasks = synthetic_tasks(40, 2, 1, 10, 5);
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 4000.0, 40, Think::Fixed(0)));
+        let engine = NullEngine::new(Duration::from_micros(20));
+        let cfg = RunCfg { group: BALANCED_DEFAULT_CAP, group_split: GroupSplit::Balanced, ..RunCfg::new(3) };
+        let out = run(&engine, &dummy_queries(10), &p, &cfg);
+        assert!(out.records.iter().all(|r| r.group == 1 && r.group_list_loads == r.work.lists_probed && !r.dropped));
+        assert!(!out.group_buffers_grew);
+        assert_eq!(RunCfg::new(3).group_split, GroupSplit::Fixed, "the default is the T4 baseline");
+        assert_eq!((GroupSplit::Fixed.as_str(), GroupSplit::Balanced.as_str()), ("fixed", "balanced"));
+    }
+
+    #[test]
+    #[should_panic(expected = "round scope only")]
+    fn the_balanced_split_refuses_queue_scope() {
+        let tasks = synthetic_tasks(2, 1, 4, 10, 1);
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 100.0, 2, Think::Fixed(0)));
+        let cfg = RunCfg { group: 4, group_split: GroupSplit::Balanced, group_scope: GroupScope::Queue, ..RunCfg::new(2) };
+        run(&NullEngine::new(Duration::from_micros(5)), &dummy_queries(10), &p, &cfg);
     }
 
     // --- T4, idea 1: cross-round groups (GroupScope::Queue) ----------------------
@@ -3228,6 +3659,76 @@ mod tests {
         by_key.into_values().collect()
     }
 
+    /// The worker's side of a cross-round group, step by step on this
+    /// thread (no worker threads, no dispatcher, so nothing depends on
+    /// timing): three rounds of different tasks are enqueued, and each
+    /// dequeue of up to 4 takes the next sub-queries whatever their rounds.
+    /// Every group spans rounds, is recorded with its size on every member,
+    /// and each member is booked to its own round, whose completion (and
+    /// nothing else) releases that task's next round.
+    #[test]
+    fn a_cross_round_group_is_booked_to_each_members_own_round() {
+        // First rounds of 2, 3 and 1 sub-queries; each task has a second round.
+        let tasks: Vec<Task> =
+            [2usize, 3, 1].iter().enumerate().map(|(i, &w)| Task::new(i.to_string(), "", vec![vec![0; w], vec![1; 2]])).collect();
+        let p = Plan::build(&tasks, &plan_cfg(Mode::Burst, 1000.0, 3, Think::Fixed(7_000)));
+        let engine = NullEngine::new(Duration::from_micros(5));
+        let queries = dummy_queries(10);
+        for sched in [Sched::Fifo, Sched::Edf] {
+            let cfg = RunCfg { group: 4, group_scope: GroupScope::Queue, sched, deadline_ns: Some(1 << 40), serve_late: true, ..RunCfg::new(1) };
+            let sh = Shared::new(&p, &cfg);
+            let epoch = Instant::now();
+            sh.epoch.set(epoch).unwrap();
+            // The dispatcher's part, by hand: the three first rounds, in task order.
+            let firsts: Vec<usize> = (0..p.rounds.len()).filter(|&g| p.rounds[g].round_idx == 0).collect();
+            for (i, &g) in firsts.iter().enumerate() {
+                dispatch(&sh, epoch, &cfg, i as u64, p.rounds[g].first_rec, p.rounds[g].len).unwrap();
+            }
+            // Nothing more will be enqueued: an empty queue ends the loop.
+            sh.shutdown.store(true, Ordering::Relaxed);
+            // The worker's part: `worker_loop_grouped` for queue scope.
+            let (mut recs, mut late, mut qrefs) = (Vec::with_capacity(4), Vec::with_capacity(4), Vec::with_capacity(4));
+            let (mut works, mut counts) = (vec![WorkRecord::default(); 4], vec![0u32; 4]);
+            let mut groups: Vec<Vec<u32>> = Vec::new();
+            while pop_group(&sh, &cfg, &p, &mut recs) {
+                groups.push(recs.clone());
+                let t_dequeue = ns_since(epoch);
+                serve_cross_round_group(&sh, &engine, &queries, &p, &cfg, 0, t_dequeue, &mut (), &mut recs, &mut late, &mut qrefs, &mut works, &mut counts);
+            }
+            let rec_of = |g: usize, i: u32| p.rounds[g].first_rec + i;
+            let (a, b, c) = (firsts[0], firsts[1], firsts[2]);
+            // 2 + 3 + 1 sub-queries in groups of up to 4: all of A with two
+            // of B, then the rest of B with C. Both span two rounds.
+            assert_eq!(groups, [vec![rec_of(a, 0), rec_of(a, 1), rec_of(b, 0), rec_of(b, 1)], vec![rec_of(b, 2), rec_of(c, 0)]], "{sched:?}");
+            let slot = |rec: u32| &sh.slots[rec as usize];
+            for group in &groups {
+                let done = slot(group[0]).t_done.load(Ordering::Relaxed);
+                for &rec in group {
+                    assert_eq!(slot(rec).group.load(Ordering::Relaxed) as usize, group.len(), "{sched:?}: record {rec}");
+                    assert_eq!(slot(rec).t_done.load(Ordering::Relaxed), done, "{sched:?}: a group completes together");
+                }
+            }
+            // Each round is complete, and completed at its own last member:
+            // A with the first group, B and C with the second.
+            let done_of = |g: usize| sh.round_done_max[g].load(Ordering::SeqCst);
+            let (first_done, second_done) = (slot(groups[0][0]).t_done.load(Ordering::Relaxed), slot(groups[1][0]).t_done.load(Ordering::Relaxed));
+            assert!(first_done < second_done);
+            assert_eq!((done_of(a), done_of(b), done_of(c)), (first_done, second_done, second_done), "{sched:?}");
+            assert!(firsts.iter().all(|&g| sh.round_remaining[g].load(Ordering::SeqCst) == 0));
+            // And each released its task's next round a think time after itself.
+            let mut inbox = sh.inbox.lock().unwrap().clone();
+            inbox.sort_unstable();
+            let mut want: Vec<(u64, u32)> = firsts.iter().map(|&g| (done_of(g) + 7_000, g as u32 + 1)).collect();
+            want.sort_unstable();
+            assert_eq!(inbox, want, "{sched:?}");
+            // The records, as a run would return them, pass the group check
+            // of the threaded tests; the second rounds were never served.
+            let records = records_of(&sh, &cfg);
+            let spanning = groups.iter().filter(|g| p.queries[g[0] as usize].round_gid != p.queries[*g.last().unwrap() as usize].round_gid).count();
+            assert_eq!((spanning, records.iter().filter(|r| r.group == 4).count(), records.iter().filter(|r| r.group == 2).count()), (2, 4, 2));
+        }
+    }
+
     #[test]
     fn groups_span_rounds_only_with_queue_scope() {
         // The overloaded plan of the round-scope test: mixed widths (1, 4,
@@ -3263,10 +3764,15 @@ mod tests {
                 let groups = cross_round_groups_of(&p, &out.records, g);
                 let served = out.records.iter().filter(|r| !r.shed).count();
                 assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), served, "{what}: every served record is in one group");
-                // Overloaded: rounds queue behind each other, so groups do
-                // span rounds, and they are fuller than a round's remainder.
-                let spanning = groups.iter().filter(|m| spans(m)).count();
-                assert!(spanning > 0, "{what}: no group spans two rounds");
+                // Whether two rounds meet in the queue of a threaded run is
+                // a matter of timing (they usually do here, and then
+                // `cross_round_groups_of` has checked how they were booked),
+                // so it is not asserted: on a busy machine no group spanned
+                // rounds about once in ten runs of this test. That a
+                // cross-round group *is* formed and booked member by member
+                // is `a_cross_round_group_is_booked_to_each_members_own_round`,
+                // which has no threads and no clock in it.
+                let _ = groups.iter().filter(|m| spans(m)).count();
                 // Capacity: queue, inbox and the workers' group buffers.
                 assert_eq!(out.queue_capacity.0, out.queue_capacity.1, "{what}: the queue reallocated");
                 assert_eq!(out.inbox_capacity.0, out.inbox_capacity.1, "{what}");

@@ -654,7 +654,11 @@ mod tests {
         assert!(st.groups >= 1 && st.groups as usize <= queries.len(), "{what}: {} groups", st.groups);
     }
 
-    const WIDTHS: [usize; 6] = [1, 2, 3, 8, 16, 32];
+    /// Round widths. With every list probed, a list has `w` members, so
+    /// these take the interleaved kernel through every pass it has: 1 alone,
+    /// 2 and 3 in one short pass, 4 in one full pass, 7 and 11 as fours and a
+    /// three, 8 and more as fours.
+    const WIDTHS: [usize; 9] = [1, 2, 3, 4, 7, 8, 11, 16, 32];
     const LOOPS: [RoundLoop; 3] = [RoundLoop::ListOuter, RoundLoop::BlockOuter, RoundLoop::Interleaved];
 
     /// How the queries of a round are chosen from the fixture's 60.
@@ -679,6 +683,18 @@ mod tests {
                 Pick::Random => (rng.next_u64() % NQ as u64) as usize,
             })
             .collect()
+    }
+
+    /// How many lists of the last shared scan had each number of members
+    /// (index = members). Empty if the last round was not shared.
+    fn member_histogram(round: &RoundScratch) -> Vec<usize> {
+        let mut hist = vec![0; round.w + 1];
+        if !round.unshared {
+            for pair in round.starts.windows(2) {
+                hist[(pair[1] - pair[0]) as usize] += 1;
+            }
+        }
+        hist
     }
 
     proptest! {
@@ -748,8 +764,54 @@ mod tests {
         }
     }
 
-    /// The deterministic corner of the property above: every width, every
-    /// loop nest, plain and replicated, on one reused scratch.
+    /// The three-query pass on the axes of the property above, every
+    /// combination rather than a sample: lists with exactly three members
+    /// (w = 3, every list probed), with 4 + 3 and 4 + 4 + 3 (w = 7, 11), and
+    /// the mixed member counts of a small budget; for every fixture (plain
+    /// and both replications), every encoder preset, the three rerank
+    /// modes, fixed and ε budgets, with and without a union cap, on the
+    /// interleaved nest. Bit-identical to the single-query search, and the
+    /// lists really had three members.
+    #[test]
+    fn lists_with_three_members_are_bit_identical_on_every_axis() {
+        let mut three_member_lists = 0usize;
+        for (fi, f) in fixtures().iter().enumerate() {
+            for (name, codes) in &f.codes {
+                let searcher = Searcher::new(&f.ivf, codes);
+                let shares = searcher.round_kernel().is_some();
+                let mut round = RoundScratch::new(&searcher, 11, NLIST, 150, 10);
+                for (ri, rerank) in [Rerank::Tier2, Rerank::None, Rerank::Exact(&f.base)].into_iter().enumerate() {
+                    for budget in [Budget::Fixed(NLIST), Budget::Fixed(5), Budget::Epsilon { eps: 0.2, p_min: 2, p_cap: NLIST }] {
+                        for cap in [usize::MAX, NLIST, 7] {
+                            for (w, pick) in [(3usize, Pick::Neighbours), (3, Pick::Random), (7, Pick::Neighbours), (11, Pick::Strangers), (5, Pick::Neighbours)] {
+                                round.max_union_lists = cap;
+                                round.scan = RoundLoop::Interleaved;
+                                let rows = pick_rows(pick, w, (fi * 131 + ri * 17 + w) as u64);
+                                let queries: Vec<&[f32]> = rows.iter().map(|&r| f.queries.row(r)).collect();
+                                let params = SearchParams { rerank, ..SearchParams::new(budget, 150, 10) };
+                                let what = format!("fixture {fi}, {name}, rerank {ri}, {budget:?}, cap {cap}, w {w}, {pick:?}");
+                                assert_round_is_exact(&searcher, &queries, &params, &mut round, &what);
+                                let hist = member_histogram(&round);
+                                let all_lists = budget == Budget::Fixed(NLIST) && cap >= NLIST;
+                                if shares && all_lists {
+                                    // Every list probed by every query: w members each.
+                                    assert_eq!(hist[w], NLIST, "{what}: {hist:?}");
+                                }
+                                if shares {
+                                    three_member_lists += hist.iter().enumerate().filter(|(m, _)| m % 4 == 3).map(|(_, n)| n).sum::<usize>();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(three_member_lists > 10_000, "only {three_member_lists} lists went through the three-query pass");
+    }
+
+    /// The deterministic corner of the property above: every width (so
+    /// every pass of the interleaved kernel: one, two, three, four, four and
+    /// three), every loop nest, plain and replicated, on one reused scratch.
     #[test]
     fn every_width_and_loop_nest_on_a_reused_scratch() {
         for (fi, f) in fixtures().iter().enumerate() {

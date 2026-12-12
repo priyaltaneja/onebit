@@ -39,7 +39,7 @@
 use onebit::batch::{RoundLoop, RoundScratch};
 use onebit::budget::Budget;
 use onebit::engine::{BatchedEngine, CodedEngine, Engine, WorkRecord};
-use onebit::loadgen::{GroupScope, Sched, SchedQueue};
+use onebit::loadgen::{balanced_take, GroupScope, Sched, SchedQueue};
 use onebit::index::{self, LoadOptions, Provenance, Verify};
 use onebit::io::Matrix;
 use onebit::ivf::{Ivf, IvfParams, QueryStats, Replication, SecondList, SplitMix64};
@@ -636,12 +636,15 @@ fn a_loaded_replicated_index_allocates_nothing() {
 const MAX_W: usize = 16;
 
 /// The rounds one check runs: every width from 1 to `MAX_W` that matters
-/// (1 = the unbatched path, 2 and 3 = the kernel's pair and its tail, 5 =
-/// four and one, 8, 16), each as neighbours (overlapping probe sets),
-/// strangers and repeats, as rows of the query matrix.
+/// (1 = the unbatched path, 2 and 3 = the interleaved kernel's short
+/// passes, 5 = four and one, 7 and 11 = fours and a three, 8, 16), each as
+/// neighbours (overlapping probe sets), strangers and repeats, as rows of
+/// the query matrix. With every list probed ("fixed, all lists") a list has
+/// as many members as the round is wide, so the widths 3, 7 and 11 put
+/// every list through the three-query pass.
 fn rounds(nq: usize) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
-    for (step, w) in [1usize, 2, 3, 5, 8, MAX_W, 3, 1, MAX_W].into_iter().enumerate() {
+    for (step, w) in [1usize, 2, 3, 5, 7, 8, 11, MAX_W, 3, 1, MAX_W].into_iter().enumerate() {
         // Queries i and i + 12 share a cluster centre (see `clustered`).
         out.push((0..w).map(|j| (step + 12 * j) % nq).collect());
         out.push((0..w).map(|j| (5 * step + j) % nq).collect());
@@ -931,6 +934,83 @@ fn the_grouped_dequeue_path_allocates_nothing() {
                 assert_eq!((served, allocations, frees), (round_of.len(), 0, 0), "{what}");
                 assert_eq!((recs.capacity(), qrefs.capacity(), queue.capacity()), (g, g, capacity), "{what}");
             }
+        }
+    }
+}
+
+/// The same timed path with the balanced split (`--group balanced`): the
+/// group size comes from [`balanced_take`] on the head record, under the
+/// dequeue. Three workers and a cap of 4 cut the rounds of 8 into 3 + 3 + 2,
+/// so the batched engine's shared scan sees groups of three (the
+/// three-query pass of the interleaved kernel). No allocator call for
+/// either engine under any discipline, and the groups are the parts.
+#[test]
+fn the_balanced_dequeue_path_allocates_nothing() {
+    let queries = clustered(NQ, 2);
+    let (_tmp, _base, _built, loaded) = saved_and_loaded("balanced", CodeParams { tier2_bits: 6, ..CodeParams::default() }, Verify::Shape);
+    // Every list probed: a list has as many members as its group.
+    let params = SearchParams::new(Budget::Fixed(NLIST), KPRIME, K);
+    let (c, cap) = (3usize, 4usize);
+    let widths = [1u32, 3, 8, 5, 8, 2, 4];
+    let want: [&[usize]; 7] = [&[1], &[1, 1, 1], &[3, 3, 2], &[2, 2, 1], &[3, 3, 2], &[1, 1], &[2, 1, 1]];
+    let first_of: Vec<u32> = widths.iter().scan(0, |at, &w| { *at += w; Some(*at - w) }).collect();
+    let round_of: Vec<u32> = widths.iter().enumerate().flat_map(|(r, &w)| std::iter::repeat_n(r as u32, w as usize)).collect();
+    let batched = BatchedEngine { searcher: Searcher::of(&loaded), params, max_w: cap, max_union_lists: usize::MAX };
+    let coded = CodedEngine { searcher: batched.searcher, params };
+    let (mut s_batched, mut s_coded) = (batched.new_scratch(), coded.new_scratch());
+    let mut recs: Vec<u32> = Vec::with_capacity(cap);
+    let mut qrefs: Vec<&[f32]> = Vec::with_capacity(cap);
+    let mut works = vec![WorkRecord::default(); cap];
+    let mut counts = vec![0u32; cap];
+    // The groups each dequeue returned, by round: sized before the count starts.
+    let mut sizes: Vec<Vec<usize>> = widths.iter().map(|&w| Vec::with_capacity(w as usize)).collect();
+    for sched in [Sched::Fifo, Sched::RoundSrpt, Sched::Edf] {
+        for batched_arm in [true, false] {
+            let mut queue = SchedQueue::with_capacity(sched, round_of.len(), widths.len(), 1_000, 5_000);
+            let capacity = queue.capacity();
+            for (r, &w) in widths.iter().enumerate() {
+                queue.push_round(10 * r as u64, first_of[r], w);
+            }
+            sizes.iter_mut().for_each(Vec::clear);
+            let mut loads = (0u32, 0u32);
+            let (served, allocations, frees) = counted(|| {
+                let mut served = 0;
+                loop {
+                    let n = queue.pop_group_by(
+                        |rec| {
+                            let r = round_of[rec as usize] as usize;
+                            balanced_take(widths[r] as usize, (rec - first_of[r]) as usize, c, cap)
+                        },
+                        |a, b| round_of[a as usize] == round_of[b as usize],
+                        &mut recs,
+                    );
+                    if n == 0 {
+                        break served;
+                    }
+                    qrefs.clear();
+                    qrefs.extend(recs.iter().map(|&r| queries.row(r as usize % queries.len())));
+                    let work = if batched_arm {
+                        batched.search_round_counted(&qrefs, K, &mut s_batched, &mut works[..n], &mut counts[..n])
+                    } else {
+                        coded.search_round_counted(&qrefs, K, &mut s_coded, &mut works[..n], &mut counts[..n])
+                    };
+                    assert!(counts[..n].iter().all(|&x| x == K as u32));
+                    loads = (loads.0 + work.list_scans, loads.1 + work.list_loads);
+                    sizes[round_of[recs[0] as usize] as usize].push(n);
+                    served += n;
+                }
+            });
+            let what = format!("balanced, {sched:?}, {}", if batched_arm { "batched" } else { "coded" });
+            assert_eq!((served, allocations, frees), (round_of.len(), 0, 0), "{what}");
+            assert_eq!((recs.capacity(), qrefs.capacity(), queue.capacity()), (cap, cap, capacity), "{what}");
+            for (r, parts) in sizes.iter().enumerate() {
+                assert_eq!(&parts[..], want[r], "{what}: round {r}");
+            }
+            // 30 sub-queries × NLIST lists; the batched engine loads each
+            // group's lists once (17 groups), the coded engine every time.
+            let groups = want.iter().map(|p| p.len() as u32).sum::<u32>();
+            assert_eq!(loads.0, round_of.len() as u32 * NLIST as u32, "{what}");
+            assert_eq!(loads.1, if batched_arm { groups * NLIST as u32 } else { loads.0 }, "{what}");
         }
     }
 }

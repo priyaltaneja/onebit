@@ -772,8 +772,8 @@ mod neon {
     /// Scan one list for several queries of a round
     /// ([`super::Kernel::scan_list_round`] has the contract). Block-outer:
     /// each block is scored for every member before the next block is
-    /// touched. With `interleave`, members go four (then two) at a time
-    /// through [`score_block_multi`], which also shares the load and the
+    /// touched. With `interleave`, members go four at a time, and the three
+    /// or two left over together, through [`score_block_multi`], which also shares the load and the
     /// nibble split of every position; without it, each member runs the
     /// unchanged [`score_block`] on the block while it is in L1.
     #[target_feature(enable = "neon,fp16")]
@@ -802,9 +802,18 @@ mod neon {
                     round_group::<4, S>(luts, tops, &members[j..], &s_m[j..], block, alpha, valid, ids, start, &mut scores);
                     j += 4;
                 }
-                if j + 2 <= m {
-                    round_group::<2, S>(luts, tops, &members[j..], &s_m[j..], block, alpha, valid, ids, start, &mut scores);
-                    j += 2;
+                // What is left after the fours, in one pass: three, two, or
+                // (below) one. Three accumulate into 12 registers of 32.
+                match m - j {
+                    3 => {
+                        round_group::<3, S>(luts, tops, &members[j..], &s_m[j..], block, alpha, valid, ids, start, &mut scores);
+                        j += 3;
+                    }
+                    2 => {
+                        round_group::<2, S>(luts, tops, &members[j..], &s_m[j..], block, alpha, valid, ids, start, &mut scores);
+                        j += 2;
+                    }
+                    _ => {}
                 }
             }
             while j < m {
@@ -1160,7 +1169,9 @@ pub enum RoundLoop {
     /// block is touched: the block is read from L1 by the second and later
     /// members. The single-query block kernel, unchanged.
     BlockOuter,
-    /// Block-outer, with members taken four (then two) at a time through one
+    /// Block-outer, with members taken four at a time (and the last three
+    /// or two together: a list with 3, 7, 11 … members has no member left to
+    /// run alone) through one
     /// pass over the block's nibble vectors: each 16-byte vector is loaded
     /// and split into nibbles once and looked up in four tables while it is
     /// in a register. NEON only so far; the other kernels run
@@ -1542,8 +1553,8 @@ mod tests {
     /// The contract of `scan_list_round`: every member's sink is offered
     /// exactly what `scan_list` offers it alone: the same scores (bits), for
     /// the same ids, in the same order, under that member's own threshold.
-    /// For every kernel, every loop nest, 1 to 11 members (so groups of
-    /// four, two and one all occur), members that are not `0..m`, and lists
+    /// For every kernel, every loop nest, 1 to 11 members (so passes of
+    /// four, three, two and one all occur: 3 = 3, 7 = 4 + 3, 11 = 4 + 4 + 3), members that are not `0..m`, and lists
     /// with and without a partial last block, at three dimensions.
     #[test]
     fn round_kernels_are_bit_identical_to_single() {
