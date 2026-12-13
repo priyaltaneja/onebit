@@ -121,6 +121,15 @@ recorded warning). On the Mac nothing changes: no `--pin`, the AC / Low Power Mo
 | 9 | T4: `sat`, `bal`, `analyze --bal`, `tables --bal`, `accept` (3 + 800 runs) | `results/t4/bal/report.md`, `acceptance.md` |
 | 10 | T4 fixed-g `grid`, `analyze`, `tables` (640 runs) | `results/t4/report.md` |
 | 11 | T2 latency A/B: `quality`, `sat`, `grid`, `analyze`, `tables` (186 runs) | `results/t2ab/report.md` |
+| 12 | P3 admission control: `scripts/p3_runs.py` `sat`, `calib`, `grid`, `report` (64 runs) | `results/p3/report.md`, `points.json` |
+| 13 | P3 fan-out stand-in: `target/release/fanout`, 113 searches per question, 14 threads on CPUs 10-23 (`ONEBIT_FANOUT_CPUS`; never isolated CPUs), C = 1, 2, 4 | `results/p3/fanout_T14{,_C2,_C4}.json` |
+
+**P3 alone** (`scripts/cloud/run_all.sh p3`): steps 1-4, then 12 and 13, skipping 5-11. On the EPYC
+(saturation ~904 QPS) about 40 min for step 12 and under 5 min for step 13, after the build and the tests.
+Step 12: single searches (w = 1), base index at nprobe 220, c = 3, ρ ∈ {0.5, 0.7, 0.9} × {FIFO,
+shed-round at 2×, 2.5×, 3× the FIFO ρ 0.5 p50} × 5 seeds, 16,800 searches per run; is p99.9 ÷ p50 ≤ 3 and
+p99 ÷ p50 ≤ 2 for the accepted searches, and at what share refused. Step 13: one question = 113 searches of
+the 8.8M index, each with another random query, merged into the global top 50 (a 1B index in 113 shards).
 
 **The T2 A/B** (`scripts/t2_runs.py`, `scripts/t2ab_report.py`): base index at nprobe 220 against the β 0.10
 SOAR index at nprobe 200, coded engine, k′ 2000, c = 3. ρ ∈ {0.5, 0.7, 0.9} of the **base** arm's saturation,

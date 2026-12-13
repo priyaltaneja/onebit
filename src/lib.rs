@@ -34,6 +34,8 @@
 //! - [`engine`]  — the `Engine` trait and its null / flat / ivf / coded / batched adapters.
 //! - [`loadgen`] — the open-loop load generator: schedules, queue disciplines, admission,
 //!   workers and one record per sub-query.
+//! - [`fanout`]  — the fan-out timing stand-in: one question = S shard searches on a pool of
+//!   T threads, merged into the global top k.
 //! - [`cli`]     — flag parsing shared by the binaries.
 
 pub mod batch;
@@ -42,6 +44,7 @@ pub mod buf;
 pub mod cli;
 pub mod collect;
 pub mod engine;
+pub mod fanout;
 pub mod flat;
 pub mod index;
 pub mod io;

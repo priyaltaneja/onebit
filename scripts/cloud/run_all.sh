@@ -5,6 +5,7 @@
 #   scripts/cloud/run_all.sh            # everything that is not done yet
 #   scripts/cloud/run_all.sh tests      # steps 1-3 only (build, cargo test, Python tests). Run this BEFORE the
 #                                       # isolation reboot: it then has all six cores instead of CPUs 0-1
+#   scripts/cloud/run_all.sh p3         # steps 1-4, then P3 only (12, 13): skips the older grids 5-11
 #   scripts/cloud/run_all.sh eta [QPS]  # the estimate only (from the frozen saturation, or a table of guesses)
 #   scripts/cloud/run_all.sh status     # steps done, runs written per grid, the last log lines
 #
@@ -23,6 +24,12 @@
 #    9 t4-bal        sat, bal, analyze --bal, tables --bal, accept results/t4/bal/{report,acceptance}.md
 #   10 t4-grid       grid, analyze, tables                         results/t4/report.md
 #   11 t2ab          quality, sat, grid, analyze, tables           results/t2ab/report.md
+#   12 p3            scripts/p3_runs.py sat, calib, grid, report   results/p3/report.md: does admission control
+#                                                                 (shed@2x/2.5x/3x the FIFO p50) fix the w = 1 tail
+#   13 p3-fanout     target/release/fanout, S = 113 shards          results/p3/fanout_T<T>{,_C2,_C4}.json: one
+#                                                                 question fanned out to 113 searches and merged,
+#                                                                 T threads on ONEBIT_FANOUT_CPUS (default 10-23,
+#                                                                 never isolated CPUs); C = 1, then 2 and 4 in flight
 #
 # Resumable: start it again after a stop or a failure. The drivers skip every run whose summary exists and
 # keep their frozen saturation / deadline files; the one-off steps leave a stamp in results/.done/ (the test
@@ -41,28 +48,33 @@ PIN_BASE=${ONEBIT_PIN_BASE:-2}
 INDEX=data/index/msmarco_n2200_s1.2_b6
 LOG=results/linux_run.log
 DONE=results/.done
-N=11
+N=13
 
 eta() {
     python3 - "${1:-}" <<'EOF'
 import json, sys
 from pathlib import Path
 sys.path.insert(0, "scripts")
-import t2_runs, t4_runs
+import p3_runs, t2_runs, t4_runs
 
 given = float(sys.argv[1]) if sys.argv[1] else None
-frozen = next((p for p in ("results/t1/saturation.json", "results/t4/saturation.json", "results/t2ab/saturation.json") if Path(p).exists()), None)
+frozen = next((p for p in ("results/t1/saturation.json", "results/t4/saturation.json", "results/t2ab/saturation.json",
+                           "results/p3/saturation.json") if Path(p).exists()), None)
 if not sys.platform.startswith("linux"):
     frozen = None  # a saturation frozen on the Mac says nothing about the server
 sats = [given] if given else [json.loads(Path(frozen).read_text())["qps"]] if frozen else [1200.0, 1600.0, 2000.0, 2600.0]
-FIXED = {"build + cargo test + Python tests": 25, "tune, quality, kernelbench, roundbench": 20, "analyses and tables (4)": 40}
+FIXED = {"build + cargo test + Python tests": 25, "tune, quality, kernelbench, roundbench": 20, "analyses and tables (4)": 40,
+         "P3 fan-out (3 runs of 2,000 questions)": 5}
 print("ETA of scripts/cloud/run_all.sh" + ("" if given or frozen else "  (no saturation measured yet: a table of guesses)"))
 for sat in sats:
     (n1, s1), (nb, sb), (n4, s4), (n2, s2) = t4_runs.t1_eta(sat), t4_runs.bal_eta(sat), t4_runs.t4_eta(sat), t2_runs.t2_eta(sat)
-    total = s1 + sb + s4 + s2 + 60 * sum(FIXED.values())
+    n3, s3 = p3_runs.p3_eta(sat)
+    total = s1 + sb + s4 + s2 + s3 + 60 * sum(FIXED.values())
     print(f"  at a saturation of {sat:.0f} QPS (c = 3, nprobe 220): T1 {n1} runs {s1 / 3600:.1f} h | T4 bal {nb} runs {sb / 3600:.1f} h | "
-          f"T4 grid {n4} runs {s4 / 3600:.1f} h | T2 A/B {n2} runs {s2 / 3600:.1f} h | fixed {sum(FIXED.values())} min "
-          f"=> {total / 3600:.1f} h in all")
+          f"T4 grid {n4} runs {s4 / 3600:.1f} h | T2 A/B {n2} runs {s2 / 3600:.1f} h | P3 {n3} runs {s3 / 3600:.1f} h | "
+          f"fixed {sum(FIXED.values())} min => {total / 3600:.1f} h in all")
+    print(f"  run_all.sh p3 alone: P3 {s3 / 60:.0f} min + fan-out {FIXED['P3 fan-out (3 runs of 2,000 questions)']} min "
+          "(+ build and tests if not yet stamped)")
 print("  fixed part: " + "; ".join(f"{k} ~{v} min" for k, v in FIXED.items()))
 print("  (a run lasts rounds x w / (rho x saturation) + ~3 s: the total scales with 1 / saturation)")
 EOF
@@ -71,13 +83,13 @@ EOF
 status() {
     echo "== steps =="
     grep -a 'PROGRESS' "$LOG" 2>/dev/null | tail -n 14 || echo "(no log yet)"
-    echo "== runs written (summaries; complete at: t1 589, t4/bal 800, t4 643, t2ab 186, with the saturation and calibration runs) =="
-    for d in t1 t4/bal t4 t2ab; do
+    echo "== runs written (summaries; complete at: t1 589, t4/bal 800, t4 643, t2ab 186, p3 64, with the saturation and calibration runs) =="
+    for d in t1 t4/bal t4 t2ab p3; do
         printf '  %-7s %s\n' "$d" "$(find "results/$d/runs" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
     done
     echo "== stamps: $(ls $DONE 2>/dev/null | tr '\n' ' ')"
-    echo "== reports: $(ls results/t1/report.md results/t4/bal/report.md results/t4/bal/acceptance.md results/t4/report.md results/t2ab/report.md 2>/dev/null | tr '\n' ' ')"
-    echo "== load: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null); running: $(pgrep -fl 'target/release/(load|bench|kernelbench|roundbench)' | head -n 1 || true)"
+    echo "== reports: $(ls results/t1/report.md results/t4/bal/report.md results/t4/bal/acceptance.md results/t4/report.md results/t2ab/report.md results/p3/report.md results/p3/fanout_*.json 2>/dev/null | tr '\n' ' ')"
+    echo "== load: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null); running: $(pgrep -fl 'target/release/(load|bench|kernelbench|roundbench|fanout)' | head -n 1 || true)"
     echo "== last lines =="
     tail -n 5 "$LOG" 2>/dev/null || true
 }
@@ -85,9 +97,9 @@ status() {
 case ${1:-all} in
     eta) eta "${2:-}"; exit 0 ;;
     status) status; exit 0 ;;
-    all|tests) what=${1:-all} ;;
-    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
-    *) echo "run_all.sh: unknown argument '$1' (all | tests | eta | status)" >&2; exit 2 ;;
+    all|tests|p3) what=${1:-all} ;;
+    -h|--help) sed -n '2,43p' "$0"; exit 0 ;;
+    *) echo "run_all.sh: unknown argument '$1' (all | tests | p3 | eta | status)" >&2; exit 2 ;;
 esac
 
 [ "$(uname -s)" = Linux ] || { echo "run_all.sh: this runs on the Linux server (try: scripts/cloud/run_all.sh eta)" >&2; exit 1; }
@@ -104,6 +116,7 @@ trap 'rc=$?; [ $rc = 0 ] || progress "step=$CUR_K/$N name=$CUR status=FAIL rc=$r
 # begin K NAME [STAMP]: returns 1 (skip) if the stamp exists.
 begin() {
     CUR_K=$1 CUR=$2 T0=$SECONDS
+    if [ "$what" = p3 ] && [ "$1" -ge 5 ] && [ "$1" -le 11 ]; then progress "step=$CUR_K/$N name=$CUR status=skip (run_all.sh p3)"; return 1; fi
     if [ -n "${3:-}" ] && [ -e "$DONE/$3" ]; then progress "step=$CUR_K/$N name=$CUR status=skip (stamp $DONE/$3)"; return 1; fi
     progress "step=$CUR_K/$N name=$CUR status=start"
 }
@@ -259,7 +272,55 @@ begin 11 t2ab t2ab && {
     finish t2ab
 }
 
+# ---- 12 P3: admission control and the single-search tail (w = 1, base index, nprobe 220, c = 3) --------
+begin 12 p3 p3 && {
+    run uv run scripts/p3_runs.py sat
+    run uv run scripts/p3_runs.py calib
+    eta ""
+    run uv run scripts/p3_runs.py grid
+    run uv run scripts/p3_runs.py report
+    finish p3
+}
+
+# ---- 13 P3: the 1B fan-out stand-in. One question = 113 searches of the 8.8M index (each with another
+#        query), merged into the global top 50, on T threads pinned one per CPU of ONEBIT_FANOUT_CPUS.
+#        Those CPUs must NOT be isolated: under isolcpus the kernel balances nothing there. -----------------
+begin 13 p3-fanout p3-fanout && {
+    FANOUT_CPUS=${ONEBIT_FANOUT_CPUS:-10-23}
+    T=$(python3 - "$FANOUT_CPUS" "$(cat /sys/devices/system/cpu/isolated 2>/dev/null)" <<'EOF'
+import os, sys
+def cpus(s):
+    out = set()
+    for p in filter(None, (x.strip() for x in s.split(","))):
+        a, _, b = p.partition("-")
+        out.update(range(int(a), int(b or a) + 1))
+    return out
+want, isolated = cpus(sys.argv[1]), cpus(sys.argv[2])
+if want & isolated:
+    sys.exit(f"fan-out CPUs {sorted(want & isolated)} are isolated (isolcpus): set ONEBIT_FANOUT_CPUS to non-isolated CPUs")
+if not want <= os.sched_getaffinity(0):
+    sys.exit(f"fan-out CPUs {sorted(want - os.sched_getaffinity(0))} are not schedulable here (online, non-isolated)")
+print(len(want))
+EOF
+)
+    mkdir -p results/p3 results/raw/p3
+    FANOUT=(target/release/fanout --index "$INDEX" --no-verify
+            --queries data/workloads/subq/queries.256.f16 --queries-meta data/workloads/subq/queries.meta.json
+            --nprobe 220 --kprime 2000 --k 50 --shards 113 --threads "$T" --pin-cpus "$FANOUT_CPUS"
+            --questions 2000 --warmup 20 --seed 1)
+    for C in 1 2 4; do
+        tag=fanout_T$T$([ "$C" = 1 ] || echo "_C$C")
+        if [ -f "results/p3/$tag.json" ]; then echo "results/p3/$tag.json exists: skipped"; continue; fi
+        run "${FANOUT[@]}" --concurrency "$C" --out "results/p3/$tag.json" --csv "results/raw/p3/$tag.csv"
+    done
+    finish p3-fanout
+}
+
 # The state the machine ended in (a governor or an IRQ that moved during the run would show here).
 scripts/cloud/remote_setup.sh --verify > results/machine/verify_at_end.txt 2>&1 || echo "WARNING: the machine is no longer tuned at the end: results/machine/verify_at_end.txt"
-progress "ALL DONE  reports: results/t1/report.md results/t4/bal/report.md results/t4/bal/acceptance.md results/t4/report.md results/t2ab/report.md"
+if [ "$what" = p3 ]; then
+    progress "ALL DONE (p3)  reports: results/p3/report.md results/p3/fanout_T*.json"
+else
+    progress "ALL DONE  reports: results/t1/report.md results/t4/bal/report.md results/t4/bal/acceptance.md results/t4/report.md results/t2ab/report.md results/p3/report.md"
+fi
 echo "Pull the results (scripts/cloud/pull.sh <ip>, on the Mac), then DELETE THE SERVER in the provider console: it bills until it is deleted."

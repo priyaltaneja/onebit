@@ -18,7 +18,9 @@
 #          tracked files the Linux records say `<sha>-dirty`; commit first if
 #          they should not.
 #   data   hard links (no copy) to the files the drivers name:
-#            data/index/msmarco_n2200_s1.2_b6               T1, T4, T2 base arm (nprobe 220)
+#            data/index/msmarco_n2200_s1.2_b6               T1, T4, T2 base arm (nprobe 220); P3 (p3_runs.py and
+#                                                           the fanout binary need only this index and
+#                                                           data/workloads/subq/queries.256.f16 + meta)
 #            data/index/msmarco_n2200_s1.2_b6_r0.10_soar    T2 arm: beta 0.10 SOAR (nprobe 200),
 #                                                           the best configuration inside the budget
 #                                                           (docs/results/t2.md); the arrays that are

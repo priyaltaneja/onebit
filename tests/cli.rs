@@ -628,3 +628,48 @@ fn replicate_from_scratch_and_on_a_reused_partition_then_bench() {
         assert_eq!(row.len(), n, "an id twice in a result row");
     }
 }
+
+/// `fanout` (P3) on a small saved index: one closed-loop run and one with
+/// questions in flight write their summaries and one CSV row per question;
+/// a bad CPU list is refused. (The merge itself is tested in `onebit::fanout`.)
+#[test]
+fn fanout_on_a_saved_index() {
+    let tmp = TempDir::new("fanout");
+    let dir = tmp.0.as_path();
+    let (build, fanout) = (env!("CARGO_BIN_EXE_build-index"), env!("CARGO_BIN_EXE_fanout"));
+    write_f16(&tmp.path("base.f16"), &clustered(N, 1));
+    write_f16(&tmp.path("queries.f16"), &clustered(NQ, 2));
+    run(
+        dir,
+        build,
+        &["--rows", "base.f16", "--dim", "64", "--nlist", "16", "--tier2-bits", "6", "--tier2-kind", "residual", "--out", "idx"],
+    );
+    let common = ["--index", "idx", "--queries", "queries.f16", "--qdim", "64", "--nprobe", "4", "--kprime", "200", "--k", "10"];
+    for (shards, threads, concurrency) in [("1", "1", "1"), ("7", "3", "2")] {
+        let out = format!("fo_{shards}_{concurrency}.json");
+        let text = run(
+            dir,
+            fanout,
+            &[
+                &common[..],
+                &["--shards", shards, "--threads", threads, "--concurrency", concurrency, "--questions", "12", "--warmup", "2"],
+                &["--out", &out, "--csv", "fo.csv"],
+            ]
+            .concat(),
+        );
+        assert!(text.contains("questions/s"), "{text}");
+        let s = json(&tmp.path(&out));
+        assert_eq!(s["kind"], "fanout");
+        assert_eq!(s["config"]["shards"].as_u64(), Some(shards.parse().unwrap()));
+        assert_eq!(s["run"]["measured_questions"].as_u64(), Some(12));
+        assert!(s["run"]["questions_per_sec"].as_f64().unwrap() > 0.0);
+        let lat = &s["ms"]["question_latency"];
+        assert!(lat["p50"].as_f64().unwrap() <= lat["p99_9"].as_f64().unwrap());
+        assert!(lat["p99_9"].as_f64().unwrap() <= lat["max"].as_f64().unwrap());
+        let csv = std::fs::read_to_string(tmp.path("fo.csv")).unwrap();
+        assert_eq!(csv.lines().count(), 1 + 14);
+        assert!(csv.lines().skip(1).all(|l| l.ends_with(",10")), "every question has k = 10 merged hits");
+    }
+    let err = run_refused(dir, fanout, &[&common[..], &["--pin-cpus", "5-3"]].concat());
+    assert!(err.contains("--pin-cpus"), "{err}");
+}

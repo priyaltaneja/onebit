@@ -6,7 +6,7 @@
 #                                     # machine_state.json, test and benchmark logs, linux_run.log
 #   scripts/cloud/pull.sh IP --raw    # also the per-sub-query CSVs (several GB)
 #
-#   server results/<x>      ->  results/linux/<x>        (x = t1, t4, t2ab, p2, machine, …)
+#   server results/<x>      ->  results/linux/<x>        (x = t1, t4, t2ab, p2, p3, machine, …)
 #   server results/raw/<x>  ->  results/raw/linux/<x>    (gitignored here, as results/raw is: quality ids and
 #                                                         logs; the CSVs only with --raw)
 #
@@ -34,7 +34,7 @@ rsync -rlptz -e "$SSH" "root@$ip:$REMOTE_DIR/CLOUD_BUNDLE.json" "root@$ip:$REMOT
 echo
 echo "pulled into results/linux ($(du -sh results/linux | cut -f1)) and results/raw/linux ($(du -sh results/raw/linux | cut -f1))"
 grep -a 'PROGRESS' results/linux/linux_run.log 2>/dev/null | tail -n 3 || true
-for f in t1/report.md t4/bal/report.md t4/bal/acceptance.md t4/report.md t2ab/report.md machine_state.json p2/cargo_test.log p2/kernelbench.txt; do
+for f in t1/report.md t4/bal/report.md t4/bal/acceptance.md t4/report.md t2ab/report.md p3/report.md p3/fanout_T14.json machine_state.json p2/cargo_test.log p2/kernelbench.txt; do
     [ -f "results/linux/$f" ] && echo "  have     results/linux/$f" || echo "  MISSING  results/linux/$f"
 done
 if grep -aq 'ALL DONE' results/linux/linux_run.log 2>/dev/null; then
