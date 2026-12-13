@@ -1,4 +1,5 @@
-//! Microbenchmark of the tier-1 scan kernel (PLAN §2.4, milestone B3).
+//! Microbenchmark of the tier-1 scan kernel and the tier-2 scorer
+//! (docs/engine/kernel.md §14, docs/engine/quant.md §7.1).
 //!
 //!   cargo run --release --bin kernelbench            # everything
 //!   cargo run --release --bin kernelbench -- tier2   # only the tier-2 tables
@@ -31,18 +32,19 @@
 //!   code is seen twice by the same collector). In the DRAM case a pass is
 //!   all 4.1 M codes, so almost nothing is pushed after the start.
 //!
-//!   Each scan row exists twice (B4): *heap* is B3's `TopK` (a binary heap,
-//!   one sift per accepted candidate; allocated per pass, as B3 did), and
-//!   *buffer* is `collect::Collector` (append, select the best k′ when 2k′
-//!   have piled up; one preallocated buffer, and the final selection down
-//!   to k′ is inside the timed region).
+//!   Each scan row exists twice: *heap* is `TopK` (a binary heap, one sift
+//!   per accepted candidate; allocated per pass), and *buffer* is
+//!   `collect::Collector` (append, select the best k′ when 2k′ have piled
+//!   up; one preallocated buffer, and the final selection down to k′ is
+//!   inside the timed region). The L2 case adds the same buffer holding
+//!   `(f32, u32)` pairs instead of `u64` keys.
 //!
-//! **Tier 2 (B4b; `kernelbench tier2` runs only this part).** Two more
+//! **Tier 2 (`kernelbench tier2` runs only this part).** Two more
 //! tables time the rerank loop on synthetic tier-2 records, 500 per
 //! simulated query.
 //!
 //! - *Scorer*: ns per record for every width (4, 5, 6, 8 bits) and every
-//!   scorer (B4's scalar order as the "before", the scalar reference, and
+//!   scorer (`quant::tier2_score_b4` as the "before", the scalar reference, and
 //!   the SIMD scorer), in three settings: 64 records that stay in L1 (the
 //!   arithmetic alone), and random records out of 2,000,000 (264 to 520 MB,
 //!   far beyond every cache) without and with the record 8 candidates ahead
@@ -71,6 +73,7 @@
 //! go through `std::hint::black_box` so the work cannot be optimised away.
 
 use half::f16;
+use onebit::index::git_sha;
 use onebit::ivf::SplitMix64;
 use onebit::collect::{Collector, Sink};
 use onebit::kernel::{self, Kernel, LutF32, LutU8};
@@ -214,26 +217,6 @@ fn time(mut run: impl FnMut()) -> (f64, f64, f64) {
         .collect();
     secs.sort_by(f64::total_cmp);
     (secs[RUNS / 2], secs[0], secs[RUNS - 1])
-}
-
-/// Short git SHA of the working tree, `-dirty` if tracked files have
-/// uncommitted changes, "unknown" outside a checkout (as in bench.rs).
-fn git_sha() -> String {
-    let run = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    match run(&["rev-parse", "--short", "HEAD"]) {
-        Some(sha) if !sha.is_empty() => {
-            let dirty = run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-            if dirty { format!("{sha}-dirty") } else { sha }
-        }
-        _ => "unknown".to_string(),
-    }
 }
 
 /// Append one line to results/runs.jsonl: `fields` (the inside of a JSON
@@ -558,10 +541,10 @@ fn rerank_pass(records: &[u8], record_bytes: usize, ids: &[u32], ahead: usize, s
     let mut sum = 0f32;
     for candidates in ids.chunks_exact(KPRIME) {
         for (i, &id) in candidates.iter().enumerate() {
-            if ahead > 0 {
-                if let Some(&next) = candidates.get(i + ahead) {
-                    prefetch_read(record(next));
-                }
+            if ahead > 0
+                && let Some(&next) = candidates.get(i + ahead)
+            {
+                prefetch_read(record(next));
             }
             sum += score(record(id));
         }
@@ -572,7 +555,7 @@ fn rerank_pass(records: &[u8], record_bytes: usize, ids: &[u32], ahead: usize, s
 /// What scores a record in a row of the tier-2 tables.
 #[derive(Clone, Copy)]
 enum How {
-    /// B2 to B4's scalar scorer (four chains): the "before".
+    /// `quant::tier2_score_b4` (four chains): the "before".
     B4,
     /// A scorer of `tier2.rs`: the scalar reference or a SIMD one.
     Scorer(Tier2Scorer),
@@ -619,7 +602,7 @@ fn time_in_turns(cases: &mut [Box<dyn FnMut() + '_>]) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// The two tier-2 tables (B4b).
+/// The two tier-2 tables.
 ///
 /// 1. **ns per record, by width and scorer**, in three settings: 64 records
 ///    that stay in L1 (the arithmetic alone), and 500 random records per

@@ -1,4 +1,5 @@
-//! Quality and latency metrics.
+//! Quality and latency metrics for the benchmark binaries: recall@k against
+//! exact search and nearest-rank latency percentiles.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -24,6 +25,7 @@ pub fn percentile(sorted: &[Duration], p: f64) -> Duration {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
+/// Percentiles and mean of one run's per-query latencies.
 pub struct LatencySummary {
     pub p50: Duration,
     pub p95: Duration,
@@ -32,6 +34,7 @@ pub struct LatencySummary {
     pub mean: Duration,
 }
 
+/// Sorts `lat` and summarises it (panics if empty).
 pub fn summarize(mut lat: Vec<Duration>) -> LatencySummary {
     lat.sort();
     let mean = lat.iter().sum::<Duration>() / lat.len() as u32;

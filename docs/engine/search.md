@@ -243,8 +243,10 @@ The heap stays in `topk.rs`: exact search (`flat.rs`), the exact-rows IVF path (
 
 `Searcher::route_and_scan`, after routing:
 
-1. **Finite check.** `Σ|q_i|` must be finite. One pass over the query; it is what lets the kernel assume no NaN ever appears ([kernel.md](kernel.md) §8).
-2. **Rotation** (RaBitQ presets only): `R·q` into `scratch.rotated`, once per query.
+1. **Finite check** (`assert_finite_query`). `Σ|q_i|` must be finite. One pass over the query; it is what lets the kernel assume no NaN ever appears ([kernel.md](kernel.md) §8).
+2. **Rotation** (`query_as_coded`; RaBitQ presets only): `R·q` into `scratch.rotated`, once per query.
+
+The batched round (`Searcher::round_prepare`, [batch.md](batch.md)) calls the same two helpers, so its per-query preparation is the same code, not a copy.
 3. **Tables**: `lut_f32.fill(q)` then `lut_u8.requantise(&lut_f32)`, in place. About 0.9 µs; timed separately as `lut_ns`, which covers this step and nothing else.
 4. **`collector.reset(k′)`**: clears the buffer, sets the threshold to −∞.
 5. **Per probed list**, best first:

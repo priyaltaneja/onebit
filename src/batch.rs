@@ -1,11 +1,14 @@
-//! The burst-batched scan: milestone T4 of PLAN.md (§5).
+//! The burst-batched scan: answers the sub-queries of one round with one
+//! shared tier-1 pass over the union of their probed lists, bit-identical per
+//! query to [`Searcher::search`]. The load generator reaches it through
+//! `engine::BatchedEngine`.
 //!
 //! An agent step fans out into `w` sub-queries that arrive **together** (a
 //! round). Answered one at a time, each scans its own `nprobe` lists. But the
 //! sub-queries of one step are about one topic, so they probe many of the
 //! same lists: at the operating point (nlist 2200, nprobe 220) the eight
 //! sub-queries of a decomposed round touch 1,760 lists of which only about
-//! 650 are distinct (docs/workloads.md §6, README T4). [`Searcher::search_round`]
+//! 650 are distinct (docs/workloads.md §6). [`Searcher::search_round`]
 //! answers the whole round with **one pass over the union** of the probed
 //! lists:
 //!
@@ -36,7 +39,7 @@
 //! `rounds_are_bit_identical_to_single_queries` below.
 //!
 //! **No waiting window.** A round is the set of queries the caller already
-//! holds. Nothing here waits for more to arrive (PLAN §5).
+//! holds. Nothing here waits for more to arrive.
 //!
 //! **Bounded work.** [`RoundScratch::max_union_lists`] caps the lists one
 //! shared scan may cover. A round whose union is larger is split into
@@ -187,7 +190,7 @@ impl RoundScratch {
         let nlist = searcher.ivf().nlist;
         assert_eq!(self.slot_of.len(), nlist, "this RoundScratch was made for another index");
         let dim = searcher.codes().dim;
-        let has_luts = dim % 8 == 0 && dim <= crate::kernel::MAX_DIM;
+        let has_luts = dim.is_multiple_of(8) && dim <= crate::kernel::MAX_DIM;
         while self.per.len() < w {
             self.per.push(Scratch::new(searcher));
             self.collectors.push(Collector::with_capacity(1));
@@ -224,6 +227,7 @@ impl RoundScratch {
         self.w
     }
 
+    /// The last round answered no query.
     pub fn is_empty(&self) -> bool {
         self.w == 0
     }
@@ -303,7 +307,7 @@ fn grow<T>(v: &mut Vec<T>, n: usize) {
 }
 
 impl Searcher<'_> {
-    /// **The round path (T4).** Answer `queries`, which arrived together,
+    /// **The round path.** Answer `queries`, which arrived together,
     /// with one shared tier-1 scan (module header). Afterwards
     /// `round.hits(i)` is query `i`'s result, bit-identical to
     /// [`Searcher::search`] with the same `params`; `round.query_stats(i)`

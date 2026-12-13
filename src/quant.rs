@@ -1,4 +1,5 @@
-//! Quantisation maths: milestone B2 of PLAN.md (§2.2).
+//! Quantisation maths: the tier-1 sign codes the scan reads, the tier-2
+//! records the rerank reads, and the encoder variants of the ablation.
 //!
 //! This file is pure per-vector arithmetic. It knows nothing about lists or
 //! files; [`crate::search`] decides which vectors get encoded against what and
@@ -24,7 +25,7 @@
 //!
 //! **Ablation encoders.** [`Encoder`] describes a tier-1 variant as four
 //! independent choices (reference, scale, rotation, query form), so every
-//! ablation row of PLAN §2.2 is the default with one or two knobs turned.
+//! ablation row is the default with one or two knobs turned.
 //! [`Encoder::PRESETS`] names them.
 //!
 //! **Tier 2: `b` bits per dimension, `b ∈ {4, 5, 6, 8}`** (132 / 164 / 196 /
@@ -46,15 +47,16 @@ use half::f16;
 /// 8, so a code has no padding bits (a padding bit would have to be masked
 /// out of every popcount and every sum).
 pub const fn code_bytes(dim: usize) -> usize {
-    assert!(dim > 0 && dim % 8 == 0, "dim must be a positive multiple of 8");
+    assert!(dim > 0 && dim.is_multiple_of(8), "dim must be a positive multiple of 8");
     dim / 8
 }
 
 /// Pack the sign bits of `v` into `out`: bit `i` is 1 iff `v_i > 0`.
 ///
 /// LSB-first: dimension `i` lives in byte `i / 8` at bit position `i % 8`, so
-/// dimension 0 is the lowest bit of byte 0. (The nibble lookup tables of B3
-/// rely on this order: the low nibble of byte `j` is dimensions `8j..8j+4`.)
+/// dimension 0 is the lowest bit of byte 0. (The scan kernel's nibble lookup
+/// tables rely on this order: the low nibble of byte `j` is dimensions
+/// `8j..8j+4`.)
 ///
 /// A value of exactly 0 (or −0, or NaN) gets bit 0, i.e. it is treated as
 /// negative. Any fixed rule works as long as the encoder and the estimator
@@ -81,8 +83,8 @@ pub fn bit(code: &[u8], i: usize) -> bool {
 /// "Asymmetric" because the query keeps full precision and only the stored
 /// side is binary.
 ///
-/// This is the scalar reference. Every faster kernel (nibble lookup tables,
-/// NEON; B3) must agree with it.
+/// This is the scalar reference. Every faster kernel ([`crate::kernel`])
+/// must agree with it.
 ///
 /// Eight running sums, one per bit position, for the same reason as
 /// [`crate::flat::dot`]: a single accumulator is one long dependency chain
@@ -173,8 +175,9 @@ pub fn mean_abs(r: &[f32]) -> f32 {
 /// The tier-1 estimate `reference_dot + scale · sign_dot`, where
 /// `reference_dot = ⟨q, m⟩` and `sign_dot = Σ q_i s_i`.
 ///
-/// One fused multiply-add: PLAN §2.4 makes the SIMD float stage bit-identical
-/// to this scalar one, and an FMA rounds once where `a*b + c` rounds twice.
+/// One fused multiply-add: the SIMD float stage of [`crate::kernel`] is
+/// bit-identical to this scalar one, and an FMA rounds once where `a*b + c`
+/// rounds twice.
 #[inline]
 pub fn estimate(reference_dot: f32, scale: f32, sign_dot: f32) -> f32 {
     scale.mul_add(sign_dot, reference_dot)
@@ -235,12 +238,12 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// PLAN §2.2's tier 1: sign of the residual against the list anchor,
+    /// The default tier 1: sign of the residual against the list anchor,
     /// `α′` scale, no rotation, f32 query.
     pub const DEFAULT: Encoder =
         Encoder { reference: Reference::Anchor, scale: Scale::AlphaPrime, rotate: false, query: QueryMode::Float };
 
-    /// The ablation rows of PLAN §2.2: `(name, row label, encoder)`. Each is
+    /// The ablation rows: `(name, row label, encoder)`. Each is
     /// [`Encoder::DEFAULT`] with the named knobs changed.
     pub const PRESETS: [(&'static str, &'static str, Encoder); 10] = [
         ("raw", "1  sign(x), no scale", Encoder { reference: Reference::Zero, scale: Scale::Constant, ..Self::DEFAULT }),
@@ -268,7 +271,7 @@ impl Encoder {
     /// encoding work, so an unusable combination is a clear message up front
     /// rather than a panic halfway through a build or a sweep.
     pub fn validate(&self, dim: usize) -> Result<(), String> {
-        if dim == 0 || dim % 8 != 0 {
+        if dim == 0 || !dim.is_multiple_of(8) {
             return Err(format!("sign codes need a dimension that is a positive multiple of 8, got {dim}"));
         }
         if self.rotate && !dim.is_power_of_two() {
@@ -402,8 +405,8 @@ impl Rotation {
 // 5. Tier 2: b-bit scalar quantisation, b ∈ {4, 5, 6, 8}
 // ---------------------------------------------------------------------------
 
-/// Bit widths tier 2 supports. 4 is PLAN's default; the wider ones are the
-/// fallbacks for when 4 bits fail the ceiling test (they did on dbpedia).
+/// Bit widths tier 2 supports. Indexes are built with 6 (`build-index`'s
+/// default), the smallest width that passes the ceiling test on MS MARCO.
 pub const TIER2_BITS: [u8; 4] = [4, 5, 6, 8];
 
 /// Highest code of a `bits`-wide grid, `2^bits − 1`, as the f32 the range
@@ -587,7 +590,7 @@ pub const TIER2_CHAINS: usize = 16;
 /// code reader and the grid's top code change.
 ///
 /// **This is the scalar reference, and its order of operations is part of
-/// the definition** (B4b). Floating-point addition is not associative, so
+/// the definition.** Floating-point addition is not associative, so
 /// "the same sum" in another order is another f32. The order is fixed as:
 ///
 /// ```text
@@ -619,7 +622,7 @@ pub fn tier2_score(q: &[f32], q_sum: f32, bits: u8, rec: &[u8]) -> f32 {
 /// instruction there instead of two), and IEEE 754 defines its result
 /// exactly, so both produce the same bits. `c_i ≤ 255` is exact in f32.
 pub(crate) fn tier2_accumulate(q: &[f32], payload: &[u8], bits: u8, from: usize, acc: &mut [f32; TIER2_CHAINS]) {
-    debug_assert!(from % TIER2_CHAINS == 0 && from <= q.len());
+    debug_assert!(from.is_multiple_of(TIER2_CHAINS) && from <= q.len());
     let codes = CodeReader::new(&payload[from * bits as usize / 8..], bits);
     for (i, (&x, code)) in q[from..].iter().zip(codes).enumerate() {
         // `from` is a multiple of 16, so `i % 16` is the dimension's chain.
@@ -638,14 +641,14 @@ pub(crate) fn tier2_finish(acc: &[f32; TIER2_CHAINS], q_sum: f32, bits: u8, rec:
     lo * q_sum + step * ((lane(0) + lane(1)) + (lane(2) + lane(3)))
 }
 
-/// The tier-2 score as B2 to B4 computed it: four running sums used
-/// round-robin, a separate multiply and add. The same formula as
-/// [`tier2_score`] in another order of additions, so the two differ by float
-/// rounding only (a few units in the last place of the score).
+/// The tier-2 score in its earlier order of additions: four running sums
+/// used round-robin, a separate multiply and add. The same formula as
+/// [`tier2_score`], so the two differ by float rounding only (a few units in
+/// the last place of the score).
 ///
-/// Nothing on the query path calls this. It is kept as a measuring stick for
-/// B4b: the "before" row of `kernelbench tier2`, and the check in
-/// `bench ivft` that changing the order of additions changed no ranking.
+/// Nothing on the query path calls this. It is the "before" row of
+/// `kernelbench tier2`, and `bench ivft` uses it to check that the current
+/// order of additions changes no ranking.
 pub fn tier2_score_b4(q: &[f32], q_sum: f32, bits: u8, rec: &[u8]) -> f32 {
     assert_eq!(rec.len(), tier2_record_bytes(q.len(), bits), "tier-2 record has the wrong size");
     let (lo, step) = tier2_range(rec, bits);
@@ -841,9 +844,9 @@ mod tests {
         let v = random_vec(8, 4);
         let mut fast = v.clone();
         fwht(&mut fast);
-        for i in 0..8usize {
+        for (i, &got) in fast.iter().enumerate() {
             let slow: f32 = (0..8usize).map(|j| if (i & j).count_ones() % 2 == 0 { v[j] } else { -v[j] }).sum();
-            assert!((fast[i] - slow).abs() < 1e-5, "row {i}: {} vs {slow}", fast[i]);
+            assert!((got - slow).abs() < 1e-5, "row {i}: {got} vs {slow}");
         }
     }
 

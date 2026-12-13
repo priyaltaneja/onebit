@@ -1,5 +1,5 @@
 //! The `Engine` trait: the one seam between the load generator and whatever
-//! is being measured (PLAN §4.2).
+//! is being measured.
 //!
 //! The load generator ([`crate::loadgen`]) knows nothing about indexes. It
 //! hands a worker thread a query vector and asks the engine to answer it. That
@@ -10,13 +10,12 @@
 //!   scheduler noise), i.e. the floor below which no engine result means
 //!   anything.
 //! - [`FlatEngine`]: exact search, a slow engine with near-constant work.
-//! - [`IvfEngine`]: the B1 index at a fixed `nprobe` (exact rows inside the
-//!   probed lists).
-//! - [`CodedEngine`]: the real pipeline (B4): route, budget, tier-1 kernel
-//!   scan, tier-2 rerank, through [`Searcher`] and its [`Scratch`].
-//! - [`BatchedEngine`]: the same pipeline with the burst-batched scan (T4): a
+//! - [`IvfEngine`]: the IVF partition at a fixed `nprobe`, exact rows inside
+//!   the probed lists.
+//! - [`CodedEngine`]: the real pipeline: route, budget, tier-1 kernel scan,
+//!   tier-2 rerank, through [`Searcher`] and its [`Scratch`].
+//! - [`BatchedEngine`]: the same pipeline with the burst-batched scan: a
 //!   round handed to [`Engine::search_round`] is one shared tier-1 pass.
-//! - later: FAISS through a C shim (P2).
 //!
 //! **Contract.** `search` is called by one worker at a time *per scratch*:
 //! the engine itself is shared (`Sync`), every worker owns one `Scratch`
@@ -100,13 +99,14 @@ pub trait Engine: Sync {
     /// Short description for the run summary, e.g. `ivf(nlist=100,nprobe=16)`.
     fn describe(&self) -> String;
 
+    /// A fresh per-worker scratch, created before the run starts.
     fn new_scratch(&self) -> Self::Scratch;
 
     /// Answer one query. Overwrites `rec` and returns the number of results.
     fn search(&self, q: &[f32], k: usize, scratch: &mut Self::Scratch, rec: &mut WorkRecord) -> usize;
 
     /// Answer the queries of one **round**: sub-queries of one agent step
-    /// that a worker holds at the same moment (T4, PLAN §5). Overwrites
+    /// that a worker holds at the same moment. Overwrites
     /// `recs[i]` with query `i`'s record (`recs.len() == queries.len()`) and
     /// returns the total number of results.
     ///
@@ -168,12 +168,14 @@ pub trait Engine: Sync {
 /// omission: the `n`-th call (0-based, counted across all workers) takes
 /// `stall_for` instead of `service`.
 pub struct NullEngine {
+    /// Spin time per query.
     pub service: Duration,
     stall: Option<(u64, Duration)>,
     calls: AtomicU64,
 }
 
 impl NullEngine {
+    /// A null engine that spins `service` per query.
     pub fn new(service: Duration) -> Self {
         Self { service, stall: None, calls: AtomicU64::new(0) }
     }
@@ -186,7 +188,7 @@ impl NullEngine {
 }
 
 impl Default for NullEngine {
-    /// PLAN §4.2: a fixed 100 µs spin.
+    /// A fixed 100 µs spin.
     fn default() -> Self {
         Self::new(Duration::from_micros(100))
     }
@@ -229,6 +231,7 @@ impl Engine for NullEngine {
 
 /// Exact brute-force search over a borrowed matrix.
 pub struct FlatEngine<'a> {
+    /// The rows searched.
     pub base: &'a Matrix,
 }
 
@@ -259,10 +262,12 @@ impl Engine for FlatEngine<'_> {
 // IvfEngine
 // ---------------------------------------------------------------------------
 
-/// The B1 inverted-file index at a fixed `nprobe`. An adapter only: all the
-/// search logic stays in [`Ivf::search`].
+/// The inverted-file index with exact rows, at a fixed `nprobe`. An adapter
+/// only: all the search logic stays in [`Ivf::search`].
 pub struct IvfEngine<'a> {
+    /// The index searched.
     pub ivf: &'a Ivf,
+    /// Lists probed per query.
     pub nprobe: usize,
 }
 
@@ -294,6 +299,7 @@ impl Engine for IvfEngine<'_> {
 /// An adapter only: every decision is in `params`, every buffer in the
 /// worker's [`Scratch`], all the logic in [`Searcher::search`].
 pub struct CodedEngine<'a> {
+    /// The index and its codes.
     pub searcher: Searcher<'a>,
     /// Budget, `k′`, rerank mode. Its `k` sizes the scratch; the `k` of each
     /// query is the one the load generator passes to [`Engine::search`].
@@ -336,7 +342,7 @@ impl Engine for CodedEngine<'_> {
 // BatchedEngine
 // ---------------------------------------------------------------------------
 
-/// [`CodedEngine`] with the burst-batched scan of [`crate::batch`] (T4): the
+/// [`CodedEngine`] with the burst-batched scan of [`crate::batch`]: the
 /// same searcher and parameters, but a round handed to
 /// [`Engine::search_round`] is answered with one shared tier-1 scan.
 ///
@@ -344,12 +350,13 @@ impl Engine for CodedEngine<'_> {
 /// because the per-worker state differs: a [`RoundScratch`] holds one
 /// [`Scratch`] per query of the widest round. `CodedEngine` keeps the
 /// trait's default `search_round` (a loop over `search`), which makes the
-/// pair the two arms of the T4 comparison under one harness: same call,
+/// pair the two arms of the batched-scan comparison under one harness: same call,
 /// same queries, same results bit for bit, different scan.
 ///
 /// A single query ([`Engine::search`]) is [`Searcher::search`] on slot 0 of
 /// the round scratch: the unbatched path, unchanged.
 pub struct BatchedEngine<'a> {
+    /// As in [`CodedEngine`].
     pub searcher: Searcher<'a>,
     /// As in [`CodedEngine`].
     pub params: SearchParams<'a>,

@@ -73,6 +73,7 @@
 //! (`getrusage`, which counts resident pages of the mapped source file) and,
 //! on macOS, the peak physical footprint (which does not); see `onebit::mem`.
 
+use onebit::cli::{self, Args};
 use onebit::index::{self, LoadOptions, Provenance, Source, Verify};
 use onebit::io::{self, F16Matrix, Rows};
 use onebit::ivf::{self, Ivf, IvfParams, Replication, SecondList};
@@ -80,7 +81,6 @@ use onebit::mem::{self, gib};
 use onebit::quant::Encoder;
 use onebit::search::{CodeParams, Codes, Tier2Kind};
 use serde_json::json;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -90,48 +90,14 @@ const DEFAULT_TIER2_BITS: u8 = 6;
 /// Flags that take no value.
 const SWITCHES: &[&str] = &["estimate", "no-verify", "help"];
 
-struct Args(HashMap<String, String>);
-
-impl Args {
-    fn parse() -> Self {
-        let mut map = HashMap::new();
-        let mut it = std::env::args().skip(1);
-        while let Some(a) = it.next() {
-            let Some(name) = a.strip_prefix("--") else { die(&format!("unexpected argument '{a}'")) };
-            if SWITCHES.contains(&name) {
-                map.insert(name.to_string(), "true".to_string());
-            } else {
-                let v = it.next().unwrap_or_else(|| die(&format!("--{name} needs a value")));
-                map.insert(name.to_string(), v);
-            }
-        }
-        Self(map)
-    }
-
-    fn has(&self, k: &str) -> bool {
-        self.0.contains_key(k)
-    }
-
-    fn str(&self, k: &str) -> Option<&str> {
-        self.0.get(k).map(String::as_str)
-    }
-
-    fn get<T: std::str::FromStr>(&self, k: &str) -> Option<T> {
-        self.str(k).map(|s| s.parse().unwrap_or_else(|_| die(&format!("--{k}: cannot parse '{s}'"))))
-    }
-
-    fn or<T: std::str::FromStr>(&self, k: &str, default: T) -> T {
-        self.get(k).unwrap_or(default)
-    }
-}
+const USAGE: &str = "see the header of src/bin/build.rs for usage";
 
 fn die(msg: &str) -> ! {
-    eprintln!("build-index: {msg}\n(see the header of src/bin/build.rs for usage)");
-    std::process::exit(2);
+    cli::die("build-index", USAGE, msg)
 }
 
 fn main() {
-    let args = Args::parse();
+    let args = Args::parse("build-index", USAGE, std::env::args().skip(1), SWITCHES);
     if args.has("help") {
         println!("see the header of src/bin/build.rs (or docs/engine/index_format.md) for usage");
         return;

@@ -1,4 +1,7 @@
-//! Tier-1 scan kernel: milestone B3 of PLAN.md (§2.4).
+//! Tier-1 scan kernel: scores every code of a probed list with SIMD table
+//! lookups and pushes the survivors into the query's candidate sink. Called
+//! once per probed list by [`crate::search`] (and once per shared list by
+//! [`crate::batch`]).
 //!
 //! The scan has to compute, for every code of every probed list,
 //!
@@ -31,7 +34,7 @@
 //!
 //! **4. Float stage.** Per block, the 32 u16 sums become scores with two
 //! fused multiply-adds, are compared with the current threshold of whatever
-//! collects the candidates (a [`Sink`]: B4's append buffer, or the B3 heap),
+//! collects the candidates (a [`Sink`]: the append buffer, or a heap),
 //! and only the survivors are pushed.
 //!
 //! **The correctness ladder.** Each rung is tested against the one before:
@@ -140,7 +143,7 @@ pub fn read_code(block: &[u8], slot: usize, code: &mut [u8]) {
 /// `blocks`, which must be exactly `blocks_for(n)` blocks long. Slots past
 /// `n` in the last block are left zero.
 pub fn pack_blocks_into(codes: &[u8], code_bytes: usize, blocks: &mut [u8]) {
-    assert!(code_bytes > 0 && codes.len() % code_bytes == 0, "codes are not a whole number of rows");
+    assert!(code_bytes > 0 && codes.len().is_multiple_of(code_bytes), "codes are not a whole number of rows");
     let (n, block_bytes) = (codes.len() / code_bytes, BLOCK * code_bytes);
     assert_eq!(blocks.len(), blocks_for(n) * block_bytes, "the output is not blocks_for(n) blocks");
     blocks.fill(0); // `write_code` ORs bits in
@@ -148,14 +151,6 @@ pub fn pack_blocks_into(codes: &[u8], code_bytes: usize, blocks: &mut [u8]) {
         let block = &mut blocks[(t / BLOCK) * block_bytes..][..block_bytes];
         write_code(block, t % BLOCK, code);
     }
-}
-
-/// [`pack_blocks_into`] a new vector.
-pub fn pack_blocks(codes: &[u8], code_bytes: usize) -> Vec<u8> {
-    assert!(code_bytes > 0 && codes.len() % code_bytes == 0, "codes are not a whole number of rows");
-    let mut blocks = vec![0u8; blocks_for(codes.len() / code_bytes) * BLOCK * code_bytes];
-    pack_blocks_into(codes, code_bytes, &mut blocks);
-    blocks
 }
 
 // ---------------------------------------------------------------------------
@@ -185,7 +180,7 @@ impl LutF32 {
     /// The allocation of a per-worker scratch; [`LutF32::fill`] then
     /// overwrites it for each query.
     pub fn zeroed(dim: usize) -> Self {
-        assert!(dim > 0 && dim % 8 == 0, "dim must be a positive multiple of 8");
+        assert!(dim > 0 && dim.is_multiple_of(8), "dim must be a positive multiple of 8");
         Self { tables: vec![[0f32; 16]; dim / 4] }
     }
 
@@ -199,11 +194,6 @@ impl LutF32 {
                 *entry = (term(0) + term(1)) + (term(2) + term(3));
             }
         }
-    }
-
-    /// The tables, one per nibble position.
-    pub fn tables(&self) -> &[[f32; 16]] {
-        &self.tables
     }
 
     /// `Σ_j T_j[nibble_j]` for one row-major code: the same number as
@@ -292,7 +282,7 @@ impl LutU8 {
     pub fn zeroed(dim: usize) -> Self {
         // dim a positive multiple of 8 = a positive, even number of tables.
         assert!(
-            dim > 0 && dim % 8 == 0,
+            dim > 0 && dim.is_multiple_of(8),
             "the kernels need a positive, even number of nibble positions (dim a multiple of 8), got dim {dim}"
         );
         let positions = self::positions(dim);
@@ -342,19 +332,9 @@ impl LutU8 {
         (self.delta, self.c) = (delta, c);
     }
 
-    /// The bytes of all tables: 16 per nibble position, back to back.
-    pub fn tables(&self) -> &[u8] {
-        &self.tables
-    }
-
     /// The step `Δ`, in units of `Σ q_i·s_i`.
     pub fn delta(&self) -> f32 {
         self.delta
-    }
-
-    /// The offset `C = Σ_j min T_j`.
-    pub fn c(&self) -> f32 {
-        self.c
     }
 
     /// Nibble positions (= number of tables).
@@ -626,7 +606,7 @@ mod neon {
         }
     }
 
-    // ---- T4: several queries of one round over the same block.
+    // ---- Several queries of one round over the same block (crate::batch).
 
     /// The integer stage of [`score_block`] for `N` queries at once: the
     /// block's 16-byte nibble vector of each position is loaded and split
@@ -665,9 +645,9 @@ mod neon {
     /// The float and mask stages of [`score_block`], from accumulators that
     /// [`accumulate`] filled: the same two fused multiply-adds per slot, the
     /// same compare, the same nibble masks. A copy of that code rather than a
-    /// shared helper so that the single-query kernel stays exactly the
-    /// function B3 measured; `round_kernels_are_bit_identical_to_single`
-    /// holds the two together.
+    /// shared helper so that the single-query kernel stays exactly as
+    /// measured; `round_kernels_are_bit_identical_to_single` holds the two
+    /// together.
     #[target_feature(enable = "neon,fp16")]
     #[inline]
     fn finish_block(
@@ -773,9 +753,10 @@ mod neon {
     /// ([`super::Kernel::scan_list_round`] has the contract). Block-outer:
     /// each block is scored for every member before the next block is
     /// touched. With `interleave`, members go four at a time, and the three
-    /// or two left over together, through [`score_block_multi`], which also shares the load and the
-    /// nibble split of every position; without it, each member runs the
-    /// unchanged [`score_block`] on the block while it is in L1.
+    /// or two left over together, through [`score_block_multi`], which also
+    /// shares the load and the nibble split of every position; without it,
+    /// each member runs the unchanged [`score_block`] on the block while it
+    /// is in L1.
     #[target_feature(enable = "neon,fp16")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_list_round<S: Sink>(
@@ -954,7 +935,7 @@ mod avx2 {
     /// Scan one list for several queries of a round
     /// ([`super::Kernel::scan_list_round`] has the contract): every block is
     /// scored for each member in turn, with the unchanged [`score_block`],
-    /// while it is in L1. (No interleaved variant yet: P2's business.)
+    /// while it is in L1. (There is no interleaved AVX2 variant.)
     #[target_feature(enable = "avx2,fma,f16c")]
     pub(super) fn scan_list_round<S: Sink>(
         luts: &[LutU8],
@@ -1031,6 +1012,7 @@ impl Kernel {
         *Kernel::available().last().expect("the scalar kernel is always available")
     }
 
+    /// Short name for reports: `scalar-u8`, `neon` or `avx2`.
     pub fn name(self) -> &'static str {
         match self.0 {
             Imp::Scalar => "scalar-u8",
@@ -1046,8 +1028,8 @@ impl Kernel {
     /// bit `t` set iff `scores[t] >= threshold`. Padding is the caller's
     /// business here: a slot with zero bits and zero scale scores `s_m`.
     ///
-    /// The building block of [`Kernel::scan_list`], public for tests and the
-    /// microbenchmark.
+    /// The building block of [`Kernel::scan_list`], exposed so the ladder
+    /// tests can compare kernels block by block.
     pub fn score_block(
         self,
         lut: &LutU8,
@@ -1099,7 +1081,7 @@ impl Kernel {
         }
     }
 
-    /// T4: scan one list **once for several queries** of a round.
+    /// Scan one list **once for several queries** of a round ([`crate::batch`]).
     ///
     /// `members[j]` is the index of a query that probes this list: its
     /// tables are `luts[members[j]]`, its sink `tops[members[j]]`, and its
@@ -1155,7 +1137,7 @@ impl Kernel {
     }
 }
 
-/// The loop nest of [`Kernel::scan_list_round`] (T4). All three give every
+/// The loop nest of [`Kernel::scan_list_round`]. All three give every
 /// query the same candidates; they differ in where the list's bytes are when
 /// the second and later members read them. Measured in docs/engine/batch.md
 /// §3.
@@ -1171,11 +1153,10 @@ pub enum RoundLoop {
     BlockOuter,
     /// Block-outer, with members taken four at a time (and the last three
     /// or two together: a list with 3, 7, 11 … members has no member left to
-    /// run alone) through one
-    /// pass over the block's nibble vectors: each 16-byte vector is loaded
-    /// and split into nibbles once and looked up in four tables while it is
-    /// in a register. NEON only so far; the other kernels run
-    /// [`RoundLoop::BlockOuter`].
+    /// run alone) through one pass over the block's nibble vectors: each
+    /// 16-byte vector is loaded and split into nibbles once and looked up in
+    /// four tables while it is in a register. NEON only; the scalar and AVX2
+    /// kernels run [`RoundLoop::BlockOuter`].
     #[default]
     Interleaved,
 }
@@ -1231,6 +1212,13 @@ mod tests {
         hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
     }
 
+    /// [`pack_blocks_into`] a new vector.
+    fn pack_blocks(codes: &[u8], code_bytes: usize) -> Vec<u8> {
+        let mut blocks = vec![0u8; blocks_for(codes.len() / code_bytes) * BLOCK * code_bytes];
+        pack_blocks_into(codes, code_bytes, &mut blocks);
+        blocks
+    }
+
     /// The reference for a whole list: score every *real* slot with the
     /// scalar kernel and no threshold, and push every one of them.
     fn push_everything(lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, k: usize) -> Vec<Hit> {
@@ -1247,6 +1235,9 @@ mod tests {
         }
         top.into_sorted()
     }
+
+    /// One list for the multi-list tests: blocks, scales, ids, `s_m`.
+    type List = (Vec<u8>, Vec<f16>, Vec<u32>, f32);
 
     fn scan(kernel: Kernel, lut: &LutU8, blocks: &[u8], scales: &[f16], ids: &[u32], s_m: f32, k: usize) -> Vec<Hit> {
         let mut top = TopK::new(k);
@@ -1369,7 +1360,7 @@ mod tests {
         let range = |j: usize| 2.0 * q[4 * j..4 * j + 4].iter().map(|x| x.abs()).sum::<f32>();
         let widest = (0..64).map(range).fold(0f32, f32::max);
         assert!((u.delta() - widest / 255.0).abs() < 1e-6 * widest);
-        assert_eq!((u.tables().len(), f.tables().len()), (1024, 64));
+        assert_eq!((u.tables.len(), f.tables.len()), (1024, 64));
         let c: f32 = -q.iter().map(|x| x.abs()).sum::<f32>();
         assert!((u.c - c).abs() < 1e-3, "C = {} vs −‖q‖₁ = {c}", u.c);
 
@@ -1502,8 +1493,8 @@ mod tests {
                     assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{what}: {who} scores, block {b}");
                     assert_eq!(got_keep, want_keep, "{what}: {who} survivors, block {b}, threshold {thr}");
                     // The mask is the definition: bit t ⇔ score_t >= threshold.
-                    for t in 0..BLOCK {
-                        assert_eq!((got_keep >> t) & 1 == 1, want[t] >= thr, "{what}: {who} bit {t}");
+                    for (t, &score) in want.iter().enumerate() {
+                        assert_eq!((got_keep >> t) & 1 == 1, score >= thr, "{what}: {who} bit {t}");
                     }
                 }
             }
@@ -1531,7 +1522,7 @@ mod tests {
         }
     }
 
-    // --- T4: the round kernels ------------------------------------------------
+    // --- the round kernels -----------------------------------------------------
 
     /// A sink that keeps everything it is offered, in the order offered,
     /// with a threshold the test moves by hand.
@@ -1573,7 +1564,7 @@ mod tests {
                     let members: Vec<u16> = (0..m).map(|j| ((5 + 7 * j) % 12) as u16).collect();
                     let s_m: Vec<f32> = (0..m).map(|j| 0.3 - 0.11 * j as f32).collect();
                     // A different threshold per member: none, low, mid-range.
-                    let threshold = |j: usize| [f32::NEG_INFINITY, -0.2, 0.25][j % 3] + s_m[j] * (j % 3 != 0) as u32 as f32;
+                    let threshold = |j: usize| [f32::NEG_INFINITY, -0.2, 0.25][j % 3] + s_m[j] * (!j.is_multiple_of(3)) as u32 as f32;
                     for kernel in Kernel::available() {
                         let alone: Vec<Vec<(u32, u32)>> = (0..m)
                             .map(|j| {
@@ -1814,7 +1805,7 @@ mod tests {
         let q = random_query(DIM, &mut rng);
         let lut = LutU8::new(&q);
         let patterns = random_codes(5, CODE, &mut rng);
-        let lists: Vec<(Vec<u8>, Vec<f16>, Vec<u32>, f32)> = (0..12u32)
+        let lists: Vec<List> = (0..12u32)
             .map(|l| {
                 let n = 40 + 13 * l as usize;
                 let codes: Vec<u8> =
@@ -1847,7 +1838,7 @@ mod tests {
         }
     }
 
-    /// B4: the append buffer behind the same mask. Its threshold is staler
+    /// The append buffer behind the same mask. Its threshold is staler
     /// than the heap's (it moves only at a compaction, possibly in the
     /// middle of a block), and the result must still be the heap's, bit for
     /// bit, ties included.
@@ -1858,7 +1849,7 @@ mod tests {
         let q = random_query(DIM, &mut rng);
         let lut = LutU8::new(&q);
         let patterns = random_codes(7, CODE, &mut rng);
-        let lists: Vec<(Vec<u8>, Vec<f16>, Vec<u32>, f32)> = (0..20u32)
+        let lists: Vec<List> = (0..20u32)
             .map(|l| {
                 let n = 33 + 29 * l as usize;
                 // Half the lists are a few repeated codes with one scale

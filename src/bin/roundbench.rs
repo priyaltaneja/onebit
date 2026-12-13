@@ -1,4 +1,4 @@
-//! Microbenchmark of the burst-batched scan (PLAN §5, milestone T4).
+//! Microbenchmark of the burst-batched scan (`batch.rs`; docs/engine/batch.md §8).
 //!
 //!   cargo run --release --bin roundbench -- \
 //!       --index data/index/msmarco_n2200_s1.2_b6 \
@@ -6,9 +6,10 @@
 //!       --tasks data/workloads/subq/trecrag.w8.tasks.jsonl,data/workloads/shuffled/subq-trecrag.w8.tasks.jsonl \
 //!       --nprobe 220 --kprime 2000 --k 50 --reps 5
 //!
-//! (scripts/t4_roundbench.py runs the whole T4 table under the machine guard.)
+//! (scripts/t4_roundbench.py runs the whole table under the machine guard.)
 //!
-//! One thread, a saved index, real rounds. Every round of every tasks file
+//! One thread, a saved index (`--verify` checks its checksums at load), real
+//! rounds. Every round of every tasks file
 //! is answered by each *arm*:
 //!
 //! - `unbatched`: `Searcher::search` for each query of the round, one after
@@ -67,6 +68,7 @@
 
 use onebit::batch::{RoundLoop, RoundScratch, RoundStats};
 use onebit::budget::Budget;
+use onebit::cli::{self, Args};
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{F16Matrix, Matrix};
 use onebit::search::{Rerank, Scratch, SearchParams, Searcher, Tier2Kind, prefetch_read};
@@ -77,30 +79,13 @@ use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
 use std::time::Instant;
 
+/// Flags that take no value.
+const SWITCHES: &[&str] = &["verify", "threads-only", "rerank-profile", "w1"];
+
+const USAGE: &str = "see the header of src/bin/roundbench.rs for usage";
+
 fn die(msg: &str) -> ! {
-    eprintln!("roundbench: {msg}");
-    std::process::exit(2);
-}
-
-/// `--name value` pairs and bare `--flag`s.
-struct Args(Vec<String>);
-
-impl Args {
-    fn str(&self, name: &str) -> Option<&str> {
-        let flag = format!("--{name}");
-        self.0.iter().position(|a| *a == flag).and_then(|i| self.0.get(i + 1)).map(String::as_str)
-    }
-
-    fn has(&self, name: &str) -> bool {
-        self.0.iter().any(|a| *a == format!("--{name}"))
-    }
-
-    fn or<T: std::str::FromStr>(&self, name: &str, default: T) -> T {
-        match self.str(name) {
-            Some(v) => v.parse().unwrap_or_else(|_| die(&format!("--{name}: cannot parse '{v}'"))),
-            None => default,
-        }
-    }
+    cli::die("roundbench", USAGE, msg)
 }
 
 /// The rounds of a tasks file: each a list of rows of the query matrix.
@@ -462,7 +447,7 @@ fn rerank_profile(
 }
 
 fn main() {
-    let args = Args(std::env::args().skip(1).collect());
+    let args = Args::parse("roundbench", USAGE, std::env::args().skip(1), SWITCHES);
     let dir = args.str("index").unwrap_or_else(|| die("--index DIR is required"));
     let verify = if args.has("verify") { Verify::Full } else { Verify::Shape };
     let loaded = index::load(dir, &LoadOptions { verify }).unwrap_or_else(|e| die(&format!("cannot load {dir}: {e}")));

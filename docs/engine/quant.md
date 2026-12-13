@@ -350,7 +350,7 @@ A first version used the copy (case 3) for every last group. It cost 14% more pe
 
 - **Bit planes** (store each 6-bit code as a 4-bit plane plus a 2-bit plane, `c = lo4 + 16·hi2`). It needs a new record layout, and it is not simpler in instructions: the 2-bit plane needs the same `TBL` + per-lane shift + mask to spread four codes out of a byte, and the nibble plane needs an AND, a shift and an interleave on top. Prototype, same accumulators: 48 ns per record for planes against 40 for the stream unpack. The stream version is one loop for 4, 5 and 6 bits and leaves the bytes alone.
 - **Integer dot product** (quantise the query to i8 per query, `SDOT`/`UDOT` on the code bytes). Fastest on paper, but it replaces the exact f32 query by an 8-bit one in the *rerank*, the stage whose whole job is to rank by small score differences; the result would be an approximation with its own error budget and its own recall table. The f32 route is already within a few ns of the cost of the cache miss it has to wait for.
-- **AVX2.** Not written: there is no x86 machine to test it on, and B3's AVX2 kernel is already unverified. On x86_64 `Tier2Scorer::detect()` returns the scalar reference. AVX2 has no per-byte variable shift; the natural port puts each code's two bytes into a 32-bit lane with `PSHUFB`, shifts with `VPSRLVD`, masks, and converts with `VCVTDQ2PS`.
+- **AVX2.** Not written: on x86_64 `Tier2Scorer::detect()` returns the scalar reference. On the EPYC of P2 that costs about 375 ns per 6-bit record from DRAM with prefetch, about 0.19 ms of a 3.3 ms query at k′ 2,000 ([p2.md](../results/p2.md)). AVX2 has no per-byte variable shift; the natural port puts each code's two bytes into a 32-bit lane with `PSHUFB`, shifts with `VPSRLVD`, masks, and converts with `VCVTDQ2PS`.
 
 ## 8. Memory layout
 
@@ -370,20 +370,20 @@ A first version used the copy (case 3) for every last group. It cost 14% more pe
 - At 8.8M vectors: hot 336 MB; tier 2 1.17 / 1.45 / 1.73 / 2.30 GB at b = 4 / 5 / 6 / 8.
 - **Pairing check.** `Codes` and `Ivf` are separate values, so that several encoders can share one partition. Position `j` of `tier1` only means something with that index's `ids` and `offsets`, so `Ivf` carries a `fingerprint` (FNV-1a over `nlist`, `offsets` and `ids`, hashed once at build time), `Codes` remembers the one it was encoded for, and `scan` and `rerank` assert that it matches and that there is one scale per vector of the index. Two integer comparisons per call.
 
-**Tier-1 layout since B3.** `tier1` is no longer row-major: each list is stored as 32-code *transposed* blocks, padded to a whole block, with `block_offsets` marking where each list starts ([kernel.md](kernel.md) §4 has the bit map). Three places know that layout: pass 1 of `Codes::encode` (write, via `kernel::pack_blocks`), `Codes::read_code` (un-transpose one code, for the scalar reference paths and tests), and `Codes::scan_list` (the only loop that scores codes). The routing, the heap and the rerank did not move.
+**Tier-1 layout since B3.** `tier1` is no longer row-major: each list is stored as 32-code *transposed* blocks, padded to a whole block, with `block_offsets` marking where each list starts ([kernel.md](kernel.md) §4 has the bit map). Three places know that layout: pass 1 of `Codes::encode` (write, via `kernel::pack_blocks_into`), `Codes::read_code` (un-transpose one code, for the scalar reference paths and tests), and `Codes::scan_list` (the only loop that scores codes). The routing, the heap and the rerank did not move.
 
 ## 9. The query path
 
 `Codes::search` = `scan` then `rerank`.
 
-**`scan(ivf, q, nprobe, kprime)`**
+**`scan(ivf, q, nprobe, kprime, stats)`**
 
 1. `Ivf::route`: score all centroids, keep the best `nprobe` lists.
 2. Per-query preparation: rotate `q` if the codes are rotated; for `SignRaw` Hamming, binarise it.
-3. For each probed list, best first: `reference_dot = ⟨q, m⟩` (one dot), then `scan_list` pushes `estimate(reference_dot, α′_j, Σ q_i s_i)` for every code into a `TopK` of size `k′`.
-4. Return the candidates sorted best first. `TopK` breaks ties by id, so the order is a strict total order and the candidates for a smaller `k′` are a prefix of those for a larger one.
+3. For each probed list, best first: `reference_dot = ⟨q, m⟩` (one dot), then `scan_list` pushes `estimate(reference_dot, α′_j, Σ q_i s_i)` for every code into the query's candidate collector of size `k′` (a `TopK` heap in B2; since B4 the append buffer of `collect.rs`, which keeps the same top `k′`).
+4. Return the candidates sorted best first. Ties are broken by id, so the order is a strict total order and the candidates for a smaller `k′` are a prefix of those for a larger one.
 
-**`rerank(ivf, q, candidates, k, mode)`**
+**`rerank(ivf, q, candidates, k, mode, stats)`**
 
 | Mode | What it does | Used for |
 |---|---|---|
@@ -397,7 +397,7 @@ A first version used the copy (case 3) for every last group. It cost 14% more pe
 
 **Since B3** the scan of every f32-query encoder runs the u8 lookup-table kernel by default (`Codes::tier1_scan`; about 2 ns per code against about 100 for the scalar estimator, see [kernel.md](kernel.md)), and `QueryStats` has `lut_ns` for the table build, which `scan_ns` no longer includes. The numbers in this document are from the scalar estimator; the kernel changes recall@50 by at most 0.02 points on this data.
 
-**Not done yet:** `search` allocates its heaps and buffers per call (B4's `Scratch`).
+These `Codes` methods are experiment wrappers over the `Searcher` pipeline: each builds a fresh `Scratch` and copies its result out, so it allocates. The serving path is `Searcher::search` on a per-worker `Scratch`, with no allocation per query ([search.md](search.md)).
 
 ## 10. Encoder variants as four axes
 
@@ -448,7 +448,7 @@ A first version used the copy (case 3) for every last group. It cost 14% more pe
 
 ## 12. Deviations from PLAN.md, and why
 
-- **The 4-bit tier-2 ceiling test fails** (0.915 direct, 0.930 residual, target 0.97). PLAN §2.2 anticipated this. Fallback 1 (residual) is not enough on its own. PLAN's fallback 2 was "8-bit"; the code has a configurable width instead (4, 5, 6, 8), and on dbpedia 6 bits is the smallest that passes. The default stays the 4-bit residual code until the MS MARCO test (B5) picks the smallest passing width.
+- **The 4-bit tier-2 ceiling test fails** (0.915 direct, 0.930 residual, target 0.97). PLAN §2.2 anticipated this. Fallback 1 (residual) is not enough on its own. PLAN's fallback 2 was "8-bit"; the code has a configurable width instead (4, 5, 6, 8), and on dbpedia 6 bits is the smallest that passes. B5 picked 6 bits on MS MARCO (0.984), and `build-index` writes 6 by default; the library default `CodeParams::new` stays at 4 bits so the recorded B2–B4 tables remain reproducible.
 - **The default tier 2 is the residual code**, not PLAN's code of `x`: it is better at every width for the same bytes.
 - **`search.rs` exists already.** PLAN schedules it for B4. B2 needs somewhere to put the code store and the coded path; B4 grows this file (`Scratch`, zero allocation, partial sort).
 - **Tier-1 codes were row-major in B2.** B3 replaced that with 32-code transposed blocks, padded per list ([kernel.md](kernel.md)). Nothing is 64-byte aligned yet.
@@ -459,7 +459,7 @@ A first version used the copy (case 3) for every last group. It cost 14% more pe
 - **`Ivf` gained `list_of`** (id → list, 4 bytes per vector, warm), needed by residual tier 2.
 - **B4b changed the order of additions in the tier-2 score** (16 chains with a fused multiply-add instead of 4 with a separate multiply and add), so that the scalar reference and the SIMD scorer can be bit-identical at full speed. Scores move in the last bits; rankings were checked against B4's order (7.1).
 - **B4b kept the bit-stream layout** where its brief suggested bit planes for 6 bits; the stream unpacks in six instructions per sixteen codes (7.1, "Paths not taken").
-- **No AVX2 tier-2 scorer.** x86_64 uses the scalar reference until there is a machine to test one on.
+- **No AVX2 tier-2 scorer.** x86_64 uses the scalar reference (7.1, "Paths not taken").
 
 ## 13. Likely interview questions
 

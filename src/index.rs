@@ -402,7 +402,9 @@ fn le_bytes<T: Copy, const W: usize>(values: &[T], encode: impl Fn(T) -> [u8; W]
 /// from a fresh one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
+    /// Path as given to the build.
     pub path: String,
+    /// File size.
     pub bytes: u64,
     /// Modification time, seconds since the Unix epoch (0 if unavailable).
     pub mtime_unix: u64,
@@ -425,6 +427,7 @@ pub struct Provenance<'a> {
     /// The parameters the index was built with (the [`Ivf`] itself keeps
     /// only what a query needs).
     pub params: &'a IvfParams,
+    /// The file the vectors came from, if any.
     pub source: Option<Source>,
     /// Git revision of the code that built it ([`git_sha`]).
     pub git: String,
@@ -440,6 +443,7 @@ pub struct Saved {
     pub bytes: u64,
     /// `(file name, bytes)` for every file, manifest included.
     pub files: Vec<(String, u64)>,
+    /// Wall time of the save.
     pub elapsed: Duration,
 }
 
@@ -655,8 +659,10 @@ pub enum Verify {
     Shape,
 }
 
+/// Options of [`load`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LoadOptions {
+    /// How much to check before returning.
     pub verify: Verify,
 }
 
@@ -671,6 +677,7 @@ pub struct Loaded {
     pub mapped_bytes: u64,
     /// Bytes of the files that were decoded into owned memory.
     pub copied_bytes: u64,
+    /// Wall time of the load.
     pub elapsed: Duration,
 }
 
@@ -1539,7 +1546,8 @@ mod tests {
         let path = dir.join("ids.u32");
         let good = std::fs::read(&path).unwrap();
         // (byte to change, what the loader should say)
-        let cases: [(usize, fn(&IndexError) -> bool); 5] = [
+        type Expected = fn(&IndexError) -> bool;
+        let cases: [(usize, Expected); 5] = [
             (0, |e| matches!(e, IndexError::Header { .. })),                                    // magic
             (8, |e| matches!(e, IndexError::Version { .. })),                                   // version
             (16, |e| matches!(e, IndexError::Mismatch { what, .. } if what.contains("count"))), // count

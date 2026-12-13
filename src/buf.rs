@@ -110,7 +110,7 @@ impl<T: Pod> Buf<T> {
         }
         // `start ≤ map.len()` now, so the address cannot wrap.
         let address = map.as_ptr() as usize + start;
-        if address % align_of::<T>() != 0 {
+        if !address.is_multiple_of(align_of::<T>()) {
             return Err(MapError::Misaligned { address, align: align_of::<T>() });
         }
         if elem_size > 1 && cfg!(target_endian = "big") {

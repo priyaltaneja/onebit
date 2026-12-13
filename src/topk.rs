@@ -1,8 +1,13 @@
-//! Bounded top-k by score (higher is better).
+//! Bounded top-k by score (higher is better), ties broken by lower id.
+//!
+//! Used by exact search ([`crate::flat`]), the exact-rows IVF path and the final
+//! top-k of the rerank; the tier-1 scan uses [`crate::collect`] instead and is
+//! tested against this heap.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+/// One search result: a vector id and its score.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hit {
     pub score: f32,
@@ -30,12 +35,14 @@ impl PartialOrd for Worst {
     }
 }
 
+/// The best `k` hits seen so far, in a max-heap of the worst.
 pub struct TopK {
     k: usize,
     heap: BinaryHeap<Worst>,
 }
 
 impl TopK {
+    /// An empty top-`k`; `k` must be positive.
     pub fn new(k: usize) -> Self {
         assert!(k > 0);
         Self { k, heap: BinaryHeap::with_capacity(k + 1) }

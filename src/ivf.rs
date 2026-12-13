@@ -1,4 +1,4 @@
-//! Balanced inverted-file (IVF) index: milestone B1 of PLAN.md (§2.3, §2.5).
+//! Balanced inverted-file (IVF) partition: which list each vector lives in (PLAN §2.3, §2.5).
 //!
 //! **Idea.** Split the N vectors into `nlist` lists, each owned by a unit
 //! "centroid". A query scores every centroid, picks the `nprobe` best lists
@@ -81,10 +81,12 @@ const SPLIT_EPS: f32 = 1e-2;
 pub struct SplitMix64(u64);
 
 impl SplitMix64 {
+    /// A generator whose stream is fixed by `seed`.
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
 
+    /// The next 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
         // Step the counter by the 64-bit golden-ratio constant (odd, so the
         // counter visits all 2^64 states), then scramble it.
@@ -126,6 +128,7 @@ fn normalize(v: &mut [f32]) -> f32 {
 // Parameters and errors
 // ---------------------------------------------------------------------------
 
+/// Build parameters of an [`Ivf`].
 #[derive(Debug, Clone)]
 pub struct IvfParams {
     /// Number of lists (clusters).
@@ -206,6 +209,7 @@ pub enum SecondList {
 }
 
 impl SecondList {
+    /// The rule's name on the command line and in the manifest.
     pub fn name(&self) -> &'static str {
         match self {
             SecondList::Closest => "closest",
@@ -240,6 +244,7 @@ impl Replication {
 /// index manifest.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplicationInfo {
+    /// The parameters the build was given.
     pub params: Replication,
     /// `floor(β · N)`.
     pub budget: usize,
@@ -1032,7 +1037,9 @@ fn group_with_copies(home: &[u32], copies: &[(u32, u32)], nlist: usize) -> (Vec<
 /// What the build measured (PLAN §2.3 exit metrics that do not need queries).
 #[derive(Debug, Clone)]
 pub struct BuildStats {
+    /// Vectors indexed.
     pub n: usize,
+    /// Lists.
     pub nlist: usize,
     /// `L_max`: the most codes a list may hold (`n` when unconstrained).
     /// With replication this is the cap *including copies*,
@@ -1042,9 +1049,11 @@ pub struct BuildStats {
     /// Copies stored by boundary replication (0 without it). The list sizes
     /// below count them.
     pub copies: usize,
+    /// Smallest list size.
     pub min_list: usize,
     /// Upper median of the list sizes.
     pub median_list: usize,
+    /// Largest list size.
     pub max_list: usize,
     /// `(n + copies) / nlist`.
     pub mean_list: f64,
@@ -1152,7 +1161,9 @@ pub struct QueryStats {
 /// One probe is therefore one sequential scan over contiguous memory, with no
 /// pointer chasing back into the original (id-ordered) data.
 pub struct Ivf {
+    /// Dimension of the vectors.
     pub dim: usize,
+    /// Number of lists.
     pub nlist: usize,
     /// `nlist + 1` list boundaries, in stored codes.
     pub offsets: Vec<usize>,
@@ -1197,6 +1208,7 @@ pub struct Ivf {
     pub fingerprint: u64,
     /// What boundary replication did, when the index has it.
     pub replication: Option<ReplicationInfo>,
+    /// What the build measured (restored from the manifest on load).
     pub stats: BuildStats,
 }
 
@@ -1208,10 +1220,10 @@ impl Replication {
         if !(self.beta > 0.0 && self.beta <= (MAX_LISTS - 1) as f64) {
             return Err(IvfError::BadReplication(format!("beta must be in (0, {}], got {}", MAX_LISTS - 1, self.beta)));
         }
-        if let SecondList::Soar { lambda } = self.second {
-            if !(lambda >= 0.0 && lambda.is_finite()) {
-                return Err(IvfError::BadReplication(format!("SOAR lambda must be finite and >= 0, got {lambda}")));
-            }
+        if let SecondList::Soar { lambda } = self.second
+            && !(lambda >= 0.0 && lambda.is_finite())
+        {
+            return Err(IvfError::BadReplication(format!("SOAR lambda must be finite and >= 0, got {lambda}")));
         }
         if self.tau.is_some_and(|tau| tau.is_nan()) {
             return Err(IvfError::BadReplication("tau is NaN".to_string()));
@@ -1331,8 +1343,7 @@ impl Ivf {
         if n < nlist {
             return Err(IvfError::TooFewVectors { n, nlist });
         }
-        // Written so that NaN fails the test too.
-        if !(p.slack >= 1.0) {
+        if p.slack.is_nan() || p.slack < 1.0 {
             return Err(IvfError::BadSlack(p.slack));
         }
         if n > u32::MAX as usize {

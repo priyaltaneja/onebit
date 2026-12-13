@@ -12,7 +12,8 @@
 //!   cargo run --release --bin bench -- ceiling --index <DIR> --rows <BASE.f16> --queries <Q.f16> --cands <TOP500.ivecs> --cand-scores <TOP500.fvecs>
 //!   cargo run --release --bin bench -- budget --index <DIR> --fit-queries <FIT.f16> --queries <Q.f16> --truth <T.ivecs> [...]
 //!
-//! Every arm but `index` expects <dir>/base.fvecs, <dir>/queries.fvecs and <dir>/gt100.ivecs.
+//! The `<data-dir>` arms (`flat`, `ivf*`) read <dir>/base.fvecs, <dir>/queries.fvecs
+//! and <dir>/gt100.ivecs; `index`, `ceiling` and `budget` take flags.
 //!
 //! - DIMS: Matryoshka-truncate base and queries to DIMS and renormalise.
 //!   Omitted, `full`, or equal to the stored dimension = no truncation.
@@ -20,66 +21,56 @@
 //! - ENCODERS (ivfq): `all` (default) or a comma-separated list of the preset
 //!   names in `quant::Encoder::PRESETS`, e.g. `residual,rabitq`.
 //!
-//! **The `ivfq` arm (B2)** measures recall, not latency. On one partition it
-//! runs (1) the tier-2 ceiling test for every bit width (4, 5, 6, 8) and both
-//! variants, (2) the exact-rows reference and (3) the tier-1 encoder
-//! ablation; see `bench_ivfq`. It needs the same-dimension truth file
-//! described below.
+//! What each arm measures (the result docs are named after these stages):
 //!
-//! **The `ivfk` arm (B3)** compares the two tier-1 scans on one partition and
-//! the default encoder: the scalar f32 estimator and the u8 lookup-table
-//! kernel. Recall after the tier-2 rerank must agree within 0.5 points; see
-//! `bench_ivfk`. It needs the same-dimension truth file too.
+//! - `flat`: exact search, recall against the stored-dimension truth.
+//! - `ivf` (B1): the partition with exact scores inside the probed lists,
+//!   over an nprobe sweep; recall against the same-dimension truth is the
+//!   routing recall.
+//! - `ivfq` (B2): recall only. The tier-2 ceiling test for every bit width
+//!   and both variants, the exact-rows reference and the tier-1 encoder
+//!   ablation (`bench_ivfq`).
+//! - `ivfk` (B3): the scalar f32 estimator against the u8 lookup-table
+//!   kernel; recall after the tier-2 rerank must agree within 0.5 points
+//!   (`bench_ivfk`).
+//! - `ivfs` (B4): the real query pipeline (`Searcher::search`, one reused
+//!   `Scratch`) over nprobe × k′ for 4-, 6- and 8-bit tier 2, fixed budget
+//!   against the ε-rule at matched work, prefetch on and off (`bench_ivfs`).
+//! - `ivft` (B4b): the scalar and SIMD tier-2 scorers must return the same
+//!   hits, bit for bit, and match the old order of additions (`bench_ivft`).
+//! - `index` (B5): the same pipeline on a *saved* index (`build-index`) with
+//!   f16 queries and a truth file, so a sweep costs no rebuild; flags in
+//!   `bench_index`, result formats in docs/eval.md. `ceiling` is the tier-2
+//!   ceiling test on a saved partition (`bench_ceiling`); `budget` is the
+//!   fixed-vs-ε comparison with ε fitted on one query file and evaluated on
+//!   another (`bench_budget`).
 //!
-//! **The `ivfs` arm (B4)** runs the real query pipeline
-//! (`Searcher::search` with one reused `Scratch`: no allocation per query)
-//! and reports recall, robustness, work and the stage split over a grid of
-//! nprobe × k′ for 4-, 6- and 8-bit tier 2, the fixed budget against the
-//! ε-rule at matched mean work, and the rerank with and without prefetch;
-//! see `bench_ivfs`. It needs the same-dimension truth file too.
+//! Every arm fetches the top `K` = 50 per query, so QPS columns are
+//! comparable; recall@10 is read off the first 10 of those 50 hits.
 //!
-//! **The `ivft` arm (B4b)** checks and times the tier-2 scorer end to end:
-//! the pipeline with the scalar reference and with the SIMD scorer must
-//! return the same hits (ids and score bits) on every query, and recall must
-//! equal that of B4's order of additions; see `bench_ivft`. It needs the
-//! same-dimension truth file too.
+//! **Warm-up.** The first `WARMUP` queries are run once, untimed, so page
+//! faults and cold caches don't land in the numbers. They are not repeated
+//! (a repeated query finds its own lists in cache), but their results count
+//! for recall: recall is over all queries, latency over the rest
+//! (`queries_timed` in the JSON).
 //!
-//! **The `index` arm (B5)** runs the same pipeline on a *saved* index
-//! (`build-index`, docs/engine/index_format.md) with f16 queries and a truth
-//! file, so a sweep over nprobe × k′ costs no rebuild; see `bench_index` for
-//! its flags and docs/eval.md for the result-file formats. **`ceiling`** is
-//! the tier-2 ceiling test of `ivfq` on a saved partition and an f16 base
-//! (`bench_ceiling`); **`budget`** is the fixed-vs-ε comparison of `ivfs`
-//! with ε fitted on one query file and evaluated on another (`bench_budget`).
-//!
-//! **Same work for every index.** Both arms fetch the top `K` = 50 per query,
-//! so their QPS columns are comparable; recall@10 is read off the first 10 of
-//! those 50 hits.
-//!
-//! **Warm-up.** The first `WARMUP` queries are run first and never timed, so
-//! page faults and cold caches don't land in the numbers. They are not run a
-//! second time either: a repeated query would find its own lists already in
-//! cache and look faster than a fresh one. Their results still count for
-//! recall, which does not depend on timing, so recall is over all queries
-//! and latency over the rest (`queries_timed` in the JSON).
-//!
-//! **Two ground truths (ivf arm).** `gt100.ivecs` holds the neighbours in the
-//! full stored dimension, so recall against it mixes truncation loss with IVF
-//! loss. To isolate the IVF loss, the ivf arm also reads the neighbours
-//! computed *at the truncated dimension*, from `<dir>/gt100_d<DIMS>.ivecs`
-//! (or the path in the env var `ONEBIT_GT_SAME_DIM`), if that file exists:
+//! **Same-dimension truth.** `gt100.ivecs` holds the neighbours in the full
+//! stored dimension, so recall against it mixes truncation loss with index
+//! loss. When DIMS truncates, the `ivf*` arms also read the neighbours *at
+//! the truncated dimension* from `<dir>/gt100_d<DIMS>.ivecs` (or
+//! `$ONEBIT_GT_SAME_DIM`); `ivf` runs without it, the others need it:
 //!
 //!   cargo run --release --bin gt -- data/dbpedia100k/base.fvecs \
 //!       data/dbpedia100k/queries.fvecs data/dbpedia100k/gt100_d256.ivecs 100 256
 //!
-//! That file is checked for free: at `nprobe = nlist` the index is exact, so
-//! recall@50 against it must be exactly 1. Anything else means the truth file
-//! is stale or belongs to another dimension or dataset, and the run aborts.
+//! It is checked for free: at `nprobe = nlist` the index is exact, so
+//! recall@50 against it must be exactly 1, or the run aborts.
 //!
-//! Note: this is closed-loop, one query at a time — it measures service time,
-//! not latency under load. The open-loop load generator (E1) is separate, to
-//! avoid coordinated omission.
+//! Closed loop, one query at a time: this measures service time, not latency
+//! under load (that is the `load` binary's job).
 
+use onebit::cli::Args;
+use onebit::index::git_sha;
 use onebit::budget::Budget;
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{self, F16Matrix, Matrix, Rows};
@@ -108,32 +99,26 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
 
-/// Short git SHA of the working tree, with `-dirty` appended when there are
-/// uncommitted changes, or "unknown" outside a git checkout. Stored with
-/// every result line so a number can be traced to the code that produced it.
-fn git_sha() -> String {
-    let run = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    match run(&["rev-parse", "--short", "HEAD"]) {
-        Some(sha) if !sha.is_empty() => {
-            // Untracked files are ignored: only edits to tracked code count.
-            let dirty = run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-            if dirty { format!("{sha}-dirty") } else { sha }
-        }
-        _ => "unknown".to_string(),
-    }
-}
-
 fn append_result(line: &str) -> std::io::Result<()> {
     std::fs::create_dir_all("results")?;
     let mut f = OpenOptions::new().create(true).append(true).open("results/runs.jsonl")?;
     writeln!(f, "{line}")
+}
+
+/// Build the partition (exits with status 2 if the parameters are refused)
+/// and print its build statistics.
+fn build_ivf(base: &Matrix, params: &IvfParams) -> Ivf {
+    let ivf = Ivf::build(base, params).unwrap_or_else(|e| {
+        eprintln!("ivf build failed: {e}");
+        std::process::exit(2);
+    });
+    println!("{}", ivf.stats);
+    ivf
+}
+
+/// Slack for a JSON line: JSON has no infinity, so unconstrained is `null`.
+fn slack_json(slack: f64) -> String {
+    if slack.is_finite() { format!("{slack}") } else { "null".to_string() }
 }
 
 /// Parse the optional DIMS argument and truncate if it asks for fewer
@@ -225,23 +210,15 @@ fn bench_ivf(
     nlist: usize,
     slack: f64,
 ) -> std::io::Result<()> {
-    let ivf = match Ivf::build(base, &IvfParams::new(nlist, slack)) {
-        Ok(ivf) => ivf,
-        Err(e) => {
-            eprintln!("ivf build failed: {e}");
-            std::process::exit(2);
-        }
-    };
+    let ivf = build_ivf(base, &IvfParams::new(nlist, slack));
     let b = &ivf.stats;
-    println!("{b}");
     let build_s = (b.train_time + b.score_time + b.assign_time + b.pack_time).as_secs_f64();
 
     let sha = git_sha();
     let nq = queries.len();
-    // JSON has no infinity: unconstrained slack is written as null. A recall
-    // that was not measured (no same-dimension truth file) is null as well,
-    // so it can never be mistaken for a number.
-    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    // A recall that was not measured (no same-dimension truth file) is null
+    // in JSON, so it can never be mistaken for a number.
+    let slack_json = slack_json(slack);
     let json_or_null = |r: Option<f64>| r.map_or("null".to_string(), |v| format!("{v:.5}"));
     let show = |r: Option<f64>| r.map_or("-".to_string(), |v| format!("{v:.4}"));
 
@@ -270,14 +247,14 @@ fn bench_ivf(
 
         // Free check of the truth file: probing every list is exact search,
         // so it must reproduce the same-dimension truth completely.
-        if nprobe == nlist {
-            if let Some(r) = r50_same {
-                assert!(
-                    r == 1.0,
-                    "recall@{K} at nprobe = nlist is {r}, expected exactly 1: the same-dimension truth \
-                     (ONEBIT_GT_SAME_DIM or <dir>/gt100_d<DIMS>.ivecs) does not match this base/queries/DIMS"
-                );
-            }
+        if nprobe == nlist
+            && let Some(r) = r50_same
+        {
+            assert!(
+                r == 1.0,
+                "recall@{K} at nprobe = nlist is {r}, expected exactly 1: the same-dimension truth \
+                 (ONEBIT_GT_SAME_DIM or <dir>/gt100_d<DIMS>.ivecs) does not match this base/queries/DIMS"
+            );
         }
 
         // Work counters are deterministic, so they are reported over all
@@ -424,17 +401,10 @@ fn bench_ivfq(
         }
     }
 
-    let ivf = match Ivf::build(base, &IvfParams::new(nlist, slack)) {
-        Ok(ivf) => ivf,
-        Err(e) => {
-            eprintln!("ivf build failed: {e}");
-            std::process::exit(2);
-        }
-    };
-    println!("{}", ivf.stats);
+    let ivf = build_ivf(base, &IvfParams::new(nlist, slack));
     let sha = git_sha();
     let nq = queries.len();
-    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    let slack_json = slack_json(slack);
     let max_kprime = *KPRIMES.last().unwrap();
     let mut st = QueryStats::default();
 
@@ -694,17 +664,10 @@ const EQ_TOLERANCE_PT: f64 = 0.5;
 /// Also checked on every query: the detected SIMD kernel returns exactly the
 /// candidates (ids and score bits) of the scalar u8 kernel.
 fn bench_ivfk(base: &Matrix, queries: &Matrix, gt_same: &[Vec<u32>], nlist: usize, slack: f64) -> std::io::Result<()> {
-    let ivf = match Ivf::build(base, &IvfParams::new(nlist, slack)) {
-        Ok(ivf) => ivf,
-        Err(e) => {
-            eprintln!("ivf build failed: {e}");
-            std::process::exit(2);
-        }
-    };
-    println!("{}", ivf.stats);
+    let ivf = build_ivf(base, &IvfParams::new(nlist, slack));
     let sha = git_sha();
     let nq = queries.len();
-    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    let slack_json = slack_json(slack);
 
     // Same tier 1 in both; they differ in the tier-2 bit width only.
     let encode = |bits: u8| Codes::encode(&ivf, base, &CodeParams { tier2_bits: bits, ..CodeParams::default() });
@@ -745,8 +708,8 @@ fn bench_ivfk(base: &Matrix, queries: &Matrix, gt_same: &[Vec<u32>], nlist: usiz
         let mut recall = [[[0f64; EQ_KPRIMES.len()]; 2]; 2];
         let mut tier1_only = [0f64; 2];
         let (mut scan_ns, mut lut_ns) = ([0f64; 2], 0f64);
-        for qi in 0..nq {
-            let (q, truth) = (queries.row(qi), &gt_same[qi]);
+        for (qi, truth) in gt_same[..nq].iter().enumerate() {
+            let q = queries.row(qi);
             for (s, scan) in [Tier1Scan::Estimator, Tier1Scan::Kernel(detected)].into_iter().enumerate() {
                 // Tier 1 is the same in both `Codes`; scan with the first.
                 tiers[0].1.tier1_scan = scan;
@@ -912,6 +875,19 @@ fn run_pipeline(
     params: &SearchParams,
     scratch: &mut Scratch,
 ) -> PipelineRun {
+    run_pipeline_then(searcher, queries, gt, params, scratch, |_, _| {})
+}
+
+/// [`run_pipeline`], calling `after(query row, scratch)` after each query,
+/// outside the timed region (the query's hits are `scratch.hits()`).
+fn run_pipeline_then(
+    searcher: &Searcher,
+    queries: &Matrix,
+    gt: &[Vec<u32>],
+    params: &SearchParams,
+    scratch: &mut Scratch,
+    mut after: impl FnMut(usize, &Scratch),
+) -> PipelineRun {
     let nq = queries.len();
     let warmup = WARMUP.min(nq / 2);
     let mut run = PipelineRun {
@@ -922,12 +898,13 @@ fn run_pipeline(
         warmup,
     };
     let mut ids = [0u32; K];
-    for qi in 0..nq {
+    for (qi, truth) in gt[..nq].iter().enumerate() {
         let q = queries.row(qi);
         let t = Instant::now();
-        let hits = std::hint::black_box(searcher.search(q, params, scratch));
+        std::hint::black_box(searcher.search(q, params, scratch));
         let elapsed = t.elapsed();
         // Everything below is bookkeeping, outside the timed region.
+        let hits = scratch.hits();
         let n = hits.len();
         for (slot, h) in ids.iter_mut().zip(hits) {
             *slot = h.id;
@@ -936,11 +913,15 @@ fn run_pipeline(
             run.lat.push(elapsed);
         }
         run.stats.push(scratch.stats);
-        run.r10.push(metrics::recall_at_k(&ids[..n], &gt[qi], 10));
-        run.r50.push(metrics::recall_at_k(&ids[..n], &gt[qi], K));
+        run.r10.push(metrics::recall_at_k(&ids[..n], truth, 10));
+        run.r50.push(metrics::recall_at_k(&ids[..n], truth, K));
+        after(qi, scratch);
     }
     run
 }
+
+/// Every list of every query as (centroid score, list length), best first.
+type Routed = Vec<Vec<(f32, usize)>>;
 
 /// Mean codes scanned over the query set under `budget`, from routing alone
 /// (no scan): `routed[q]` is every list of query `q` as (centroid score,
@@ -997,17 +978,10 @@ fn match_epsilon(routed: &[Vec<(f32, usize)>], scores: &[Vec<f32>], p_min: usize
 /// Recall and work are deterministic. Times are one thread, closed loop,
 /// and only as quiet as the machine was.
 fn bench_ivfs(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, slack: f64) -> std::io::Result<()> {
-    let ivf = match Ivf::build(base, &IvfParams { store_rows: false, ..IvfParams::new(nlist, slack) }) {
-        Ok(ivf) => ivf,
-        Err(e) => {
-            eprintln!("ivf build failed: {e}");
-            std::process::exit(2);
-        }
-    };
-    println!("{}", ivf.stats);
+    let ivf = build_ivf(base, &IvfParams { store_rows: false, ..IvfParams::new(nlist, slack) });
     let sha = git_sha();
     let nq = queries.len();
-    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    let slack_json = slack_json(slack);
     let tiers: Vec<(u8, Codes)> = S_BITS
         .iter()
         .map(|&bits| (bits, Codes::encode(&ivf, base, &CodeParams { tier2_bits: bits, ..CodeParams::default() })))
@@ -1047,7 +1021,8 @@ fn bench_ivfs(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, sl
         "tier2", "nprobe", "k'", "r@10", "r@50", "rob.9", "worst1%", "codes", "QPS/core", "p50 ms", "p99 ms", "cent", "lut", "scan", "rerank"
     );
     // Per width: every grid point as (nprobe, k′, recall@50, mean codes, mean ms).
-    let mut grid: Vec<Vec<(usize, usize, f64, f64, f64)>> = vec![Vec::new(); tiers.len()];
+    type GridPoint = (usize, usize, f64, f64, f64);
+    let mut grid: Vec<Vec<GridPoint>> = vec![Vec::new(); tiers.len()];
     for (t, (bits, codes)) in tiers.iter().enumerate() {
         let searcher = Searcher::new(&ivf, codes);
         let mut scratch = Scratch::with_capacity(&searcher, *S_KPRIMES.last().unwrap(), K);
@@ -1255,17 +1230,10 @@ const T_SCORE_TOL: f32 = 2e-6;
 ///    taking turns pass by pass: mean rerank time and QPS of the median
 ///    pass and of the best pass. Provisional, like every time here.
 fn bench_ivft(base: &Matrix, queries: &Matrix, gt: &[Vec<u32>], nlist: usize, slack: f64) -> std::io::Result<()> {
-    let ivf = match Ivf::build(base, &IvfParams { store_rows: false, ..IvfParams::new(nlist, slack) }) {
-        Ok(ivf) => ivf,
-        Err(e) => {
-            eprintln!("ivf build failed: {e}");
-            std::process::exit(2);
-        }
-    };
-    println!("{}", ivf.stats);
+    let ivf = build_ivf(base, &IvfParams { store_rows: false, ..IvfParams::new(nlist, slack) });
     let sha = git_sha();
     let nq = queries.len();
-    let slack_json = if slack.is_finite() { format!("{slack}") } else { "null".to_string() };
+    let slack_json = slack_json(slack);
     let scorers = Tier2Scorer::available();
     let names: Vec<&str> = scorers.iter().map(|s| s.name()).collect();
     println!("default encoder, residual tier 2; tier-2 scorers {names:?}; {nq} queries; {T_PASSES} timed passes per row, in turns");
@@ -1491,7 +1459,7 @@ fn second_lists(ivf: &Ivf) -> Vec<u32> {
 const NO_HIT: Hit = Hit { score: f32::NEG_INFINITY, id: u32::MAX };
 
 /// One pass over the queries, like [`run_pipeline`], that also keeps the
-/// hits. The copy out of the scratch is outside the timed region.
+/// hits and the routing recall. Both are recorded outside the timed region.
 fn run_index_pass(
     searcher: &Searcher,
     queries: &Matrix,
@@ -1504,33 +1472,11 @@ fn run_index_pass(
     let ivf = searcher.ivf();
     let mut probed = vec![false; ivf.nlist];
     let mut routing = Vec::with_capacity(nq);
-    let warmup = WARMUP.min(nq / 2);
-    let mut run = PipelineRun {
-        r10: Vec::with_capacity(nq),
-        r50: Vec::with_capacity(nq),
-        stats: Vec::with_capacity(nq),
-        lat: Vec::with_capacity(nq - warmup),
-        warmup,
-    };
     let mut all = vec![NO_HIT; nq * K];
-    let mut ids = [0u32; K];
-    for qi in 0..nq {
-        let t = Instant::now();
-        let hits = std::hint::black_box(searcher.search(queries.row(qi), params, scratch));
-        let elapsed = t.elapsed();
-        let n = hits.len();
-        all[qi * K..qi * K + n].copy_from_slice(hits);
-        for (slot, h) in ids.iter_mut().zip(hits) {
-            *slot = h.id;
-        }
-        if qi >= warmup {
-            run.lat.push(elapsed);
-        }
-        run.stats.push(scratch.stats);
-        run.r10.push(metrics::recall_at_k(&ids[..n], &gt[qi], 10));
-        run.r50.push(metrics::recall_at_k(&ids[..n], &gt[qi], K));
-        // Routing recall, outside the timed region: which of the true top-K
-        // sit in a list this query probed.
+    let run = run_pipeline_then(searcher, queries, gt, params, scratch, |qi, scratch| {
+        let hits = scratch.hits();
+        all[qi * K..qi * K + hits.len()].copy_from_slice(hits);
+        // Routing recall: which of the true top-K sit in a list this query probed.
         scratch.probes().iter().for_each(|&list| probed[list as usize] = true);
         let reachable = |&&id: &&u32| {
             let (home, copy) = (ivf.list_of[id as usize], second[id as usize]);
@@ -1538,7 +1484,7 @@ fn run_index_pass(
         };
         routing.push(gt[qi][..K].iter().filter(reachable).count() as f64 / K as f64);
         scratch.probes().iter().for_each(|&list| probed[list as usize] = false);
-    }
+    });
     IndexRun { run, hits: all, routing }
 }
 
@@ -1677,60 +1623,25 @@ fn recall_summary(r: &[f64]) -> (f64, f64, f64) {
     (mean(r), r.iter().filter(|&&x| x >= S_ROBUST).count() as f64 / r.len() as f64, mean(&sorted[..worst]))
 }
 
-/// `--name value` flags of the B5 arms (`index`, `ceiling`, `budget`).
-struct Flags {
-    arm: &'static str,
-    map: HashMap<String, String>,
+/// Flags of the saved-index arms (`index`, `ceiling`, `budget`).
+fn parse_flags(arm: &str, args: &[String], switches: &[&str]) -> Args {
+    Args::parse(format!("bench {arm}"), format!("see the header of bench_{arm} in src/bin/bench.rs"), args.iter().cloned(), switches)
 }
 
-impl Flags {
-    fn parse(arm: &'static str, args: &[String], switches: &[&str]) -> Self {
-        let mut flags = Self { arm, map: HashMap::new() };
-        let mut it = args.iter();
-        while let Some(a) = it.next() {
-            let Some(name) = a.strip_prefix("--") else { flags.die(&format!("unexpected argument '{a}'")) };
-            if switches.contains(&name) {
-                flags.map.insert(name.to_string(), "true".to_string());
-            } else {
-                let Some(v) = it.next() else { flags.die(&format!("--{name} needs a value")) };
-                flags.map.insert(name.to_string(), v.clone());
-            }
-        }
-        flags
-    }
+/// Input files shared by the saved-index arms, with checks that exit
+/// through [`Args::die`].
+trait InputFlags {
+    fn queries(&self, key: &str, dim: usize, nq: Option<usize>) -> Matrix;
+    fn truth(&self, path: &str, nq: usize, n: usize, depth: usize) -> Vec<Vec<u32>>;
+    fn truth_scores(&self, key: &str, truth: &[Vec<u32>]) -> Option<TruthScores>;
+}
 
-    fn die(&self, msg: &str) -> ! {
-        eprintln!("bench {}: {msg}\n(see the header of bench_{} in src/bin/bench.rs)", self.arm, self.arm);
-        std::process::exit(2)
-    }
-
-    fn get(&self, k: &str) -> Option<&String> {
-        self.map.get(k)
-    }
-
-    fn has(&self, k: &str) -> bool {
-        self.map.contains_key(k)
-    }
-
-    fn need(&self, k: &str) -> &String {
-        self.map.get(k).unwrap_or_else(|| self.die(&format!("--{k} is required")))
-    }
-
-    fn list(&self, k: &str, default: &[usize]) -> Vec<usize> {
-        match self.map.get(k) {
-            None => default.to_vec(),
-            Some(s) => s
-                .split(',')
-                .map(|x| x.trim().parse().unwrap_or_else(|_| self.die(&format!("--{k}: '{x}' is not an integer"))))
-                .collect(),
-        }
-    }
-
+impl InputFlags for Args {
     /// An f16 query file as f32 rows: `--<key>`, shape from `--<key>-meta`,
     /// `--qdim`, or the `meta.json` next to the file; `--nq` keeps a prefix.
     fn queries(&self, key: &str, dim: usize, nq: Option<usize>) -> Matrix {
         let path = self.need(key);
-        let opened = match (self.get(&format!("{key}-meta")), self.get("qdim")) {
+        let opened = match (self.str(&format!("{key}-meta")), self.str("qdim")) {
             (Some(meta), _) => F16Matrix::open_with_meta_file(path, meta),
             (None, Some(d)) => F16Matrix::open(path, d.parse().unwrap_or_else(|_| self.die("--qdim must be an integer"))),
             (None, None) => F16Matrix::open_with_meta(path),
@@ -1765,7 +1676,7 @@ impl Flags {
     }
 
     fn truth_scores(&self, key: &str, truth: &[Vec<u32>]) -> Option<TruthScores> {
-        self.get(key).map(|p| TruthScores::read(p, truth).unwrap_or_else(|e| self.die(&format!("--{key}: {e}"))))
+        self.str(key).map(|p| TruthScores::read(p, truth).unwrap_or_else(|e| self.die(&format!("--{key}: {e}"))))
     }
 }
 
@@ -1800,7 +1711,7 @@ impl Flags {
 /// runs on a cold mapping and its latencies include page faults; run the
 /// same configuration twice to see cold against warm.
 fn bench_index(args: &[String]) -> std::io::Result<()> {
-    let flags = Flags::parse("index", args, &["no-verify"]);
+    let flags = parse_flags("index", args, &["no-verify"]);
     let die = |msg: &str| -> ! { flags.die(msg) };
     let need = |k: &str| flags.need(k);
     let list = |k: &str, default: &[usize]| flags.list(k, default);
@@ -1830,19 +1741,19 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
     };
 
     let qpath = need("queries");
-    let nq_flag = flags.get("nq").map(|s| s.parse().unwrap_or_else(|_| die("--nq must be a positive integer")));
+    let nq_flag = flags.str("nq").map(|s| s.parse().unwrap_or_else(|_| die("--nq must be a positive integer")));
     let queries = flags.queries("queries", ivf.dim, nq_flag);
     let nq = queries.len();
 
     let truth = flags.truth(need("truth"), nq, n, K);
-    let truth_alt = flags.get("truth-alt").map(|p| flags.truth(p, nq, n, K));
+    let truth_alt = flags.str("truth-alt").map(|p| flags.truth(p, nq, n, K));
     // Exact scores parallel to the truth ids: adds tie-tolerant recall.
     let tol = flags.truth_scores("truth-scores", &truth);
     let tol_alt = match &truth_alt {
         Some(t) => flags.truth_scores("truth-alt-scores", t),
         None => None,
     };
-    let qids: Option<Vec<String>> = flags.get("qids").map(|p| {
+    let qids: Option<Vec<String>> = flags.str("qids").map(|p| {
         let text = std::fs::read_to_string(p).unwrap_or_else(|e| die(&format!("cannot read --qids {p}: {e}")));
         let ids: Vec<String> = text.lines().map(|l| l.trim().to_string()).collect();
         if ids.len() < nq {
@@ -1850,12 +1761,12 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
         }
         ids
     });
-    let out_ids = flags.get("out-ids").map(PathBuf::from);
-    let tag = flags.get("tag").cloned().unwrap_or_default();
+    let out_ids = flags.str("out-ids").map(PathBuf::from);
+    let tag = flags.str("tag").unwrap_or_default().to_string();
 
     // ---- grid ---------------------------------------------------------------
     let kprimes = list("kprime", &[200, 500, 1000]);
-    let budgets: Vec<(String, Budget)> = match flags.get("eps") {
+    let budgets: Vec<(String, Budget)> = match flags.str("eps") {
         Some(eps) => {
             let eps: f32 = eps.parse().unwrap_or_else(|_| die("--eps must be a number"));
             let p_min = list("p-min", &[1])[0];
@@ -1870,7 +1781,7 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
     };
     let configs = budgets.len() * kprimes.len();
     let mut searcher = Searcher::of(ivf);
-    if let Some(w) = flags.get("widen") {
+    if let Some(w) = flags.str("widen") {
         searcher = searcher.with_widen(w.parse().unwrap_or_else(|_| die("--widen must be a number")));
     }
     let second = second_lists(ivf);
@@ -2018,25 +1929,25 @@ fn bench_index(args: &[String]) -> std::io::Result<()> {
 /// `--cand-scores` (τ = [`TAU`]).
 fn bench_ceiling(args: &[String]) -> std::io::Result<()> {
     use rayon::prelude::*;
-    let flags = Flags::parse("ceiling", args, &[]);
+    let flags = parse_flags("ceiling", args, &[]);
     let dir = flags.need("index");
     let loaded = index::load(dir, &LoadOptions { verify: Verify::Shape })
         .unwrap_or_else(|e| flags.die(&format!("cannot load --index {dir}: {e}")));
     let ivf = &loaded.ivf;
     let n = ivf.list_of.len();
     let rows_path = flags.need("rows");
-    let rows = match flags.get("rows-meta") {
+    let rows = match flags.str("rows-meta") {
         Some(meta) => F16Matrix::open_with_meta_file(rows_path, meta),
         None => F16Matrix::open_with_meta(rows_path),
     }
     .unwrap_or_else(|e| flags.die(&format!("cannot open --rows {rows_path}: {e}")));
-    let nq_flag = flags.get("nq").map(|s| s.parse().unwrap_or_else(|_| flags.die("--nq must be a positive integer")));
+    let nq_flag = flags.str("nq").map(|s| s.parse().unwrap_or_else(|_| flags.die("--nq must be a positive integer")));
     let queries = flags.queries("queries", ivf.dim, nq_flag);
     let nq = queries.len();
     let cands = flags.truth(flags.need("cands"), nq, n, CEILING_DEPTH);
     let exact = TruthScores::read(flags.need("cand-scores"), &cands).unwrap_or_else(|e| flags.die(&format!("--cand-scores: {e}")));
     let bits_list = flags.list("bits", &[4, 5, 6, 8]);
-    let tag = flags.get("tag").cloned().unwrap_or_default();
+    let tag = flags.str("tag").unwrap_or_default().to_string();
     let sha = git_sha();
     let depths = [100usize, 200, CEILING_DEPTH];
 
@@ -2118,9 +2029,9 @@ fn bench_ceiling(args: &[String]) -> std::io::Result<()> {
 
 /// Every list of every query as (centroid score, list length), best first,
 /// plus the scores alone: the inputs of [`mean_codes`] and [`match_epsilon`].
-fn route_all(ivf: &Ivf, queries: &Matrix) -> (Vec<Vec<(f32, usize)>>, Vec<Vec<f32>>) {
+fn route_all(ivf: &Ivf, queries: &Matrix) -> (Routed, Vec<Vec<f32>>) {
     use rayon::prelude::*;
-    let routed: Vec<Vec<(f32, usize)>> = (0..queries.len())
+    let routed: Routed = (0..queries.len())
         .into_par_iter()
         .map(|qi| ivf.route(queries.row(qi), ivf.nlist).into_iter().map(|(s, l)| (s, ivf.list_len(l as usize))).collect())
         .collect();
@@ -2142,20 +2053,20 @@ fn route_all(ivf: &Ivf, queries: &Matrix) -> (Vec<Vec<(f32, usize)>>, Vec<Vec<f3
 /// "free" (p_min 1, p_cap nlist). All three rules are then **evaluated on
 /// `--queries`**, so the mean codes match only approximately.
 fn bench_budget(args: &[String]) -> std::io::Result<()> {
-    let flags = Flags::parse("budget", args, &["no-verify"]);
+    let flags = parse_flags("budget", args, &["no-verify"]);
     let dir = flags.need("index");
     let verify = if flags.has("no-verify") { Verify::Shape } else { Verify::Full };
     let loaded = index::load(dir, &LoadOptions { verify }).unwrap_or_else(|e| flags.die(&format!("cannot load --index {dir}: {e}")));
     let ivf = &loaded.ivf;
     let (n, nlist) = (ivf.list_of.len(), ivf.nlist);
     let fit = flags.queries("fit-queries", ivf.dim, None);
-    let nq_flag = flags.get("nq").map(|s| s.parse().unwrap_or_else(|_| flags.die("--nq must be a positive integer")));
+    let nq_flag = flags.str("nq").map(|s| s.parse().unwrap_or_else(|_| flags.die("--nq must be a positive integer")));
     let queries = flags.queries("queries", ivf.dim, nq_flag);
     let nq = queries.len();
     let truth = flags.truth(flags.need("truth"), nq, n, K);
     let tol = flags.truth_scores("truth-scores", &truth);
     let kprime = flags.list("kprime", &[500])[0];
-    let tag = flags.get("tag").cloned().unwrap_or_default();
+    let tag = flags.str("tag").unwrap_or_default().to_string();
     let sha = git_sha();
     let m = &loaded.manifest;
 

@@ -1,4 +1,5 @@
-//! Tier-2 scorer: milestone B4b.
+//! Tier-2 scorer: the SIMD inner loop of the rerank, bit-identical to the
+//! scalar reference in [`crate::quant`].
 //!
 //! The rerank scores a few hundred tier-2 records per query
 //! ([`crate::quant::tier2_encode`] has the format) as
@@ -9,9 +10,9 @@
 //!
 //! [`crate::quant::tier2_score`] computes the sum one dimension at a time,
 //! pulling each code out of the bit stream with shifts in a general-purpose
-//! register: about 200 ns per record, which made the rerank the largest stage
-//! of a query after B4. This file computes the same sum sixteen dimensions at
-//! a time. The explainer with the measured numbers is docs/engine/quant.md
+//! register: about 200 ns per record, enough to make the rerank the largest
+//! stage of a query. This file computes the same sum sixteen dimensions at a
+//! time. The explainer with the measured numbers is docs/engine/quant.md
 //! §7.1; this header is the short version.
 //!
 //! **1. Unpack sixteen codes with two table lookups.** Sixteen `b`-bit codes
@@ -312,6 +313,7 @@ impl Tier2Scorer {
         *Tier2Scorer::available().last().expect("the scalar scorer is always available")
     }
 
+    /// Short name for reports: `scalar` or `neon`.
     pub fn name(self) -> &'static str {
         match self.0 {
             Imp::Scalar => "scalar",

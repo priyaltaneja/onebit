@@ -89,7 +89,7 @@ dimension i of the code in slot t   →   block byte 16·(i/4) + (t % 16),   bit
 - Slots 0..16 use the low half of bytes 0..16; slots 16..32 use the high half of the same bytes.
 - Slot `t` of a list's block `b` is the list's position `32b + t`. The order of codes in a list is unchanged, so `ids` and scales line up with slots without any permutation. (PLAN §2.4 notes that FAISS's AVX2 fast-scan permutes the code order, 0, 8, 1, 9, …, to suit its lane handling. We keep the plain order; the AVX2 kernel in section 9 does not need a permutation.)
 
-**Functions.** `write_code(block, slot, code)` ORs one row-major code into a zeroed slot. `read_code` is its inverse. `pack_blocks` transposes a whole list.
+**Functions.** `write_code(block, slot, code)` ORs one row-major code into a zeroed slot. `read_code` is its inverse. `pack_blocks_into` transposes a whole list into its preallocated blocks.
 
 **Padding.** A list of `n` codes takes `⌈n/32⌉` blocks. The unused slots of the last block are zero bits. They have no scale and no id: `Codes::scale` and `Ivf::ids` are not padded. Section 8 explains how the kernel keeps them out of the results.
 
@@ -136,7 +136,7 @@ The tier-1 estimate itself has RMSE 0.04 against the true score ([quant.md](quan
 
 **Edge cases.** An all-zero query has `Δ = 0`; every byte is then set to 0 and the score is exactly `s_m`. The cast `as u8` saturates, so an entry that float rounding pushed to 255.0001 is 255. The code divides by `Δ` rather than multiplying by a precomputed `1/Δ`: the reciprocal is rounded once and the product again, which can move a value that sits almost exactly half-way between two integers to the wrong side; one division is correctly rounded. It is 1,024 divisions per query.
 
-**Invariants.** The fields of `LutU8` and `LutF32` are private (read through `tables()`, `delta()`, `c()`), so only `quantise` can build a `LutU8`, and it asserts what the kernels rely on: a positive, **even** number of tables (the AVX2 kernel loads two per register; an odd count would leave the last one unread), at most `MAX_DIM / 4` of them (the u16 sums cannot wrap, section 6), and finite `Δ`, `C` and `C + Δ·255·(D/4)` (section 8).
+**Invariants.** The fields of `LutU8` and `LutF32` are private (only `delta()` is exposed, for reports), so only `quantise` can build a `LutU8`, and it asserts what the kernels rely on: a positive, **even** number of tables (the AVX2 kernel loads two per register; an odd count would leave the last one unread), at most `MAX_DIM / 4` of them (the u16 sums cannot wrap, section 6), and finite `Δ`, `C` and `C + Δ·255·(D/4)` (section 8).
 
 ## 6. Why u16 sums, and how much room there is
 
@@ -244,7 +244,7 @@ Same integer sums, same two FMAs, same comparison. Three things change.
 
 **Detection.** `Kernel::available` offers AVX2 only if `avx2`, `fma` and `f16c` are all detected. Without them the scalar kernel runs; its `mul_add` is still a true fused operation (a library call when the CPU has no FMA), so results do not change, only speed.
 
-**Status: UNTESTED. Compiled, never executed.** This machine has no Rosetta 2 and no other x86 emulator, so not one instruction of the AVX2 path has run, and nothing in this document about it is backed by a test result. It type-checks and builds without warnings for `x86_64-apple-darwin` (`cargo check --release --target x86_64-apple-darwin --all-targets`, with `RUSTFLAGS="-C target-cpu=x86-64"` because the repository's `target-cpu=native` does not apply to a cross target). It gets its first run on the Linux machine in PLAN's P2: the tests that pin NEON to the scalar kernel loop over `Kernel::available()`, so `cargo test --release` there covers AVX2 with no new test code, and `the_scalar_kernel_is_always_available_and_detect_picks_the_last` asserts that AVX2 is offered exactly when `avx2`, `fma` and `f16c` are all detected. Until then, treat it as a draft.
+**Status: tested on x86.** The AVX2 path was written and type-checked on the Mac (`cargo check --release --target x86_64-apple-darwin --all-targets`) and first executed on the AMD EPYC 7443P of P2 ([p2.md](../results/p2.md)). The tests that pin NEON to the scalar kernel loop over `Kernel::available()`, so `cargo test --release` there covered AVX2 with no new test code: all of them pass, and `the_scalar_kernel_is_always_available_and_detect_picks_the_last` asserts that AVX2 is offered exactly when `avx2`, `fma` and `f16c` are all detected. End to end, the EPYC's top-50 at nprobe 220, k′ 2,000 equals the M5's NEON top-50, row for row, on all 28,273 sub-queries.
 
 ## 10. Dispatch
 
@@ -254,7 +254,7 @@ Same integer sums, same two FMAs, same comparison. Three things change.
 
 ## 11. Every `unsafe`, justified
 
-There are ten `unsafe` blocks, of two kinds. Since Rust 1.86 a `#[target_feature]` function can be a safe `fn`, and since 1.87 the intrinsics that take no pointers are safe to call inside one, so the arithmetic (`TBL`, adds, FMAs, compares) needs no `unsafe` at all. `Cargo.toml` therefore declares `rust-version = "1.87"`. (That is the floor this file needs; the crate has only been built with 1.100, so nothing older has been tried.)
+There are ten `unsafe` blocks, of two kinds. Since Rust 1.86 a `#[target_feature]` function can be a safe `fn`, and since 1.87 the intrinsics that take no pointers are safe to call inside one, so the arithmetic (`TBL`, adds, FMAs, compares) needs no `unsafe` at all. The NEON f16 conversion (`vcvt_f32_f16`, `vreinterpret_f16_u16`) is stable since 1.94, which is why `Cargo.toml` declares `rust-version = "1.94"`. (The crate has only been built with 1.100, so nothing older has been tried.)
 
 **Kind 1: loads and stores through raw pointers (6).** The intrinsic reads or writes a fixed number of bytes at a pointer; the claim to defend is that those bytes are inside a live slice.
 
@@ -281,7 +281,7 @@ Everything else, including the survivor loops and the indexing `ids[start + t]`,
 | 2 | `LutF32::score`, `score_block` | equal to 1e-4 (float rounding) | `f32_tables_equal_the_estimator` |
 | 3 | scalar u8 kernel | within `32Δα′`; RMS `≈ 2.31Δα′` | `u8_error_is_within_the_hard_bound`, `u8_error_rms_matches_the_uniform_rounding_model` |
 | 4 | NEON | bit-identical: 32 scores and the survivor mask per block, and whole scans | `simd_kernels_are_bit_identical_to_scalar_u8`, `simd_kernels_agree_at_other_dimensions`, `kernels_agree_on_random_lists` |
-| 5 | AVX2 | the same tests, when run on x86 | (not yet run) |
+| 5 | AVX2 | the same tests, run on x86 | the same tests (pass on the EPYC of P2) |
 
 What the bit-identity tests cover:
 
@@ -342,6 +342,8 @@ The recorded run:
 
 Units: G codes/s/core. For scale, the f32 estimator on row-major codes (rung 1) does 0.011. Table build: 1.4 µs per query (1.4 to 1.8 across invocations), allocations included.
 
+**AVX2, on the EPYC 7443P of P2** (pinned, one core; cycles assume 4.04 GHz; [p2.md](../results/p2.md)): kernel 0.537 G codes/s in L2 and 0.476 from DRAM; scan with the append buffer 0.367 and 0.466; scalar u8 0.032. A read-only pass over the same blocks runs at 27.3 GB/s against the kernel's 15 to 17, so the x86 scan is compute-bound too.
+
 - **"Kernel only"** scans into a heap whose threshold is +∞: every code is scored and compared, none is pushed.
 - **"Scan"** includes the heap. In the L2 case each pass is one simulated nprobe-32 query: a fresh heap and 32 distinct lists (32,768 codes), so no code meets the same heap twice. In the DRAM case one heap sees 4.1 M codes and almost nothing is pushed after the start.
 - **Cycles per code are derived**, not measured: `4.4e9 / (codes per second)`. macOS has no unprivileged cycle counter on Apple silicon. If the cores ran below 4.4 GHz during the run, which the load makes likely, the true count is lower.
@@ -360,13 +362,12 @@ Units: G codes/s/core. For scale, the f32 estimator on row-major codes (rung 1) 
 
 ## 15. What is not done
 
-- **AVX2 is untested: it has never run** (section 9). First execution is planned for the Linux machine in P2.
 - **The 0.5 G codes/s exit is not established** (section 14): the kernel alone is at the line, the scan with its heap is at 0.20.
 - **The clock is assumed**, so cycles per code are nominal (section 14).
 - **No hardware prefetch hints and no 64-byte alignment** of the blocks. The DRAM numbers suggest the hardware prefetcher keeps up with a sequential scan; alignment was not measured.
 - **Allocation.** Fixed in B4: the tables are rebuilt in place (`LutF32::fill`, `LutU8::requantise`) inside a per-worker `Scratch`, and the query path makes no allocator call ([search.md](search.md) §2). `LutU8::new` still exists for tests and tools and allocates.
 - **The f16 → f32 conversion on aarch64 needs `fp16`** (ARMv8.2). Every Apple silicon chip and every recent server ARM core has it; on a CPU without it the scalar kernel is used.
-- **Several queries per block** is T4: `Kernel::scan_list_round` scores each block for all the queries of a round that probe the list, with three loop nests (`RoundLoop`); the NEON `score_block_multi` loads and splits each nibble vector once for four queries. Bit-identical per query to `scan_list` (`round_kernels_are_bit_identical_to_single`). Design and measurements: [batch.md](batch.md) §3. AVX2 has the block-outer nest only, unrun like the rest of AVX2.
+- **Several queries per block** is T4: `Kernel::scan_list_round` scores each block for all the queries of a round that probe the list, with three loop nests (`RoundLoop`); the NEON `score_block_multi` loads and splits each nibble vector once for four queries. Bit-identical per query to `scan_list` (`round_kernels_are_bit_identical_to_single`). Design and measurements: [batch.md](batch.md) §3. AVX2 has the block-outer nest only: `RoundLoop::Interleaved` runs block-outer there.
 - **Scalar u8 is not tuned.** It is a reference: 64 dependent table reads per code, about ten times slower than NEON.
 
 ## 16. Questions an interviewer might ask

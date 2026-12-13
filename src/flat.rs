@@ -1,5 +1,6 @@
-//! Exact (brute-force) inner-product search. This is the oracle every other
-//! index is measured against, so it favours being obviously correct.
+//! Exact (brute-force) inner-product search: ground truth (`gt`, `bench flat`)
+//! and the oracle every index is tested against, so it favours being obviously
+//! correct.
 
 use crate::io::{Matrix, Rows};
 use crate::topk::{Hit, TopK};
@@ -137,7 +138,8 @@ mod tests {
 
     #[test]
     fn finds_itself_first() {
-        let base = Matrix::new(2, vec![1.0, 0.0, 0.0, 1.0, 0.7071, 0.7071]);
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let base = Matrix::new(2, vec![1.0, 0.0, 0.0, 1.0, h, h]);
         let hits = search(&base, &[0.0, 1.0], 2);
         assert_eq!(hits[0].id, 1);
         assert_eq!(hits[1].id, 2);

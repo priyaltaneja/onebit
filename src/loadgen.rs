@@ -1,6 +1,8 @@
-//! Open-loop load generator core (PLAN §4.2). The binary `src/bin/load.rs`
-//! is only argument parsing and file output around this module, so everything
-//! that affects a measurement can be unit-tested here.
+//! Open-loop load generator core: precomputed arrival schedules, a server of
+//! `c` workers behind one queue (with a queue discipline, admission control
+//! and grouped dequeue), and one timestamped record per sub-query. The binary
+//! `src/bin/load.rs` is only argument parsing and file output around this
+//! module, so everything that affects a measurement can be unit-tested here.
 //!
 //! # The model
 //!
@@ -55,15 +57,15 @@
 //!
 //! Before the clock starts the generator allocates: one record slot per
 //! sub-query, the queue with capacity for every sub-query (FIFO) or every
-//! round (the round heap), the release inbox and heap with one entry per task. During the run threads only write
-//! into those. (Engines may still allocate internally; see `engine.rs`.)
+//! round (the round heap), the release inbox and heap with one entry per
+//! task. During the run threads only write into those. (Engines may still
+//! allocate internally; see `engine.rs`.)
 //!
-//! # Server policy (T1): queue discipline and admission control
+//! # Server policy: queue discipline and admission control
 //!
 //! The queue is a [`SchedQueue`]; [`Sched`] picks the order of service.
 //!
-//! - [`Sched::Fifo`]: sub-queries in enqueue order (the E1/E3 baseline; the
-//!   code path is the same `VecDeque` as before).
+//! - [`Sched::Fifo`]: sub-queries in enqueue order (the baseline).
 //! - [`Sched::RoundSrpt`]: adapted from Rein (Reda et al., EuroSys'17). Rein
 //!   schedules *multiget* requests in a key-value store: a multiget finishes
 //!   when its slowest operation does, and that is set by its **bottleneck**,
@@ -73,7 +75,7 @@
 //!   operation), and it hands the slack of non-bottleneck operations to
 //!   others. Here a round is the multiget, and everything is simpler: one
 //!   node holds the whole round, so the bottleneck *is* this queue, and a
-//!   sub-query costs nearly the same whatever it is (E3: work varies ~7%), so
+//!   sub-query costs nearly the same whatever it is (work varies ~7%), so
 //!   the bottleneck's size is just the **number of the round's sub-queries
 //!   not yet handed to a worker**. A worker therefore takes the next
 //!   sub-query of the round with the fewest unserved sub-queries, ties to the
@@ -134,19 +136,20 @@
 //! liveness rule, not a courtesy: the average only moves when a query is
 //! served, so if one stall pushed it above `deadline × c ÷ w`, a rule without
 //! the exception would shed every later round and never see the service
-//! time recover (found by replaying E3's traces: `results/t1/whatif.md` §2). A
-//! round that finds the queue empty is always admitted; its `w` services
-//! pull the average back by `(7/8)^w`. The EWMA (weight 1/8) is over completed services, so
-//! it follows the load-dependent service time E3 found. The estimate is a
-//! fluid one: it ignores the residual of the queries already on workers
-//! (under one service time) and the rounding of the last wave of `c` (under
-//! another), so an admitted round can finish up to two service times late
-//! even with exact service times. It also assumes FIFO. A shed round costs the server nothing: its records are
-//! flagged `shed`, completed at the decision instant (the agent's fast
-//! "busy" answer), and the task's next round is released a think time later.
-//! Partial rounds are never produced by admission.
+//! time recover (found by replaying recorded traces: `results/t1/whatif.md`
+//! §2). A round that finds the queue empty is always admitted; its `w`
+//! services pull the average back by `(7/8)^w`. The EWMA (weight 1/8) is over
+//! completed services, so it follows the load-dependent service time. The
+//! estimate is a fluid one: it ignores the residual of the queries already on
+//! workers (under one service time) and the rounding of the last wave of `c`
+//! (under another), so an admitted round can finish up to two service times
+//! late even with exact service times. It also assumes FIFO. A shed round
+//! costs the server nothing: its records are flagged `shed`, completed at the
+//! decision instant (the agent's fast "busy" answer), and the task's next
+//! round is released a think time later. Partial rounds are never produced by
+//! admission.
 //!
-//! # Grouped dequeue (T4): several sub-queries of one round per worker
+//! # Grouped dequeue: several sub-queries of one round per worker
 //!
 //! With [`RunCfg::group`] `= g > 1` a free worker takes the next sub-query
 //! under the discipline **plus up to `g − 1` more sub-queries of the same
@@ -176,8 +179,8 @@
 //! - **The service-time average of admission control** stays per sub-query:
 //!   a group of `n` contributes `n` samples of `service ÷ n`.
 //! - **Burst mode only.** Dispersed sub-queries arrive one at a time.
-//! - `g = 1` is the code path of every run before T4 ([`run`] does not enter
-//!   the grouped worker at all).
+//! - `g = 1` is the plain worker ([`run`] does not enter the grouped worker
+//!   at all).
 //!
 //! Each worker owns its group buffers (record indices, query references,
 //! work records, result counts), allocated for `g` before the clock starts;
@@ -190,8 +193,8 @@
 //! round takes `w` services, less the saving, instead of `⌈w/c⌉`), and any
 //! fixed `g` that does not cut the round into `c` parts either leaves a
 //! worker without a share of a fresh round or makes one worker's share
-//! longer than a FIFO wave. The replay of E3's traces shows the price: the
-//! median round is slower at every load (results/t4/whatif.md).
+//! longer than a FIFO wave. A replay of recorded traces shows the price: the
+//! median round is slower at every load (`results/t4/whatif.md`).
 //!
 //! The balanced split sizes the group **from the round, at the dequeue**
 //! ([`balanced_take`]): a round of `w` is cut, by position, into
@@ -201,9 +204,9 @@
 //! boundary. The partition is static: it depends on `(w, c)` and nothing
 //! else, not on the queue, the clock or which workers are free.
 //!
-//! - **It never waits, and never idles a worker while a part is queued.** The size is computed under
-//!   the queue lock from the head record's `(w, pos)`; the group is what is
-//!   queued. A part never holds more than `⌈w/c⌉` sub-queries and there are
+//! - **It never waits, and never idles a worker while a part is queued.**
+//!   The size is computed under the queue lock from the head record's
+//!   `(w, pos)`; the group is what is queued. A part never holds more than `⌈w/c⌉` sub-queries and there are
 //!   `min(c, w)` parts, so on an idle server every worker gets a share of a
 //!   fresh round (or one sub-query each when `w < c`), and no group holds
 //!   more sub-queries than the `⌈w/c⌉` waves FIFO needs for the round (a
@@ -295,6 +298,7 @@ use std::time::{Duration, Instant};
 pub struct Rng(u64);
 
 impl Rng {
+    /// A generator seeded with `seed`.
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }
@@ -306,6 +310,7 @@ impl Rng {
         r
     }
 
+    /// The next 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -322,7 +327,7 @@ impl Rng {
     /// Uniform in 0..n (multiply-shift; the bias is below 2^-32 for any n
     /// that fits in u32, far below anything a schedule can show).
     pub fn below(&mut self, n: usize) -> usize {
-        ((self.next_u64() >> 32) * n as u64 >> 32) as usize
+        (((self.next_u64() >> 32) * n as u64) >> 32) as usize
     }
 
     /// Exponential with the given mean (inverse-CDF sampling).
@@ -340,7 +345,9 @@ impl Rng {
 /// two fields optional).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Task {
+    /// `task_id` from the file.
     pub id: String,
+    /// Where the task came from (free text; may be empty).
     pub source: String,
     /// `rounds[r]` = indices into the query matrix issued together in round r.
     pub rounds: Vec<Vec<u32>>,
@@ -479,6 +486,7 @@ pub fn poisson_arrivals(rate_per_sec: f64, n: usize, rng: &mut Rng) -> Vec<u64> 
         .collect()
 }
 
+/// How a round's sub-queries arrive (module docs, "Two modes").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// A round's sub-queries are enqueued together; rounds chain on completion.
@@ -488,6 +496,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// The CLI / JSON name.
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Burst => "burst",
@@ -499,6 +508,7 @@ impl Mode {
 /// Think time between a round's completion and the next round's release.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Think {
+    /// Always this many ns.
     Fixed(u64),
     /// Exponential with this mean (ns).
     Exp(u64),
@@ -513,8 +523,10 @@ impl Think {
     }
 }
 
+/// What [`Plan::build`] needs besides the tasks.
 #[derive(Debug, Clone)]
 pub struct PlanCfg {
+    /// Burst or dispersed arrivals.
     pub mode: Mode,
     /// Offered load in sub-queries per second (long-run average). The task
     /// arrival rate is this divided by the mean number of sub-queries per task.
@@ -524,6 +536,7 @@ pub struct PlanCfg {
     /// Think time for tasks that carry none of their own
     /// ([`Task::think_ns`]). A task with recorded think times uses those.
     pub think: Think,
+    /// Seed of every random stream of the plan.
     pub seed: u64,
 }
 
@@ -533,6 +546,7 @@ pub struct PlanCfg {
 pub struct QueryPlan {
     /// Task instance (unique within the run).
     pub task: u32,
+    /// Round number within the task.
     pub round_idx: u32,
     /// Position inside the round.
     pub pos: u32,
@@ -547,9 +561,13 @@ pub struct QueryPlan {
 /// [`Plan::queries`].
 #[derive(Debug, Clone, Copy)]
 pub struct RoundPlan {
+    /// Record index of the round's first sub-query.
     pub first_rec: u32,
+    /// Sub-queries in the round (`w`).
     pub len: u32,
+    /// Task instance.
     pub task: u32,
+    /// Round number within the task.
     pub round_idx: u32,
     /// Think time before this round is released (0 for a task's first round).
     pub think_before_ns: u64,
@@ -561,16 +579,22 @@ pub struct RoundPlan {
 /// `first_rec .. first_rec + len`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {
+    /// Intended time, ns from the run start.
     pub t_ns: u64,
+    /// First record enqueued.
     pub first_rec: u32,
+    /// Records enqueued.
     pub len: u32,
 }
 
 /// Everything about a run that is decided before the clock starts.
 #[derive(Debug, Clone)]
 pub struct Plan {
+    /// Burst or dispersed arrivals.
     pub mode: Mode,
+    /// Every sub-query; the index is the record index.
     pub queries: Vec<QueryPlan>,
+    /// Every round, tasks in order.
     pub rounds: Vec<RoundPlan>,
     /// The precomputed, time-sorted schedule.
     /// - Burst: one event per task (its first round, at the task's arrival).
@@ -591,6 +615,8 @@ pub fn tasks_for_duration(tasks: &[Task], query_rate: f64, secs: f64) -> usize {
 }
 
 impl Plan {
+    /// Lay out `cfg.n_tasks` task instances and precompute the arrival
+    /// schedule and think times from `cfg.seed`.
     pub fn build(tasks: &[Task], cfg: &PlanCfg) -> Plan {
         assert!(!tasks.is_empty(), "no tasks");
         assert!(cfg.n_tasks > 0, "n_tasks must be positive");
@@ -613,8 +639,8 @@ impl Plan {
                     round_idx: r as u32,
                     // A recorded gap wins over the configured distribution.
                     // The generator's stream is only advanced for rounds that
-                    // sample from it, so a file without `think_ms` produces
-                    // the same plan as before the field existed.
+                    // sample from it, so recorded gaps do not shift the
+                    // samples of other tasks.
                     think_before_ns: match (r, &t.think_ns) {
                         (0, _) => 0,
                         (_, Some(recorded)) => {
@@ -661,10 +687,12 @@ impl Plan {
         Plan { mode: cfg.mode, queries, rounds, events, task_arrival_ns, task_src }
     }
 
+    /// Sub-queries in the plan.
     pub fn n_queries(&self) -> usize {
         self.queries.len()
     }
 
+    /// Task instances in the plan.
     pub fn n_tasks(&self) -> usize {
         self.task_src.len()
     }
@@ -686,6 +714,7 @@ pub fn set_thread_qos_interactive() -> bool {
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) == 0 }
 }
 
+/// Not macOS: no QoS class to set.
 #[cfg(not(target_os = "macos"))]
 pub fn set_thread_qos_interactive() -> bool {
     false
@@ -702,13 +731,14 @@ pub fn pin_to_core(core: usize) -> bool {
     }
 }
 
+/// Not Linux: no pinning.
 #[cfg(not(target_os = "linux"))]
 pub fn pin_to_core(_core: usize) -> bool {
     false
 }
 
 // ---------------------------------------------------------------------------
-// Server policy: queue discipline and admission (T1; see the module docs)
+// Server policy: queue discipline and admission (see the module docs)
 // ---------------------------------------------------------------------------
 
 /// Order in which workers take sub-queries off the queue.
@@ -724,6 +754,7 @@ pub enum Sched {
 }
 
 impl Sched {
+    /// The CLI / JSON name.
     pub fn as_str(self) -> &'static str {
         match self {
             Sched::Fifo => "fifo",
@@ -744,6 +775,7 @@ pub enum Admit {
 }
 
 impl Admit {
+    /// The CLI / JSON name.
     pub fn as_str(self) -> &'static str {
         match self {
             Admit::None => "none",
@@ -756,7 +788,7 @@ impl Admit {
 /// put in one group (module docs, "Grouped dequeue").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GroupScope {
-    /// Only sub-queries of the round the discipline picked (the T4 baseline).
+    /// Only sub-queries of the round the discipline picked.
     #[default]
     Round,
     /// The next `g` sub-queries in discipline order, from any rounds.
@@ -764,6 +796,7 @@ pub enum GroupScope {
 }
 
 impl GroupScope {
+    /// The CLI / JSON name.
     pub fn as_str(self) -> &'static str {
         match self {
             GroupScope::Round => "round",
@@ -776,8 +809,7 @@ impl GroupScope {
 /// docs, "Balanced groups").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupSplit {
-    /// Up to [`RunCfg::group`] queued sub-queries of the round: the T4
-    /// baseline.
+    /// Up to [`RunCfg::group`] queued sub-queries of the round.
     Fixed,
     /// The picked round's sub-queries up to the next boundary of its
     /// balanced partition over the workers ([`balanced_take`]), at most
@@ -786,6 +818,7 @@ pub enum GroupSplit {
 }
 
 impl GroupSplit {
+    /// The CLI / JSON name.
     pub fn as_str(self) -> &'static str {
         match self {
             GroupSplit::Fixed => "fixed",
@@ -939,13 +972,14 @@ impl SchedQueue {
         self.len
     }
 
+    /// Nothing queued.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     /// The next record to serve under the discipline **and up to `max − 1`
-    /// more records of the same round that are queued right now** (T4,
-    /// grouped dequeue). Fills `out` (cleared first) in service order and
+    /// more records of the same round that are queued right now** (grouped
+    /// dequeue). Fills `out` (cleared first) in service order and
     /// returns how many it took; 0 means the queue is empty. Never allocates
     /// as long as `out.capacity() >= max`.
     ///
@@ -1011,7 +1045,7 @@ impl SchedQueue {
     }
 
     /// The next `max` records to serve under the discipline, **whatever
-    /// their rounds** (T4, [`GroupScope::Queue`]): exactly what `max`
+    /// their rounds** ([`GroupScope::Queue`]): exactly what `max`
     /// consecutive [`SchedQueue::pop`]s would return, in that order, taken
     /// at once. Fills `out` (cleared first) and returns how many it took: all
     /// that is queued when that is fewer than `max`, 0 for an empty queue.
@@ -1103,10 +1137,12 @@ pub enum Idle {
     Spin,
 }
 
+/// How the server runs a plan.
 #[derive(Debug, Clone)]
 pub struct RunCfg {
     /// Worker threads `c`.
     pub workers: usize,
+    /// Results per query.
     pub k: usize,
     /// Records whose intended time is below this are flagged `warmup`.
     pub warmup_ns: u64,
@@ -1120,27 +1156,29 @@ pub struct RunCfg {
     /// deadline then only orders (EDF) and admits (shed-round), and quality
     /// does not depend on load.
     pub serve_late: bool,
+    /// Queue discipline.
     pub sched: Sched,
     /// [`Sched::RoundSrpt`]: ageing step per unserved sub-query (module docs).
     pub srpt_age_ns: u64,
+    /// Admission control.
     pub admit: Admit,
     /// [`Admit::ShedRound`]: service-time estimate before the first
     /// completion (0 = none: admit until a service time has been observed).
     pub service_init_ns: u64,
-    /// Grouped dequeue (T4): a worker takes up to this many queued
-    /// sub-queries of one round at once and answers them with one
-    /// [`Engine::search_round_counted`] call. 1 = one sub-query per dequeue,
-    /// the path of every run before T4. Burst mode only when above 1.
+    /// Grouped dequeue: a worker takes up to this many queued sub-queries of
+    /// one round at once and answers them with one
+    /// [`Engine::search_round_counted`] call. 1 = one sub-query per dequeue
+    /// (the plain worker). Burst mode only when above 1.
     pub group: usize,
     /// Grouped dequeue: whether a group is taken from one round (the
-    /// default, the T4 baseline) or from the whole queue in discipline
-    /// order. Ignored when `group` is 1.
+    /// default) or from the whole queue in discipline order. Ignored when `group` is 1.
     pub group_scope: GroupScope,
     /// Grouped dequeue: `group` sub-queries per dequeue (the default), or
     /// the round's balanced split over the workers with `group` as the cap
     /// (module docs, "Balanced groups"; round scope only). Ignored when
     /// `group` is 1.
     pub group_split: GroupSplit,
+    /// What an idle worker does.
     pub idle: Idle,
     /// macOS: raise worker and dispatcher threads to QOS_CLASS_USER_INTERACTIVE.
     pub qos: bool,
@@ -1150,6 +1188,8 @@ pub struct RunCfg {
 }
 
 impl RunCfg {
+    /// Defaults: k 10, FIFO, no deadline, no admission, no grouping, parked
+    /// workers, QoS on, no pinning.
     pub fn new(workers: usize) -> Self {
         Self {
             workers,
@@ -1182,12 +1222,16 @@ pub struct Record {
     pub t_dequeue_ns: u64,
     /// When the worker finished it.
     pub t_done_ns: u64,
+    /// Worker that served it.
     pub worker: u32,
+    /// Results returned.
     pub n_results: u32,
+    /// Dequeued past its deadline and not searched.
     pub dropped: bool,
     /// The round was rejected at release (admission control): never queued,
     /// `t_dequeue = t_done = t_enqueue` = the instant of the "busy" answer.
     pub shed: bool,
+    /// Intended before the end of the warm-up.
     pub warmup: bool,
     /// Sub-queries answered together with this one, itself included: 1
     /// without grouped dequeue, 0 for a shed record (never served). With
@@ -1197,9 +1241,11 @@ pub struct Record {
     /// Lists the group loaded (`GroupWork::list_loads`): the same number on
     /// every member. Equal to `work.lists_probed` for an ungrouped record.
     pub group_list_loads: u32,
+    /// The engine's work and stage times.
     pub work: WorkRecord,
 }
 
+/// What [`run`] returns.
 pub struct RunOutput {
     /// One record per sub-query, in [`Plan::queries`] order.
     pub records: Vec<Record>,
@@ -1355,15 +1401,7 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
         let t_done = ns_since(epoch);
         if cfg.admit != Admit::None && !expired {
             // Only when admission needs it, so the baseline path is untouched.
-            let mut e = sh.ewma_service.load(Ordering::Relaxed);
-            while let Err(seen) = sh.ewma_service.compare_exchange_weak(
-                e,
-                ewma_step(e, t_done - t_dequeue),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                e = seen;
-            }
+            ewma_add(&sh.ewma_service, t_done - t_dequeue);
         }
 
         slot.t_dequeue.store(t_dequeue, Ordering::Relaxed);
@@ -1371,30 +1409,35 @@ fn worker_loop<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, queries: &Ma
         slot.worker.store(wid, Ordering::Relaxed);
         slot.n_results.store(n_results as u32, Ordering::Relaxed);
         slot.dropped.store(expired, Ordering::Relaxed);
-        slot.lists_probed.store(work.lists_probed, Ordering::Relaxed);
-        slot.codes_scanned.store(work.codes_scanned, Ordering::Relaxed);
-        slot.largest_list.store(work.largest_list, Ordering::Relaxed);
-        slot.candidates.store(work.candidates, Ordering::Relaxed);
-        slot.tier2_reads.store(work.tier2_reads, Ordering::Relaxed);
-        slot.centroid_ns.store(work.centroid_ns, Ordering::Relaxed);
-        slot.lut_ns.store(work.lut_ns, Ordering::Relaxed);
-        slot.scan_ns.store(work.scan_ns, Ordering::Relaxed);
-        slot.rerank_ns.store(work.rerank_ns, Ordering::Relaxed);
+        store_work(slot, &work);
 
         if plan.mode == Mode::Burst {
-            // Round bookkeeping. Every worker publishes its t_done *before*
-            // decrementing, so whoever takes the counter to zero reads the
-            // true maximum: the instant the round completed.
-            let g = qp.round_gid as usize;
-            sh.round_done_max[g].fetch_max(t_done, Ordering::SeqCst);
-            if sh.round_remaining[g].fetch_sub(1, Ordering::SeqCst) == 1 && plan.rounds[g].has_next {
-                let round_done = sh.round_done_max[g].load(Ordering::SeqCst);
-                let release = round_done + plan.rounds[g + 1].think_before_ns;
-                let mut inbox = sh.inbox.lock().unwrap();
-                inbox.push((release, g as u32 + 1)); // capacity reserved: no allocation
-                sh.inbox_len.store(inbox.len(), Ordering::Release);
-            }
+            finish_member(sh, plan, rec, t_done);
         }
+    }
+}
+
+/// Copy an engine's work record into a record slot.
+#[inline]
+fn store_work(slot: &Slot, work: &WorkRecord) {
+    slot.lists_probed.store(work.lists_probed, Ordering::Relaxed);
+    slot.codes_scanned.store(work.codes_scanned, Ordering::Relaxed);
+    slot.largest_list.store(work.largest_list, Ordering::Relaxed);
+    slot.candidates.store(work.candidates, Ordering::Relaxed);
+    slot.tier2_reads.store(work.tier2_reads, Ordering::Relaxed);
+    slot.centroid_ns.store(work.centroid_ns, Ordering::Relaxed);
+    slot.lut_ns.store(work.lut_ns, Ordering::Relaxed);
+    slot.scan_ns.store(work.scan_ns, Ordering::Relaxed);
+    slot.rerank_ns.store(work.rerank_ns, Ordering::Relaxed);
+}
+
+/// Fold one service-time sample into the shared average ([`ewma_step`]),
+/// lock-free: workers finishing at the same time all land.
+#[inline]
+fn ewma_add(ewma: &AtomicU64, sample_ns: u64) {
+    let mut e = ewma.load(Ordering::Relaxed);
+    while let Err(seen) = ewma.compare_exchange_weak(e, ewma_step(e, sample_ns), Ordering::Relaxed, Ordering::Relaxed) {
+        e = seen;
     }
 }
 
@@ -1500,17 +1543,12 @@ fn worker_loop_grouped<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, quer
             // service time shared equally.
             let sample = (t_done - t_dequeue) / n as u64;
             for _ in 0..n {
-                let mut e = sh.ewma_service.load(Ordering::Relaxed);
-                while let Err(seen) =
-                    sh.ewma_service.compare_exchange_weak(e, ewma_step(e, sample), Ordering::Relaxed, Ordering::Relaxed)
-                {
-                    e = seen;
-                }
+                ewma_add(&sh.ewma_service, sample);
             }
         }
 
         for (i, &rec) in recs.iter().enumerate() {
-            let (slot, work) = (&sh.slots[rec as usize], &works[i]);
+            let slot = &sh.slots[rec as usize];
             slot.t_dequeue.store(t_dequeue, Ordering::Relaxed);
             slot.t_done.store(t_done, Ordering::Relaxed);
             slot.worker.store(wid, Ordering::Relaxed);
@@ -1518,18 +1556,10 @@ fn worker_loop_grouped<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, quer
             slot.dropped.store(expired, Ordering::Relaxed);
             slot.group.store(n as u32, Ordering::Relaxed);
             slot.group_list_loads.store(group_work.list_loads, Ordering::Relaxed);
-            slot.lists_probed.store(work.lists_probed, Ordering::Relaxed);
-            slot.codes_scanned.store(work.codes_scanned, Ordering::Relaxed);
-            slot.largest_list.store(work.largest_list, Ordering::Relaxed);
-            slot.candidates.store(work.candidates, Ordering::Relaxed);
-            slot.tier2_reads.store(work.tier2_reads, Ordering::Relaxed);
-            slot.centroid_ns.store(work.centroid_ns, Ordering::Relaxed);
-            slot.lut_ns.store(work.lut_ns, Ordering::Relaxed);
-            slot.scan_ns.store(work.scan_ns, Ordering::Relaxed);
-            slot.rerank_ns.store(work.rerank_ns, Ordering::Relaxed);
+            store_work(slot, &works[i]);
         }
 
-        // Round bookkeeping as in `worker_loop`, for n members at once
+        // Round bookkeeping as in `finish_member`, for n members at once
         // (grouping is burst-only, so there always is a round to chain).
         sh.round_done_max[round].fetch_max(t_done, Ordering::SeqCst);
         if sh.round_remaining[round].fetch_sub(n as u32, Ordering::SeqCst) == n as u32 && plan.rounds[round].has_next {
@@ -1546,12 +1576,12 @@ fn worker_loop_grouped<E: Engine>(sh: &Shared, ready: &Barrier, engine: &E, quer
 }
 
 /// Book one finished (or dropped) sub-query to its round, and release the
-/// task's next round when it was the round's last: the bookkeeping of
-/// [`worker_loop`], for a member of a cross-round group.
+/// task's next round when it was the round's last (burst mode).
 fn finish_member(sh: &Shared, plan: &Plan, rec: u32, t_done: u64) {
     let round = plan.queries[rec as usize].round_gid as usize;
-    // Published before the decrement, so whoever takes the counter to zero
-    // reads the true maximum.
+    // Every worker publishes its t_done *before* decrementing, so whoever
+    // takes the counter to zero reads the true maximum: the instant the
+    // round completed.
     sh.round_done_max[round].fetch_max(t_done, Ordering::SeqCst);
     if sh.round_remaining[round].fetch_sub(1, Ordering::SeqCst) == 1 && plan.rounds[round].has_next {
         let round_done = sh.round_done_max[round].load(Ordering::SeqCst);
@@ -1617,16 +1647,11 @@ fn serve_cross_round_group<'q, E: Engine>(
         // Per sub-query, as in the round-scope worker.
         let sample = (t_done - t_dequeue) / n as u64;
         for _ in 0..n {
-            let mut e = sh.ewma_service.load(Ordering::Relaxed);
-            while let Err(seen) =
-                sh.ewma_service.compare_exchange_weak(e, ewma_step(e, sample), Ordering::Relaxed, Ordering::Relaxed)
-            {
-                e = seen;
-            }
+            ewma_add(&sh.ewma_service, sample);
         }
     }
     for (i, &rec) in recs.iter().enumerate() {
-        let (slot, work) = (&sh.slots[rec as usize], &works[i]);
+        let slot = &sh.slots[rec as usize];
         slot.t_dequeue.store(t_dequeue, Ordering::Relaxed);
         slot.t_done.store(t_done, Ordering::Relaxed);
         slot.worker.store(wid, Ordering::Relaxed);
@@ -1634,15 +1659,7 @@ fn serve_cross_round_group<'q, E: Engine>(
         slot.dropped.store(false, Ordering::Relaxed);
         slot.group.store(n as u32, Ordering::Relaxed);
         slot.group_list_loads.store(group_work.list_loads, Ordering::Relaxed);
-        slot.lists_probed.store(work.lists_probed, Ordering::Relaxed);
-        slot.codes_scanned.store(work.codes_scanned, Ordering::Relaxed);
-        slot.largest_list.store(work.largest_list, Ordering::Relaxed);
-        slot.candidates.store(work.candidates, Ordering::Relaxed);
-        slot.tier2_reads.store(work.tier2_reads, Ordering::Relaxed);
-        slot.centroid_ns.store(work.centroid_ns, Ordering::Relaxed);
-        slot.lut_ns.store(work.lut_ns, Ordering::Relaxed);
-        slot.scan_ns.store(work.scan_ns, Ordering::Relaxed);
-        slot.rerank_ns.store(work.rerank_ns, Ordering::Relaxed);
+        store_work(slot, &works[i]);
     }
     // After every member's record is written: a round may complete here and
     // its successor be released.
@@ -1841,8 +1858,7 @@ fn records_of(sh: &Shared, cfg: &RunCfg) -> Vec<Record> {
 /// Blocks until every sub-query has completed. The calling thread becomes the
 /// dispatcher; `cfg.workers` scoped threads are the server.
 pub fn run<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg) -> RunOutput {
-    // `group = 1` never enters the grouped worker: the path of every run
-    // before T4, instruction for instruction.
+    // `group = 1` never enters the grouped worker.
     run_with(engine, queries, plan, cfg, cfg.group > 1)
 }
 
@@ -1912,12 +1928,16 @@ fn run_with<E: Engine>(engine: &E, queries: &Matrix, plan: &Plan, cfg: &RunCfg, 
 /// Result of a closed-loop saturation run.
 #[derive(Debug, Clone, Copy)]
 pub struct Saturation {
+    /// Worker threads.
     pub workers: usize,
+    /// Mean busy time per worker.
     pub secs: f64,
+    /// Queries completed.
     pub queries: u64,
     /// Maximum sustainable throughput: completed queries per second with all
     /// `c` workers busy back to back. `ρ` is defined as a fraction of this.
     pub qps: f64,
+    /// Busy time per completed query.
     pub mean_service_ns: f64,
 }
 
@@ -1967,6 +1987,7 @@ pub fn saturate<E: Engine>(engine: &E, queries: &Matrix, cfg: &RunCfg, dur: Dura
 // Output
 // ---------------------------------------------------------------------------
 
+/// Header row of [`write_csv`].
 pub const CSV_HEADER: &str = "task,task_id,round_idx,pos,query_idx,worker,warmup,dropped,\
 t_intended_ns,t_enqueue_ns,t_dequeue_ns,t_done_ns,think_before_ns,n_results,\
 lists_probed,codes_scanned,largest_list,centroid_ns,scan_ns,lut_ns,candidates,tier2_reads,rerank_ns,shed,\
@@ -2450,7 +2471,7 @@ mod tests {
         assert!(lines[6].contains(",1000,"));
     }
 
-    // --- T1: queue disciplines ------------------------------------------------
+    // --- Queue disciplines ------------------------------------------------
 
     /// Push `(release, first, len)` rounds, then drain.
     fn drain(q: &mut SchedQueue) -> Vec<u32> {
@@ -2524,7 +2545,7 @@ mod tests {
 
     #[test]
     fn uniform_width_makes_all_three_disciplines_identical() {
-        // The finding that decides what T1 can gain: with one width (and
+        // The finding that bounds what a discipline can gain: with one width (and
         // rounds pushed in release order, as the dispatcher does), FIFO, SRPT
         // (pure or aged) and EDF hand out records in exactly the same order,
         // under any interleaving of arrivals and services.
@@ -2598,7 +2619,7 @@ mod tests {
         assert_eq!(aged.capacity(), 2_048, "the round heap never grew");
     }
 
-    // --- T1: admission control ------------------------------------------------
+    // --- Admission control ------------------------------------------------
 
     #[test]
     fn shedding_is_a_pure_function_of_the_state() {
@@ -2697,7 +2718,7 @@ mod tests {
         assert_eq!(out.inbox_capacity.0, out.inbox_capacity.1);
     }
 
-    // --- T1: the disciplines inside a run -------------------------------------
+    // --- The disciplines inside a run -------------------------------------
 
     #[test]
     fn every_discipline_completes_a_run_without_growing_its_queue() {
@@ -2745,7 +2766,7 @@ mod tests {
         assert!(narrow < wide, "SRPT: the narrow round passes");
     }
 
-    // --- T4: grouped dequeue ----------------------------------------------------
+    // --- Grouped dequeue ----------------------------------------------------
 
     /// Drain a queue in groups of at most `g`.
     fn drain_groups(q: &mut SchedQueue, g: usize, round_of: &[u32]) -> Vec<Vec<u32>> {
@@ -3225,7 +3246,7 @@ mod tests {
         assert!(!queue.group_buffers_grew);
     }
 
-    // --- T4 fix: the balanced split (GroupSplit::Balanced) -----------------------
+    // --- The balanced split (GroupSplit::Balanced) -----------------------
 
     /// The parts `balanced_take` cuts a round into, walking from position 0.
     fn parts_of(w: usize, c: usize, cap: usize) -> Vec<usize> {
@@ -3241,7 +3262,7 @@ mod tests {
 
     #[test]
     fn the_balanced_parts_are_min_c_w_in_number_sum_to_w_and_differ_by_at_most_one() {
-        // The two shapes of the T4 grid, three workers.
+        // The two round widths of the batched-scan grid, three workers.
         assert_eq!(parts_of(4, 3, 4), [2, 1, 1]);
         assert_eq!(parts_of(8, 3, 4), [3, 3, 2]);
         for w in 1..=48usize {
@@ -3466,7 +3487,7 @@ mod tests {
         let out = run(&engine, &dummy_queries(10), &p, &cfg);
         assert!(out.records.iter().all(|r| r.group == 1 && r.group_list_loads == r.work.lists_probed && !r.dropped));
         assert!(!out.group_buffers_grew);
-        assert_eq!(RunCfg::new(3).group_split, GroupSplit::Fixed, "the default is the T4 baseline");
+        assert_eq!(RunCfg::new(3).group_split, GroupSplit::Fixed, "the default is a fixed group size");
         assert_eq!((GroupSplit::Fixed.as_str(), GroupSplit::Balanced.as_str()), ("fixed", "balanced"));
     }
 
@@ -3479,7 +3500,7 @@ mod tests {
         run(&NullEngine::new(Duration::from_micros(5)), &dummy_queries(10), &p, &cfg);
     }
 
-    // --- T4, idea 1: cross-round groups (GroupScope::Queue) ----------------------
+    // --- Cross-round groups (GroupScope::Queue) ----------------------
 
     #[test]
     fn a_cross_round_group_is_the_next_g_pops_under_every_discipline() {
@@ -3617,7 +3638,7 @@ mod tests {
 
     #[test]
     fn aged_srpt_with_cross_round_groups_cannot_starve_a_wide_round() {
-        // The starvation test of T1 with grouped service: X (8 sub-queries,
+        // The starvation test of round-SRPT with grouped service: X (8 sub-queries,
         // released at 0) against one narrow round (2) every 1,000 ns, one
         // group of up to 4 served per two arrivals (the narrow rounds alone
         // saturate the server).
@@ -3799,7 +3820,7 @@ mod tests {
                 assert!(!round.group_buffers_grew);
             }
         }
-        assert_eq!(RunCfg::new(3).group_scope, GroupScope::Round, "the default is the T4 baseline");
+        assert_eq!(RunCfg::new(3).group_scope, GroupScope::Round, "the default is round scope");
     }
 
     #[test]

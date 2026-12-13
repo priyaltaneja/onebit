@@ -38,7 +38,7 @@ pub trait Rows: Sync {
     fn dim(&self) -> usize;
     /// Write row `i` into `out` (`out.len() == self.dim()`), as f32.
     fn row_into(&self, i: usize, out: &mut [f32]);
-
+    /// Whether there are no rows.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -52,19 +52,23 @@ pub struct Matrix {
 }
 
 impl Matrix {
+    /// Wrap row-major `data`; its length must be a multiple of `dim`.
     pub fn new(dim: usize, data: Vec<f32>) -> Self {
-        assert!(dim > 0 && data.len() % dim == 0, "data length must be a multiple of dim");
+        assert!(dim > 0 && data.len().is_multiple_of(dim), "data length must be a multiple of dim");
         Self { dim, data }
     }
 
+    /// Number of rows.
     pub fn len(&self) -> usize {
         self.data.len() / self.dim
     }
 
+    /// Whether the matrix has no rows.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
+    /// Row `i`.
     #[inline]
     pub fn row(&self, i: usize) -> &[f32] {
         &self.data[i * self.dim..(i + 1) * self.dim]
@@ -87,7 +91,7 @@ impl Matrix {
         Matrix::new(d, out)
     }
 
-    /// First `n` rows (cheap way to run on a subset while developing).
+    /// A copy of the first `n` rows (all of them if there are fewer).
     pub fn head(&self, n: usize) -> Matrix {
         let n = n.min(self.len());
         Matrix::new(self.dim, self.data[..n * self.dim].to_vec())
@@ -136,7 +140,7 @@ impl F16Matrix {
         let file = File::open(path)?;
         let bytes = file.metadata()?.len() as usize;
         let row_bytes = 2 * dim;
-        if bytes == 0 || bytes % row_bytes != 0 {
+        if bytes == 0 || !bytes.is_multiple_of(row_bytes) {
             return Err(invalid(format!(
                 "{}: size {bytes} is not a positive multiple of the row size {row_bytes} (dim {dim})",
                 path.display()
@@ -153,7 +157,7 @@ impl F16Matrix {
     }
 
     /// Map `path`, taking its shape from the `meta.json` next to it (the
-    /// sidecar written by `scripts/embed.py`). See [`shape_from_meta`].
+    /// sidecar written by `scripts/embed.py`). See [`shape_from_meta_file`].
     ///
     /// The row count in the sidecar must match the file. A file cut short at
     /// a row boundary (an interrupted copy, a half-finished concatenation)
@@ -224,28 +228,22 @@ impl Rows for F16Matrix {
     }
 }
 
-/// Look up `(rows, dim)` of the f16 file `path` in the `meta.json` that sits
-/// in the same directory. Three layouts exist (docs/data.md, docs/workloads.md):
+/// Look up `(rows, dim)` of the f16 file `path` in the sidecar `meta_path`.
+/// The entry is found by the *file name* of `path`. Three layouts exist
+/// (docs/data.md, docs/workloads.md):
 ///
 /// - base files: `"n": 8841823, "dims": {"base256.f16": 256, ...}`: one row
 ///   count for the directory, dimensions keyed by file name;
 /// - query sets: `"dims": {"256": 256, ...}` plus
 ///   `"sets": {"dev": {"n": 6980, "files": {"256": "dev.256.f16"}}}`: the file
 ///   name is found under a set, which gives the row count and the key into
-///   `dims`.
-///
+///   `dims`;
 /// - workload query sets (`data/workloads/*/queries.meta.json`): `"n": 246812,
 ///   "dims": {"256": 256, ...}, "files": {"256": "queries.256.f16", ...}`: one
 ///   row count, the file name found under `files`, whose key indexes `dims`.
 ///
 /// Both numbers are required; a sidecar that does not mention the file, or
 /// has no row count for it, is an error rather than a guess.
-pub fn shape_from_meta(path: &Path) -> io::Result<(usize, usize)> {
-    shape_from_meta_file(path, &path.with_file_name("meta.json"))
-}
-
-/// [`shape_from_meta`] reading the sidecar at `meta_path`. The entry is still
-/// looked up by the *file name* of `path`.
 pub fn shape_from_meta_file(path: &Path, meta_path: &Path) -> io::Result<(usize, usize)> {
     let name = path
         .file_name()
@@ -298,7 +296,7 @@ fn records(buf: &[u8]) -> io::Result<(usize, usize)> {
     }
     let dim = dim as usize;
     let rec = 4 + 4 * dim;
-    if buf.len() % rec != 0 {
+    if !buf.len().is_multiple_of(rec) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("file size {} not a multiple of record size {rec}", buf.len()),
@@ -307,6 +305,7 @@ fn records(buf: &[u8]) -> io::Result<(usize, usize)> {
     Ok((dim, buf.len() / rec))
 }
 
+/// Read a whole `.fvecs` file into a [`Matrix`].
 pub fn read_fvecs(path: impl AsRef<Path>) -> io::Result<Matrix> {
     let buf = read_all(path.as_ref())?;
     let (dim, n) = records(&buf)?;
@@ -321,6 +320,7 @@ pub fn read_fvecs(path: impl AsRef<Path>) -> io::Result<Matrix> {
     Ok(Matrix::new(dim, data))
 }
 
+/// Read a whole `.ivecs` file, one `Vec` per record.
 pub fn read_ivecs(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u32>>> {
     let buf = read_all(path.as_ref())?;
     let (dim, _) = records(&buf)?;
@@ -330,6 +330,7 @@ pub fn read_ivecs(path: impl AsRef<Path>) -> io::Result<Vec<Vec<u32>>> {
         .collect())
 }
 
+/// Write `m` as `.fvecs`.
 pub fn write_fvecs(path: impl AsRef<Path>, m: &Matrix) -> io::Result<()> {
     let mut w = BufWriter::new(File::create(path)?);
     for i in 0..m.len() {
@@ -341,6 +342,7 @@ pub fn write_fvecs(path: impl AsRef<Path>, m: &Matrix) -> io::Result<()> {
     w.flush()
 }
 
+/// Write `rows` as `.ivecs`.
 pub fn write_ivecs(path: impl AsRef<Path>, rows: &[Vec<u32>]) -> io::Result<()> {
     let mut w = BufWriter::new(File::create(path)?);
     for r in rows {

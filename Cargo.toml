@@ -2,10 +2,10 @@
 name = "onebit"
 version = "0.1.0"
 edition = "2024"
-# 1.87: `std::arch` intrinsics that take no pointers are safe to call inside
-# `#[target_feature]` functions (kernel.rs relies on it; safe
-# `#[target_feature]` functions themselves are 1.86, edition 2024 is 1.85).
-rust-version = "1.87"
+# 1.94: the NEON f16 intrinsics in kernel.rs (`vcvt_f32_f16`). Also relied on:
+# safe `#[target_feature]` functions (1.86) and safe pointer-free intrinsics
+# inside them (1.87), let-chains (1.88).
+rust-version = "1.94"
 
 [dependencies]
 half = "2.7.1"
@@ -28,3 +28,12 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 debug = 1          # keep symbols so `samply` / Instruments profiles are readable
+
+# `as_chunks` (1.88) would replace `chunks_exact(N)` everywhere; the SIMD loops
+# keep `chunks_exact`, which their SAFETY comments are written against.
+[lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+
+# Module overviews link to the private functions they walk through.
+[lints.rustdoc]
+private_intra_doc_links = "allow"

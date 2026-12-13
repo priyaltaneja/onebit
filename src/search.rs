@@ -1,4 +1,4 @@
-//! The coded search path: milestones B2 and B4 of PLAN.md (§2.2, §2.5).
+//! The coded search path: what is stored per vector and how a query is answered.
 //!
 //! [`crate::ivf`] decides *which list* each vector lives in. This file decides
 //! *what is stored* for it ([`Codes`]) and how a query is answered from that
@@ -21,7 +21,7 @@
 //!                  best k                                         (Searcher::search)
 //! ```
 //!
-//! **Boundary replication (T2).** A replicated index stores some vectors in
+//! **Boundary replication.** A replicated index stores some vectors in
 //! two lists ([`crate::ivf::Replication`]), each time as its own tier-1 code
 //! against that list's anchor. A query that probes both lists meets the
 //! vector twice, with two different estimates. The scan therefore keeps
@@ -45,10 +45,10 @@
 //!
 //! Tier 1 is in list order because a probe reads a whole list front to back.
 //! Tier 2 is in id order because the rerank reads a few hundred records chosen
-//! by id; and once boundary replication (T2) stores a vector in two lists, its
+//! by id; and when boundary replication stores a vector in two lists, its
 //! tier-2 record must still exist only once.
 //!
-//! **Tier-1 layout (B3).** There is one copy of the sign codes, in the layout
+//! **Tier-1 layout.** There is one copy of the sign codes, in the layout
 //! the kernel reads: each list is cut into blocks of 32 codes and every block
 //! is stored *transposed* ([`kernel::write_code`] has the exact bit map). A
 //! list whose length is not a multiple of 32 ends in a partly empty block;
@@ -109,13 +109,10 @@ pub struct CodeParams {
 impl CodeParams {
     /// `encoder` with the default tier 2 and rotation seed 0.
     ///
-    /// The default tier 2 is the **4-bit residual** code (132 B at D = 256),
-    /// the code of the B2–B4 experiments. It fails the 0.97 ceiling test
-    /// (0.930 on dbpedia, 0.938 on MS MARCO). B5 decided on **6 bits** (the
-    /// smallest width that passes on MS MARCO: 0.984): that is what
-    /// `build-index` writes by default and what a production index should
-    /// use. This library default was left at 4 so the recorded B2–B4 tables
-    /// stay reproducible; pass `tier2_bits: 6` explicitly.
+    /// The library default is the **4-bit residual** tier 2 (132 B at
+    /// D = 256), kept so the recorded B2–B4 tables stay reproducible. It
+    /// fails the 0.97 ceiling test; production uses **6 bits** (what
+    /// `build-index` writes by default): pass `tier2_bits: 6` explicitly.
     pub fn new(encoder: Encoder) -> Self {
         Self { encoder, tier2: Some(Tier2Kind::Residual), tier2_bits: 4, rotation_seed: 0 }
     }
@@ -224,7 +221,7 @@ impl Codes {
     ///
     /// 1. tier 1, over list positions: `r = x − reference`, optional
     ///    rotation, sign bits and scale;
-    /// 2. tier 2, over ids: 4-bit record of `x` or of `x − anchor`.
+    /// 2. tier 2, over ids: `tier2_bits`-bit record of `x` or of `x − anchor`.
     pub fn encode<R: Rows + ?Sized>(ivf: &Ivf, rows: &R, params: &CodeParams) -> Codes {
         let (n, dim) = (rows.len(), rows.dim());
         assert_eq!((n, dim), (ivf.n(), ivf.dim), "rows do not match the index they are encoded for");
@@ -257,7 +254,7 @@ impl Codes {
         // and transposed into blocks right after.
         //
         // The reference is that of the list the *position* is in. For a home
-        // vector that is `list_of[id]`; a copy (T2) sits in another list and
+        // vector that is `list_of[id]`; a replicated copy sits in another list and
         // is encoded against that list's anchor, so the list is found from
         // the position: the last list whose start is ≤ j (a binary search in
         // `offsets`, 11 steps at 2,200 lists, next to a 256-d encode).
@@ -411,10 +408,9 @@ impl Codes {
         &self.tier2[id as usize * self.tier2_bytes..(id as usize + 1) * self.tier2_bytes]
     }
 
-    /// Bytes per *stored code* the scan touches: code + scale + id. PLAN
-    /// §1's "hot memory" per vector (target ≤ 40, ≤ 45 with replication) is
-    /// this times `(N + copies) / N`. Block padding is not counted: it is at
-    /// most 31 codes per list, under 2% at 1,000 codes per list.
+    /// Bytes per *stored code* the scan touches: code + scale + id. The hot
+    /// memory per vector is this times `(N + copies) / N`. Block padding is
+    /// not counted: at most 31 codes per list, under 2% at 1,000 per list.
     pub fn hot_bytes_per_vector(&self) -> usize {
         self.code_bytes + size_of::<f16>() + size_of::<u32>()
     }
@@ -554,15 +550,14 @@ impl Ivf {
 }
 
 // ---------------------------------------------------------------------------
-// B4: the allocation-free query pipeline
+// The allocation-free query pipeline
 // ---------------------------------------------------------------------------
 
-/// Tier-2 records fetched ahead of the one being scored, by default (PLAN
-/// §2.5 says 8). Measured (docs/engine/search.md §8, provisional), with the
-/// SIMD scorer of B4b: prefetch halves the rerank of 500 6-bit records on
-/// dbpedia-100k (19 MB of tier 2) and cuts it to a third on 392 MB of
-/// synthetic records. 8 is the best distance there; 2 is too short (a
-/// record is scored in 25 to 40 ns, a miss takes about 100) and 64 too long.
+/// Tier-2 records fetched ahead of the one being scored, by default. Measured
+/// (docs/engine/search.md §8): prefetch halves the rerank of 500 6-bit
+/// records on dbpedia-100k and cuts it to a third on 392 MB of synthetic
+/// records. 8 is the best distance there; 2 is too short (a record is scored
+/// in 25 to 40 ns, a miss takes about 100) and 64 too long.
 pub const PREFETCH_AHEAD: usize = 8;
 
 /// What one query asks for. Small and `Copy`: a caller keeps one and changes
@@ -596,7 +591,7 @@ impl SearchParams<'static> {
 }
 
 /// Every buffer one query needs, owned by one worker thread and reused for
-/// all its queries (PLAN §2.5, the hot-path rule).
+/// all its queries, so the query path never allocates.
 ///
 /// | buffer | size | stage |
 /// |---|---|---|
@@ -659,8 +654,8 @@ pub struct Scratch {
     keys: Vec<u64>,
     row: Vec<f32>,
     hits: Vec<Hit>,
-    /// The record of the last query (PLAN §2.5 item 7). Overwritten by
-    /// every [`Searcher::search`].
+    /// The record of the last query. Overwritten by every
+    /// [`Searcher::search`].
     pub stats: QueryStats,
 }
 
@@ -857,10 +852,12 @@ impl<'a> Searcher<'a> {
         Self::new(ivf, codes)
     }
 
+    /// The partition.
     pub fn ivf(&self) -> &'a Ivf {
         self.ivf
     }
 
+    /// The codes encoded for it.
     pub fn codes(&self) -> &'a Codes {
         self.codes
     }
@@ -982,12 +979,7 @@ impl<'a> Searcher<'a> {
     /// particular order) and overwrites `scratch.stats`.
     fn route_and_scan(&self, q: &[f32], budget: Budget, kprime: usize, sorted: bool, scratch: &mut Scratch) {
         let (ivf, codes) = (self.ivf, self.codes);
-        // "NaN never enters" (see crate::kernel). One pass over the query:
-        // a NaN or an infinity anywhere makes the sum of magnitudes
-        // non-finite. A finite ‖q‖₁ also bounds every Σ q_i·s_i, so the
-        // scalar paths cannot overflow into NaN either.
-        let l1: f32 = q.iter().map(|x| x.abs()).sum();
-        assert!(l1.is_finite(), "the query is not finite (NaN or infinity)");
+        assert_finite_query(q);
         let enc = codes.params.encoder;
 
         let t0 = Instant::now();
@@ -998,16 +990,7 @@ impl<'a> Searcher<'a> {
             scratch;
 
         // --- Per-query preparation.
-        // RaBitQ: the codes describe rotated residuals, so compare them with
-        // the rotated query. Once per query: R·q does not depend on the list.
-        let q_scan: &[f32] = match &codes.rotation {
-            Some(rot) => {
-                rotated.copy_from_slice(q);
-                rot.apply(rotated);
-                &rotated[..]
-            }
-            None => q,
-        };
+        let q_scan = query_as_coded(codes, q, rotated);
         // Hamming modes: the query's own sign code and its scale β = mean|q|,
         // the least-squares scale of "q ≈ β·sign(q)". `SignRaw` computes them
         // once here; `SignCentred` recomputes them per list below.
@@ -1175,7 +1158,7 @@ impl<'a> Searcher<'a> {
     }
 
     // -----------------------------------------------------------------------
-    // T4: the per-query halves of a burst-batched round (crate::batch).
+    // The per-query halves of a burst-batched round (crate::batch).
     //
     // `Searcher::search_round` runs the same three stages as `search`, but
     // the tier-1 scan of all queries of a round is one shared pass over the
@@ -1203,22 +1186,14 @@ impl<'a> Searcher<'a> {
     /// `lut_ns`; `scan_ns` holds the query rotation so far).
     pub(crate) fn round_prepare(&self, q: &[f32], budget: Budget, scratch: &mut Scratch, lut: &mut LutU8) {
         let codes = self.codes;
-        let l1: f32 = q.iter().map(|x| x.abs()).sum();
-        assert!(l1.is_finite(), "the query is not finite (NaN or infinity)");
+        assert_finite_query(q);
         scratch.begin();
 
         let t0 = Instant::now();
         self.route(q, budget, scratch);
         let t1 = Instant::now();
         let Scratch { rotated, luts, .. } = scratch;
-        let q_scan: &[f32] = match &codes.rotation {
-            Some(rot) => {
-                rotated.copy_from_slice(q);
-                rot.apply(rotated);
-                &rotated[..]
-            }
-            None => q,
-        };
+        let q_scan = query_as_coded(codes, q, rotated);
         let t_lut = Instant::now();
         let (lut_f32, _) = luts.as_mut().expect("the kernel scan needs a dimension with lookup tables");
         lut_f32.fill(q_scan);
@@ -1274,6 +1249,31 @@ impl<'a> Searcher<'a> {
         // `rerank_stage` writes the rerank fields of the record and leaves
         // the others, like after `route_and_scan`.
         self.rerank_stage(q, params, dedup.then_some(kprime), scratch);
+    }
+}
+
+/// "NaN never enters" (see crate::kernel). One pass over the query: a NaN or
+/// an infinity anywhere makes the sum of magnitudes non-finite. A finite
+/// ‖q‖₁ also bounds every Σ q_i·s_i, so the scalar paths cannot overflow
+/// into NaN either.
+#[inline]
+fn assert_finite_query(q: &[f32]) {
+    let l1: f32 = q.iter().map(|x| x.abs()).sum();
+    assert!(l1.is_finite(), "the query is not finite (NaN or infinity)");
+}
+
+/// The query as the codes see it. RaBitQ codes describe rotated residuals,
+/// so they are compared with `R·q`, computed once per query into `rotated`
+/// (it does not depend on the list); otherwise `q` itself.
+#[inline]
+fn query_as_coded<'q>(codes: &Codes, q: &'q [f32], rotated: &'q mut [f32]) -> &'q [f32] {
+    match &codes.rotation {
+        Some(rot) => {
+            rotated.copy_from_slice(q);
+            rot.apply(rotated);
+            rotated
+        }
+        None => q,
     }
 }
 
@@ -1881,9 +1881,10 @@ mod tests {
         let (base, _, ivf) = fixture();
         // Global mean: the stored reference is the mean of all rows.
         let global = encode(&ivf, &base, "global", Tier2Kind::Direct);
-        for d in 0..DIM {
+        assert_eq!(global.global_mean.len(), DIM);
+        for (d, &g) in global.global_mean.iter().enumerate() {
             let mean = (0..N).map(|i| base.row(i)[d] as f64).sum::<f64>() / N as f64;
-            assert!((global.global_mean[d] as f64 - mean).abs() < 1e-6);
+            assert!((g as f64 - mean).abs() < 1e-6);
         }
         // No per-vector scale: one value everywhere, the mean α′.
         let default = encode(&ivf, &base, "residual", Tier2Kind::Direct);
@@ -2030,7 +2031,7 @@ mod tests {
         let ivf = Ivf::build(&base, &IvfParams::new(4, 1.2)).unwrap();
         Codes::encode(&ivf, &base, &CodeParams::new(Encoder::from_name("rabitq").unwrap()));
     }
-    // --- B4: Searcher, Scratch, budget, dedup --------------------------------
+    // --- Searcher, Scratch, budget, dedup ------------------------------------
 
     fn bits(hits: &[Hit]) -> Vec<(u32, u32)> {
         hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
@@ -2180,7 +2181,7 @@ mod tests {
         assert!(empty.is_empty());
     }
 
-    /// What boundary replication (T2) will produce: the same vector found in
+    /// What boundary replication will produce: the same vector found in
     /// two lists, so twice among the candidates, with two different
     /// estimates. Simulated by doubling a candidate list by hand.
     #[test]
@@ -2267,7 +2268,7 @@ mod tests {
         searcher.search(queries.row(0), &SearchParams::new(Budget::Fixed(4), 50, 0), &mut Scratch::new(&searcher));
     }
 
-    // --- T2: boundary replication -------------------------------------------
+    // --- Boundary replication -----------------------------------------------
 
     use crate::ivf::{Replication, SecondList};
 
@@ -2321,7 +2322,7 @@ mod tests {
         }
     }
 
-    /// The dedup correctness test of T2: everything probed, everything kept,
+    /// The dedup correctness test: everything probed, everything kept,
     /// exact rerank. Every replicated vector is met twice with two different
     /// tier-1 estimates; the answer must still be exact search, bit for bit.
     #[test]

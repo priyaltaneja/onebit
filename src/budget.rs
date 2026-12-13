@@ -1,11 +1,12 @@
-//! The probe budget: how many lists one query scans (PLAN §2.5 step 2).
+//! The probe budget: how many lists one query scans, between routing and the
+//! tier-1 scan.
 //!
 //! Routing scores every centroid and sorts the best few. The budget then
 //! answers one question: of those, how many are scanned? Scan time is
 //! proportional to the codes scanned, so this number *is* the query's cost,
 //! and its spread across queries is the spread of the service time.
 //!
-//! Three rules are planned; two exist:
+//! Two rules are implemented, and a third is a seam:
 //!
 //! - [`Budget::Fixed`]: always `nprobe`. With fixed-size lists every query
 //!   then scans almost the same number of codes: the flattest service time,
@@ -18,7 +19,7 @@
 //!   sits in the middle of one cluster has one high score and a gap, and
 //!   stops early; a query between clusters has many near-equal scores and
 //!   keeps going. The count is clamped to `[p_min, p_cap]`.
-//! - **Learned** (T3, not built): `p = clamp(f(features), p_min, p_cap)` with
+//! - **Learned** (studied offline only, docs/engine/budget_learned.md): `p = clamp(f(features), p_min, p_cap)` with
 //!   a small tree model. The seam is [`Budget::probes`]: it receives the
 //!   sorted centroid scores of the `p_cap` best lists, which are the model's
 //!   main features, and returns a count. A new variant needs nothing else

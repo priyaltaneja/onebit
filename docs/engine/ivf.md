@@ -30,7 +30,7 @@ It is used in three places: drawing the training sample, picking initial centroi
 ### `IvfParams`, `IvfError`, `list_capacity`
 
 - `IvfParams::new(nlist, slack)` fills in the PLAN defaults: 64 training rows per list, at most 1M training rows, 10 iterations, seed 0.
-- `Ivf::build` returns `Result<Ivf, IvfError>`. It refuses `nlist == 0`, `N < nlist`, `slack < 1` (or NaN), and N above `u32::MAX`. The check `!(slack >= 1.0)` is written that way on purpose: every comparison with NaN is false, so NaN fails it.
+- `Ivf::build` returns `Result<Ivf, IvfError>`. It refuses `nlist == 0`, `N < nlist`, `slack < 1` (or NaN), and N above `u32::MAX`. The check is `slack.is_nan() || slack < 1.0`: every comparison with NaN is false, so `slack < 1.0` alone would let NaN through.
 - `IvfParams` also carries `store_rows` (keep the list-ordered f32 copy; default `true`) and `codes` (compute tier-1/tier-2 codes at build time; default `None`). The defaults give exactly the B1 index.
 - `Ivf::build` takes any `Rows` source: an in-memory f32 `Matrix` or the mmap'd f16 file (`F16Matrix`). See "`Ivf` (the struct) and `Ivf::build`" below.
 - It also refuses any row containing NaN or an infinity (`IvfError::NonFiniteRow { row }`, naming the first bad row). The check is one parallel pass before any expensive work. Without it a NaN row would compare false against everything and be filed in list 0, or trip the fallback's assertion after the full scoring pass.
@@ -131,6 +131,7 @@ pub trait Rows: Sync {
     fn len(&self) -> usize;
     fn dim(&self) -> usize;
     fn row_into(&self, i: usize, out: &mut [f32]);   // copy row i, as f32, into the caller's buffer
+    fn is_empty(&self) -> bool { self.len() == 0 }   // provided
 }
 ```
 

@@ -1,10 +1,10 @@
-//! Candidate collection for the tier-1 scan: milestone B4 of PLAN.md (§2.5).
+//! Candidate collection for the tier-1 scan: the kernel pushes every estimate
+//! that passes its threshold here, and the rerank reads back the best `k′`.
 //!
-//! The scan has to keep the best `k′` of the tens of thousands of estimates
-//! it computes. B3 did that with a binary heap ([`crate::topk::TopK`]) and
-//! measured the result: the kernel alone scores 0.50 G codes/s, the scan with
-//! its heap 0.20. Every accepted candidate paid a sift of about
-//! `log2(500) ≈ 9` levels, each an unpredictable compare.
+//! Why not a binary heap ([`crate::topk::TopK`]): with one, the kernel alone
+//! scores 0.50 G codes/s and the scan with its heap 0.20, because every
+//! accepted candidate pays a sift of about `log2(500) ≈ 9` levels, each an
+//! unpredictable compare.
 //!
 //! [`Collector`] replaces the heap with an **append buffer**:
 //!
@@ -169,6 +169,7 @@ impl Collector {
         self.keys.len()
     }
 
+    /// No candidates held.
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }

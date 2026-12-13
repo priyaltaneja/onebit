@@ -1,4 +1,4 @@
-//! Open-loop load generator (PLAN §4.2). The measurement logic lives in
+//! Open-loop load generator. The measurement logic lives in
 //! `onebit::loadgen`; this file parses arguments, builds the engine, and
 //! writes the records (CSV) and the run summary (JSON).
 //!
@@ -11,12 +11,12 @@
 //!     --mode burst --width 8 --rho 0.5 --duration 10 --warmup-secs 1 \
 //!     --out results/load/null_w8
 //!
-//! # the B1 index under the same load shape
+//! # the IVF partition (exact rows) under the same load shape
 //! cargo run --release --bin load -- --engine ivf --data data/dbpedia100k --dims 256 \
 //!     --nlist 100 --slack 1.2 --nprobe 16 --workers 3 --mode burst --width 8 \
 //!     --rho 0.5 --duration 10 --out results/load/ivf_w8
 //!
-//! # the real pipeline (B4): kernel scan, 6-bit tier-2 rerank, no allocation per query
+//! # the real pipeline: kernel scan, 6-bit tier-2 rerank, no allocation per query
 //! cargo run --release --bin load -- --engine coded --data data/dbpedia100k --dims 256 \
 //!     --nlist 100 --slack 1.2 --nprobe 64 --kprime 500 --tier2-bits 6 --workers 3 \
 //!     --mode burst --width 8 --rho 0.5 --duration 10 --out results/load/coded_w8
@@ -32,7 +32,7 @@
 //!
 //! ```text
 //! engine    --engine null|flat|ivf|coded|batched [null]   --null-us U [100]   --k K [50]
-//!           (batched: the coded pipeline with the burst-batched scan of T4; same flags as coded,
+//!           (batched: the coded pipeline with the burst-batched scan; same flags as coded,
 //!            same results. It shares a scan only among sub-queries handed to it together: --group)
 //!           --max-union-lists N [none]                (batched: cap on the distinct lists of one shared scan)
 //!           --data DIR  --dims D|full [full]         (flat, ivf, coded: DIR/base.fvecs, DIR/queries.fvecs)
@@ -58,7 +58,7 @@
 //!           --duration SECS [10]  or  --tasks N
 //!           --warmup-secs S [1]   --seed N [1]   --deadline-ms D [none]
 //! server    --workers C [3]   --idle park|spin [park]   --no-qos   --pin BASE_CORE (Linux)
-//! policy    --sched fifo|round-srpt|edf [fifo]        (T1. round-srpt: the round with the fewest unserved
+//! policy    --sched fifo|round-srpt|edf [fifo]        (round-srpt: the round with the fewest unserved
 //!                                                      sub-queries first; edf: earliest round deadline
 //!                                                      first, needs --deadline-ms)
 //!           --srpt-age-ms A|inf [10]                  (round-srpt: each unserved sub-query counts as A ms
@@ -71,7 +71,7 @@
 //!           --serve-late                              (with --deadline-ms: do not drop sub-queries that are
 //!                                                      dequeued past the deadline; it then only orders
 //!                                                      and admits)
-//!           --group G [1]                             (T4, grouped dequeue: a free worker takes the next
+//!           --group G [1]                             (grouped dequeue: a free worker takes the next
 //!                                                      sub-query and up to G-1 more queued sub-queries of
 //!                                                      the same round, and answers them in one call. Never
 //!                                                      waits for one to arrive. Burst mode only. 1 = off)
@@ -88,7 +88,7 @@
 //!                                                      queued sub-queries of ANY round, in the discipline's
 //!                                                      order: the picked round's first, then the next
 //!                                                      round's. Still never waits. A separately labelled
-//!                                                      variant; `round` is the T4 baseline)
+//!                                                      variant; `round` is the default)
 //! modes     --saturate [--sat-secs S [2]]             (closed loop: report max throughput and exit)
 //! output    --out PREFIX   writes PREFIX.json, and the records to --csv PATH
 //!           [results/raw/<basename of PREFIX>.csv]
@@ -103,15 +103,16 @@
 //! unbatched control given the same `--rho --sat-qps` are offered the same
 //! rate.
 
+use onebit::index::git_sha;
 use onebit::budget::Budget;
 use onebit::engine::{BatchedEngine, CodedEngine, Engine, FlatEngine, IvfEngine, NullEngine};
+use onebit::cli::{self, Args};
 use onebit::index::{self, LoadOptions, Verify};
 use onebit::io::{self, F16Matrix, Matrix};
 use onebit::ivf::{Ivf, IvfParams};
 use onebit::loadgen::{self, Admit, GroupScope, GroupSplit, Idle, Mode, Plan, PlanCfg, Record, RunCfg, Saturation, Sched, Think};
 use onebit::search::{CodeParams, SearchParams, Searcher};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -119,66 +120,13 @@ use std::time::Duration;
 /// Flags that take no value.
 const SWITCHES: &[&str] = &["saturate", "no-qos", "help", "no-verify", "ignore-think-ms", "serve-late"];
 
-struct Args(HashMap<String, String>);
-
-impl Args {
-    fn parse() -> Self {
-        let mut map = HashMap::new();
-        let mut it = std::env::args().skip(1);
-        while let Some(a) = it.next() {
-            let Some(name) = a.strip_prefix("--") else { die(&format!("unexpected argument '{a}'")) };
-            if SWITCHES.contains(&name) {
-                map.insert(name.to_string(), "true".to_string());
-            } else {
-                let v = it.next().unwrap_or_else(|| die(&format!("--{name} needs a value")));
-                map.insert(name.to_string(), v);
-            }
-        }
-        Self(map)
-    }
-
-    fn has(&self, k: &str) -> bool {
-        self.0.contains_key(k)
-    }
-
-    fn str(&self, k: &str) -> Option<&str> {
-        self.0.get(k).map(String::as_str)
-    }
-
-    fn get<T: std::str::FromStr>(&self, k: &str) -> Option<T> {
-        self.str(k).map(|s| s.parse().unwrap_or_else(|_| die(&format!("--{k}: cannot parse '{s}'"))))
-    }
-
-    fn or<T: std::str::FromStr>(&self, k: &str, default: T) -> T {
-        self.get(k).unwrap_or(default)
-    }
-}
+const USAGE: &str = "see the header of src/bin/load.rs for usage";
 
 fn die(msg: &str) -> ! {
-    eprintln!("load: {msg}\n(see the header of src/bin/load.rs for usage)");
-    std::process::exit(2);
+    cli::die("load", USAGE, msg)
 }
 
-/// Short git SHA with `-dirty` when tracked files have uncommitted edits.
-/// (Same rule as the bench binary, which this milestone must not edit.)
-fn git_sha() -> String {
-    let run = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    match run(&["rev-parse", "--short", "HEAD"]) {
-        Some(sha) if !sha.is_empty() => {
-            let dirty = run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
-            if dirty { format!("{sha}-dirty") } else { sha }
-        }
-        _ => "unknown".to_string(),
-    }
-}
-
+/// Trimmed stdout of a command, if it ran and succeeded.
 fn command_output(cmd: &str, args: &[&str]) -> Option<String> {
     let o = std::process::Command::new(cmd).args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -193,6 +141,7 @@ fn loadavg() -> [f64; 3] {
     v
 }
 
+/// OS, architecture, CPU model and core counts, for the run summary.
 fn machine_info() -> Value {
     let cpu = if cfg!(target_os = "macos") {
         command_output("sysctl", &["-n", "machdep.cpu.brand_string"])
@@ -221,6 +170,7 @@ fn pct(sorted: &[u64], p: f64) -> u64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
+/// Mean, p50, p99, p99.9 and max of nanosecond samples, in µs (one decimal).
 fn dist_us(mut v: Vec<u64>) -> Value {
     v.sort_unstable();
     let us = |ns: u64| (ns as f64 / 1e3 * 10.0).round() / 10.0;
@@ -249,6 +199,7 @@ fn config_hash(config: &Value) -> String {
     format!("{h:016x}")
 }
 
+/// Pretty-printed JSON at `path`, creating its directory.
 fn write_json(path: &Path, v: &Value) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -464,8 +415,9 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     for (key, value) in setup.as_object().into_iter().flatten() {
         config[key.as_str()] = value.clone();
     }
-    // The server policy enters the config (and its hash) only when it is not
-    // the baseline, so a FIFO run hashes as it did before T1.
+    // Policy and grouping keys enter the config (and its hash) only when they
+    // are not the default, so a baseline run keeps the hash of runs recorded
+    // before these options existed.
     if sched != Sched::Fifo {
         config["sched"] = json!(sched.as_str());
     }
@@ -484,18 +436,13 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     if cfg.serve_late {
         config["serve_late"] = json!(true);
     }
-    // Like the policy keys: only when it is not the baseline, so a run
-    // without --group hashes as it did before T4.
     if group > 1 {
         config["group"] = json!(group);
     }
-    // And the scope only when it is not the default: a `--group G` run
-    // hashes as it did before cross-round groups existed.
     if group_scope != GroupScope::Round {
         config["group_scope"] = json!(group_scope.as_str());
     }
-    // And the split only when it is not the fixed size: `group` is then the
-    // cap, and a `--group G` run hashes as it did before the balanced split.
+    // With the balanced split, `group` is the cap.
     if group_split != GroupSplit::Fixed {
         config["group_split"] = json!(group_split.as_str());
     }
@@ -620,7 +567,7 @@ fn drive<E: Engine>(engine: &E, queries: &Matrix, args: &Args, setup: &Value) ->
     Ok(())
 }
 
-/// `--group G`: sub-queries of one round a worker takes at once (T4), or
+/// `--group G`: sub-queries of one round a worker takes at once, or
 /// `--group balanced [--group-cap G]`: the balanced split with at most `G`
 /// per group. Returns the size (the cap, for the split) and the rule.
 fn group_size(args: &Args) -> (usize, GroupSplit) {
@@ -672,7 +619,7 @@ fn f16_queries(args: &Args) -> Option<(Matrix, Value)> {
 }
 
 fn main() -> std::io::Result<()> {
-    let args = Args::parse();
+    let args = Args::parse("load", USAGE, std::env::args().skip(1), SWITCHES);
     if args.has("help") {
         println!("see the header of src/bin/load.rs (or docs/eval.md) for usage");
         return Ok(());

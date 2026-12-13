@@ -1,4 +1,4 @@
-//! End-to-end test of the stage-5a command lines: `build-index` → `gt`
+//! End-to-end test of the command lines: `build-index` → `gt`
 //! (f16 mode) → `bench index` → `load --index`, on a small synthetic
 //! collection written in the on-disk formats of the real data (raw f16 rows
 //! with a JSON sidecar, `tasks.jsonl` with `think_ms`).
@@ -273,7 +273,7 @@ fn build_then_bench_then_load_from_the_saved_index() {
     };
     let (plain, plain_csv) = grouped("g1", &["--engine", "coded"]);
     let (batched, batched_csv) = grouped("g3", &["--engine", "batched", "--group", "3", "--max-union-lists", "12"]);
-    // The baseline's config has no `group` key (its hash is the pre-T4 one);
+    // The baseline's config has no `group` key (its hash is unchanged);
     // the grouped run names its group size and its engine.
     assert!(plain["config"].get("group").is_none() && plain["run"]["group"] == 1);
     assert_eq!(batched["config"]["group"], 3);
@@ -413,7 +413,7 @@ fn build_then_bench_then_load_from_the_saved_index() {
     assert!(err.contains("checksum"), "{err}");
 }
 
-/// B5 additions: `build-index --reuse-partition`, `bench index
+/// `build-index --reuse-partition`, `bench index
 /// --truth-scores` (tie-tolerant recall), `bench ceiling` and `bench budget`.
 #[test]
 fn reuse_a_partition_then_ceiling_tolerant_recall_and_budgets() {
@@ -516,7 +516,7 @@ fn reuse_a_partition_then_ceiling_tolerant_recall_and_budgets() {
     }
 }
 
-/// T2: `build-index --replicate` (from scratch and on a reused home
+/// `build-index --replicate` (from scratch and on a reused home
 /// partition), format version 2, and `bench index` on a replicated index
 /// (routing recall, duplicate counts, `--widen`, exact results at full probe).
 #[test]

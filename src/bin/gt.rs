@@ -18,36 +18,31 @@
 //!   --queries FILE.f16  [--queries-meta META.json | --qdim D]   [--nq N: first N queries only]
 //!   --k K [100]   --out FILE.ivecs   (row i = ids of query i, best first)
 
+use onebit::cli::Args;
 use onebit::io::{F16Matrix, Rows};
 use onebit::{flat, io};
 use std::time::Instant;
 
 /// Open an f16 file with its shape from an explicit sidecar, an explicit
 /// dimension, or the `meta.json` next to it, in that order of preference.
-fn open_f16(path: &str, meta: Option<&String>, dim: Option<&String>) -> std::io::Result<F16Matrix> {
+fn open_f16(path: &str, meta: Option<&str>, dim: Option<usize>) -> std::io::Result<F16Matrix> {
     match (meta, dim) {
         (Some(meta), _) => F16Matrix::open_with_meta_file(path, meta),
-        (None, Some(dim)) => F16Matrix::open(path, dim.parse().expect("dimension must be an integer")),
+        (None, Some(dim)) => F16Matrix::open(path, dim),
         (None, None) => F16Matrix::open_with_meta(path),
     }
 }
 
 fn f16_mode(args: &[String]) -> std::io::Result<()> {
-    let mut flags = std::collections::HashMap::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let name = a.strip_prefix("--").unwrap_or_else(|| panic!("unexpected argument '{a}'"));
-        flags.insert(name.to_string(), it.next().unwrap_or_else(|| panic!("--{name} needs a value")).clone());
-    }
-    let need = |k: &str| flags.get(k).unwrap_or_else(|| panic!("--{k} is required (see the header of src/bin/gt.rs)"));
-    let k: usize = flags.get("k").map_or(100, |s| s.parse().expect("--k"));
-    let mut rows = open_f16(need("rows"), flags.get("meta"), flags.get("dim"))?;
+    let flags = Args::parse("gt", "see the header of src/bin/gt.rs for usage", args.iter().cloned(), &[]);
+    let k: usize = flags.or("k", 100);
+    let mut rows = open_f16(flags.need("rows"), flags.str("meta"), flags.get("dim"))?;
     if let Some(limit) = flags.get("limit") {
-        rows = rows.head(limit.parse().expect("--limit"));
+        rows = rows.head(limit);
     }
-    let mut queries = open_f16(need("queries"), flags.get("queries-meta"), flags.get("qdim"))?;
+    let mut queries = open_f16(flags.need("queries"), flags.str("queries-meta"), flags.get("qdim"))?;
     if let Some(nq) = flags.get("nq") {
-        queries = queries.head(nq.parse().expect("--nq"));
+        queries = queries.head(nq);
     }
     let queries = queries.to_matrix();
     eprintln!("rows {}x{} (f16, mapped), queries {}x{}, k={k}", rows.len(), rows.dim(), queries.len(), queries.dim);
@@ -55,8 +50,8 @@ fn f16_mode(args: &[String]) -> std::io::Result<()> {
     let hits = flat::search_rows_batch(&rows, &queries, k);
     eprintln!("exact search: {:.2?} ({} threads)", t.elapsed(), rayon::current_num_threads());
     let ids: Vec<Vec<u32>> = hits.iter().map(|h| h.iter().map(|x| x.id).collect()).collect();
-    io::write_ivecs(need("out"), &ids)?;
-    eprintln!("wrote {}", need("out"));
+    io::write_ivecs(flags.need("out"), &ids)?;
+    eprintln!("wrote {}", flags.need("out"));
     Ok(())
 }
 
