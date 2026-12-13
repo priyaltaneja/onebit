@@ -8,7 +8,7 @@
 <meta name="description" content="onebit: a vector search engine in Rust that stores 8.8 million passages at 38 bytes each, and measures what slows an AI agent's parallel searches.">
 <meta property="og:title" content="onebit">
 <meta property="og:description" content="A vector search engine in Rust: 38 bytes per passage, and what slows an agent's parallel searches.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2322104f'/%3E%3Crect x='3' y='6' width='3' height='3' fill='white'/%3E%3Crect x='10' y='6' width='3' height='3' fill='%2383ff89'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%232a0820'/%3E%3Crect x='3' y='6' width='3' height='3' fill='white'/%3E%3Crect x='10' y='6' width='3' height='3' fill='%2383ff89'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap">
@@ -16,24 +16,24 @@
 /* Layout: one 1080px reading column on white; a navy hero band; mono eyebrows over serif heads; figures framed by hairlines. */
 :root {
   --bg: #ffffff;
-  --soft: #f8f5ff;
-  --fg: #0d0a14;
-  --muted: #554f62;
-  --faint: #8d879a;
-  --line: #e8e4ee;
-  --line-strong: #cfc8dc;
-  --line-accent: #e2d8fb;
-  --accent: #6d28d9;
-  --accent-soft: #ddd0fb;
+  --soft: #fdf5f9;
+  --fg: #140a10;
+  --muted: #5c5058;
+  --faint: #958a92;
+  --line: #eee6eb;
+  --line-strong: #d8cbd3;
+  --line-accent: #f2d9e6;
+  --accent: #9e0059;
+  --accent-soft: #f4cfe2;
   --on-accent: #ffffff;
-  --hero: #22104f;
+  --hero: #2a0820;
   --hero-fg: #ffffff;
-  --hero-muted: #c4b5fd;
+  --hero-muted: #f4b3d2;
   --mark: #83ff89;
-  --on-mark: #22104f;
-  --base: #aaa5b5;
+  --on-mark: #2a0820;
+  --base: #b3a8b0;
   color-scheme: light;
-  --bad: #d32f2f;
+  --bad: #c2410c;
   --good: #0f7a2a;
   --display: "Newsreader", "Iowan Old Style", Georgia, serif;
   --sans: "Geist", "Helvetica Neue", Arial, sans-serif;
@@ -80,8 +80,8 @@ mark { background: var(--mark); color: var(--on-mark); padding: 0 .15em; }
 .hero .eyebrow { color: var(--hero-muted); }
 .glance .eyebrow { font-size: 13px; }
 .hero h1 { max-width: 15ch; }
-.hero .lede { color: #ece6ff; max-width: 60ch; }
-.hero mark { background: var(--mark); color: #22104f; }
+.hero .lede { color: #f9e6f0; max-width: 60ch; }
+.hero mark { background: var(--mark); color: #2a0820; }
 .bits { font-family: var(--mono); font-size: 12px; color: var(--hero-muted); letter-spacing: .2em; overflow: hidden; white-space: nowrap; opacity: .7; }
 
 /* stats */
@@ -148,7 +148,7 @@ td.n { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .wrong p { font-size: 14.5px; color: var(--muted); }
 @media (max-width: 760px) { .wrong { grid-template-columns: minmax(0, 1fr); } }
 
-footer { margin-top: 96px; background: var(--hero); color: #ece6ff; }
+footer { margin-top: 96px; background: var(--hero); color: #f9e6f0; }
 footer .wrap { padding-block: 40px 48px; display: grid; gap: 18px; font-size: 14px; }
 footer p { max-width: 80ch; }
 footer .eyebrow { color: var(--hero-muted); }
@@ -159,7 +159,7 @@ ul.pts { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; max-w
 ul.pts li { position: relative; padding-left: 20px; line-height: 1.5; }
 ul.pts li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 6px; height: 6px; background: var(--accent); }
 ul.pts b, .kv b { font-weight: 600; }
-.hero-pts { font-size: 18px; color: #ece6ff; gap: 8px; }
+.hero-pts { font-size: 18px; color: #f9e6f0; gap: 8px; }
 ul.pts.hero-pts li::before { background: var(--mark); }
 footer ul.pts.pts li::before { background: var(--hero-muted); }
 details.tech { border-top: 1px dashed var(--line-strong); padding-top: 10px; max-width: 62ch; }
@@ -602,7 +602,7 @@ svg.d [data-tip]:hover { opacity: .82; }
         <div class="figs">
           <figure>
             <div class="scroll" id="fig-overlap"></div>
-            <figcaption><b>Which groups each question in a batch opens.</b> Blue groups are shared and scanned only once. (Illustrative, at the measured overlap.)</figcaption>
+            <figcaption><b>Which groups each question in a batch opens.</b> Coloured groups are shared and scanned only once. (Illustrative, at the measured overlap.)</figcaption>
           </figure>
           <figure>
             <div class="scroll" id="fig-batched"></div>
@@ -1309,14 +1309,14 @@ svg.d [data-tip]:hover { opacity: .82; }
   {
     const W = 640, H = 190;
     const d = [["BrowseComp-Plus", 37.1, 75.4, "16.4%"], ["TREC RAG", 33.1, 74.7, "17.1%"]];
-    const x0 = 140, x1 = 560, sx = v => x0 + v / 80 * (x1 - x0);
+    const x0 = 140, x1 = 540, sx = v => x0 + v / 80 * (x1 - x0);
     let b = "";
     [0, 20, 40, 60, 80].forEach(v => b += L(sx(v), 10, sx(v), 150, "grid") + T(sx(v), 166, v, "f", "middle"));
     d.forEach(([lab, fifo, adm, shed], i) => {
       const y = 18 + i * 66;
       b += T(14, y + 26, lab, "m");
       b += R(x0, y, sx(fifo) - x0, 20, "base", `normal line: ${fifo} batches/s on time`) + T(sx(fifo) + 8, y + 15, fifo + " normal line", "m");
-      b += R(x0, y + 24, sx(adm) - x0, 20, "acc", `admission control: ${adm} batches/s on time, ${shed} turned away`) + T(sx(adm) + 8, y + 39, adm + " with the check", "acc");
+      b += R(x0, y + 24, sx(adm) - x0, 20, "acc", `admission control: ${adm} batches/s on time, ${shed} turned away`) + T(sx(adm) + 8, y + 39, adm + " with check", "acc");
     });
     b += T(x1 + 70, 182, "batches per second", "f", "end");
     put("fig-admit-chart", S(W, H, "Batches finished on time per second at 90% load: about 75 with admission control against 33 to 37 with a plain queue.", b));
