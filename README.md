@@ -1,5 +1,7 @@
 # onebit
 
+**Visual walkthrough:** [onebit-psi.vercel.app](https://onebit-psi.vercel.app) (source in `site/`).
+
 A CPU vector search engine in Rust, built to answer one question: **what sets tail latency when an AI agent fires many searches at once, and what cuts it without losing relevance?**
 
 - **The engine:** a balanced IVF index over 32-byte residual sign codes, scanned with a lookup-table kernel (NEON, AVX2), reranked with 6-bit codes, on an allocation-free query path over a memory-mapped index.
