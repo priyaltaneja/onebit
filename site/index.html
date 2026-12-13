@@ -754,7 +754,8 @@ svg.d [data-tip]:hover { opacity: .82; }
           <p class="lbl">Can it be fixed?</p>
           <ul class="pts">
             <li><b>Yes, mostly with capacity:</b> add cores so each runs about half busy, where the goal is already met.</li>
-            <li>Fix B and Fix C both shorten the line. Neither has been measured on single searches yet; that is a cheap next test.</li>
+            <li><b>Or turn away late searches</b> (Fix B), with the deadline set at 3× a typical search. That holds the goal for every accepted search by design, at the cost of refusing some. It hasn't been measured on single searches yet; that is a cheap next test.</li>
+            <li>Fix C won't help here: it shares work across a batch, and a single search has nothing to share.</li>
           </ul>
         </div>
         <figure>
