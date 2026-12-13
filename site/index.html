@@ -8,7 +8,7 @@
 <meta name="description" content="onebit: a vector search engine in Rust that stores 8.8 million passages at 38 bytes each, and measures what slows an AI agent's parallel searches.">
 <meta property="og:title" content="onebit">
 <meta property="og:description" content="A vector search engine in Rust: 38 bytes per passage, and what slows an agent's parallel searches.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%232a0820'/%3E%3Crect x='3' y='6' width='3' height='3' fill='white'/%3E%3Crect x='10' y='6' width='3' height='3' fill='%2383ff89'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230b2b27'/%3E%3Crect x='3' y='6' width='3' height='3' fill='white'/%3E%3Crect x='10' y='6' width='3' height='3' fill='%23ffd166'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap">
@@ -16,22 +16,22 @@
 /* Layout: one 1080px reading column on white; a navy hero band; mono eyebrows over serif heads; figures framed by hairlines. */
 :root {
   --bg: #ffffff;
-  --soft: #fdf5f9;
-  --fg: #140a10;
-  --muted: #5c5058;
-  --faint: #958a92;
-  --line: #eee6eb;
-  --line-strong: #d8cbd3;
-  --line-accent: #f2d9e6;
-  --accent: #9e0059;
-  --accent-soft: #f4cfe2;
+  --soft: #f2f9f7;
+  --fg: #0b1412;
+  --muted: #4d5a57;
+  --faint: #86938f;
+  --line: #e3ebe8;
+  --line-strong: #c6d4cf;
+  --line-accent: #cde8e1;
+  --accent: #0b7a6c;
+  --accent-soft: #c4e8e0;
   --on-accent: #ffffff;
-  --hero: #2a0820;
+  --hero: #0b2b27;
   --hero-fg: #ffffff;
-  --hero-muted: #f4b3d2;
-  --mark: #83ff89;
-  --on-mark: #2a0820;
-  --base: #b3a8b0;
+  --hero-muted: #9fe0d4;
+  --mark: #ffd166;
+  --on-mark: #0b2b27;
+  --base: #a9b5b1;
   color-scheme: light;
   --bad: #c2410c;
   --good: #0f7a2a;
@@ -80,8 +80,8 @@ mark { background: var(--mark); color: var(--on-mark); padding: 0 .15em; }
 .hero .eyebrow { color: var(--hero-muted); }
 .glance .eyebrow { font-size: 13px; }
 .hero h1 { max-width: 15ch; }
-.hero .lede { color: #f9e6f0; max-width: 60ch; }
-.hero mark { background: var(--mark); color: #2a0820; }
+.hero .lede { color: #e3f4f0; max-width: 60ch; }
+.hero mark { background: var(--mark); color: #0b2b27; }
 .bits { font-family: var(--mono); font-size: 12px; color: var(--hero-muted); letter-spacing: .2em; overflow: hidden; white-space: nowrap; opacity: .7; }
 
 /* stats */
@@ -148,7 +148,7 @@ td.n { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .wrong p { font-size: 14.5px; color: var(--muted); }
 @media (max-width: 760px) { .wrong { grid-template-columns: minmax(0, 1fr); } }
 
-footer { margin-top: 96px; background: var(--hero); color: #f9e6f0; }
+footer { margin-top: 96px; background: var(--hero); color: #e3f4f0; }
 footer .wrap { padding-block: 40px 48px; display: grid; gap: 18px; font-size: 14px; }
 footer p { max-width: 80ch; }
 footer .eyebrow { color: var(--hero-muted); }
@@ -159,7 +159,7 @@ ul.pts { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; max-w
 ul.pts li { position: relative; padding-left: 20px; line-height: 1.5; }
 ul.pts li::before { content: ""; position: absolute; left: 2px; top: .62em; width: 6px; height: 6px; background: var(--accent); }
 ul.pts b, .kv b { font-weight: 600; }
-.hero-pts { font-size: 18px; color: #f9e6f0; gap: 8px; }
+.hero-pts { font-size: 18px; color: #e3f4f0; gap: 8px; }
 ul.pts.hero-pts li::before { background: var(--mark); }
 footer ul.pts.pts li::before { background: var(--hero-muted); }
 details.tech { border-top: 1px dashed var(--line-strong); padding-top: 10px; max-width: 62ch; }
