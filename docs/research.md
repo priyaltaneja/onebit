@@ -1,10 +1,8 @@
 # Research notes (compiled 2026-12-10)
 
-Gathered by research subagents from primary sources (exa.ai blog, arXiv, vendor engineering blogs). Items marked *(unverified)* were not confirmed from a primary source. Two Exa quotes (EU post, Exa 3.1 latency table) were re-fetched and confirmed verbatim.
+The literature and product review behind [PLAN.md](../PLAN.md), as it stood before the build. Gathered by research subagents from primary sources (exa.ai blog, arXiv, vendor engineering blogs). Items marked *(unverified)* were not confirmed from a primary source. Two Exa quotes (EU post, Exa 3.1 latency table) were re-fetched and confirmed verbatim.
 
-## Decisions so far
-- Search runs on **CPU, in Rust** (NEON on Apple M5 for dev, AVX2/AVX-512 on a rented x86 box for confirmation). Rented GPUs are for offline jobs only: embedding corpora, k-means training.
-- Focus: (1) recreate Exa's vector DB design with the parameters Exa cares about; (2) build a strong eval for **tail latency under agent fan-out**; (3) build features that improve it, using literature-proven techniques.
+Starting point: search on **CPU, in Rust**, against the parameters Exa cares about; a strong evaluation of **tail latency under agent fan-out**; then literature-proven techniques that improve it. The second half of this page (the 2025–26 sweep) is what turned "recreate Exa's 2024 design" into "design from the spec".
 
 ## What Exa has published about its vector database
 
@@ -59,7 +57,7 @@ Gathered by research subagents from primary sources (exa.ai blog, arXiv, vendor 
 
 ## Data options
 - Dev: dbpedia-100k, OpenAI text-embedding-3-large 3072-d (in `data/dbpedia100k`).
-- Main: MS MARCO v1 passages (8.84M) embedded with **Snowflake arctic-embed-m-v1.5** (768-d, Matryoshka to 256; Apache-2.0) on a rented GPU (~1 GPU-hour); TREC DL'19/'20 judgements for nDCG@10.
+- Main: MS MARCO v1 passages (8.84M) embedded with **Snowflake arctic-embed-m-v1.5** (768-d, Matryoshka to 256; Apache-2.0); TREC DL'19/'20 judgements for nDCG@10. (Embedded locally in the end, about 8 h on the M5: [data.md](data.md).)
 - Scale: MS MARCO v2.1 segmented (113.5M) — Snowflake published arctic-embed-m-v1.5 embeddings (licence not stated *(unverified)*); has URLs → real domain filters; DL'21–23 qrels.
 - MS MARCO is non-commercial: publish code and metrics, never re-host text or embeddings.
 - Not usable for truncation: Cohere v3 embeddings (not Matryoshka-trained); big-ann 1B sets (96–200-d, not Matryoshka).

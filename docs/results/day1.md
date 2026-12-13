@@ -1,6 +1,6 @@
 # Day 1: exact search and Matryoshka truncation (dbpedia-100k, Apple M5, 1 core)
 
-> Stage notebook for onebit. Moved out of the top-level README on 2026-12-11; the text is unchanged apart from heading levels and link paths. Paths in code spans are relative to the repository root. Numbers are as measured at this stage: later corrections are listed under [What I got wrong](../../README.md#what-i-got-wrong) in the README. [All stages](README.md).
+> Stage notebook: numbers as measured at this stage. Later corrections are under [What I got wrong](../../README.md#what-i-got-wrong); paths in code spans are relative to the repository root. [All stages](README.md).
 
 The ground truth (top-100, 3072-d) was cross-checked against numpy on 200 queries: 100% set overlap and identical k-th scores. 98% of the lists match in exact order; the rest differ only by swapping near-tied neighbours.
 

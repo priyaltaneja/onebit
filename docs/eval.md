@@ -47,7 +47,7 @@ Fully open arrivals are wrong for agents in one respect: an agent cannot issue r
 
 For the first round of a task, `t_intended` is the Poisson arrival time. For a later round it is the release time just defined. In both cases it is a time the *workload* determines, never the generator. If the dispatcher is slow to notice a completed round, that delay lands in the next round's wait.
 
-Think times are presampled from the seed (`--think-ms`, `--think-dist fixed|exp`). DeepResearchGym's measured gaps replace this in E2.
+Think times are presampled from the seed (`--think-ms`, `--think-dist fixed|exp`), or read per round from the tasks file (`think_ms`, §8), which is how DeepResearchGym's recorded gaps are replayed.
 
 **Load is set as ρ.** `--saturate` runs the workers closed-loop, back to back, and reports the maximum throughput. `--rho 0.5` then offers half of that, in sub-queries per second. Tasks arrive at that rate divided by the mean number of sub-queries per task.
 
@@ -197,7 +197,7 @@ The grid, innermost loop first, so that the policies being compared run back to 
 | ρ | 0.5, 0.7, 0.8, 0.9 of the frozen saturation QPS, so every policy of a point is offered the same rate |
 | seed | 1 … 5 |
 
-That is 580 runs of 2,100 measured rounds: 29 per (seed, ρ), about 3 to 6 hours on the M5 depending on the saturation rate. One `load` command of the grid looks like this (`SAT`, `S`, `D` come from the two frozen files):
+That is 580 runs of 2,100 measured rounds: 29 per (seed, ρ). The grid was timed on the EPYC in P2 ([p2.md](results/p2.md#t1-timed-scheduling-and-admission-control)). One `load` command of the grid looks like this (`SAT`, `S`, `D` come from the two frozen files):
 
 ```sh
 target/release/load --engine coded --index data/index/msmarco_n2200_s1.2_b6 --no-verify \
@@ -220,11 +220,11 @@ target/release/bench index --index data/index/msmarco_n2200_s1.2_b6 \
 
 **How a gain is judged.** Paired by seed: `policy(seed) ÷ fifo(seed) − 1` for round p95 and p99, against the same quantity for the A/A copy of the cell and load. A change counts only if the median of its per-seed deltas is larger than the largest A/A per-seed delta and at least 4 of 5 seeds agree in sign (`t1_report.py`, column "verdict").
 
-`uv run scripts/t1_runs.py smoke` runs one seed of two cells at 300 rounds through the same code path, into `results/t1/smoke/`. With `ONEBIT_ALLOW_DIRTY_MACHINE=1` it runs on battery; it records the machine state and its report is headed "NOT A RESULT".
+`uv run scripts/t1_runs.py smoke` runs one seed of two cells at 300 rounds through the same code path, into `results/t1/smoke/` (not kept in the repository). With `ONEBIT_ALLOW_DIRTY_MACHINE=1` it runs on battery; it records the machine state and its report is headed "NOT A RESULT".
 
 ## 7c. Burst-batched scan under load (T4): grouped dequeue
 
-T4's kernel (`docs/engine/batch.md`) answers several queries with one pass over the lists they share. It only helps if a worker *holds* several queries of one round at the same moment. This section is the harness side: how a worker gets them, what is recorded, and what the timed grid will compare. **The timed grid has not been run**; what follows is the design, the tests, a prediction, and the commands. Two follow-ups are at the end of the section: **cross-round groups** (`--group-scope queue`, built, in the grid) and a **shared tier-2 rerank** (profiled, not built).
+T4's kernel (`docs/engine/batch.md`) answers several queries with one pass over the lists they share. It only helps if a worker *holds* several queries of one round at the same moment. This section is the harness side: how a worker gets them, what is recorded, and what the timed grids compare: the design, the tests, the prediction made before any timed run, and the commands. The grids were timed on the EPYC in P2 ([p2.md](results/p2.md#t4-timed-the-balanced-split)); there the batched engine runs the block-outer nest, since x86 has no interleaved one ([batch.md](engine/batch.md)). Two follow-ups are at the end of the section: **cross-round groups** (`--group-scope queue`, built, in the grid) and a **shared tier-2 rerank** (profiled, not built).
 
 ### Design
 
@@ -271,7 +271,7 @@ A free worker takes the next sub-query under the queue discipline **plus up to g
 
 Two inputs, both provisional (battery):
 
-1. **Service saved per group**, one thread, nprobe 220 (`uv run scripts/t4_report.py savings`: roundbench on the load test's rounds cut into the groups a worker is handed). Real rounds: 5 to 6% for a group of 2, 9 to 11% for 4, 14.5 to 14.8% for a whole round of 8 (the roundbench table's 13 to 14%, re-measured). Shuffled controls: 3%, 6%, 9 to 10%. The shared-scan fractions (0.24, 0.46, 0.63 for real groups of 2, 4, 8) are the ones the load generator then realised in the smoke run, to the third decimal.
+1. **Service saved per group**, one thread, nprobe 220 (`uv run scripts/t4_report.py savings`: roundbench on the load test's rounds cut into the groups a worker is handed). Real rounds: 5 to 6% for a group of 2, 9 to 11% for 4, 14.5 to 14.8% for a whole round of 8 (the roundbench table's 13 to 14%, re-measured). Shuffled controls: 3%, 6%, 9 to 10%. The shared-scan fractions are 0.24, 0.46 and 0.63 for real groups of 2, 4 and 8 (`results/t4/group_savings.json`).
 2. **E3's recorded FIFO traces** (nprobe 256, five seeds, ≈ 10.6k rounds per point), replayed through the ideal 3-server queue once as recorded and once with grouped service: each round in runs of `g`, one job per group lasting the sum of its members' recorded service times × (1 − saving), members done together (`uv run scripts/t4_report.py whatif`, `results/t4/whatif.md`). This is the T1 what-if method with the service scaled by the measured factor *and* the serialisation that the saving costs.
 
 Predicted change of round latency against the unbatched replay, real rounds: the median of the ten per-seed changes (two sources × five seeds), with the range of the p95 changes in brackets.
@@ -291,7 +291,7 @@ How to read it:
 - **Predicted best fixed g at w = 8: 4**, i.e. about ⌈w/c⌉ rounded up to the kernel's four-query pass. A load-aware rule (take a group only when no worker is idle) would avoid the low-load penalty; it is not built.
 - **The shuffled control gains about half as much** (w = 8, g = 4, ρ 0.9: p95 −13%, p99 −16%), in proportion to its smaller saving, as PLAN §5 was corrected to expect.
 - **The price and the bound.** Grouping without a saving (the `coded-g4` control arm) is predicted to *raise* p95 at w = 8: by 28 to 31% at ρ 0.5, falling to 9 to 10% at ρ 0.9. If the saving of a whole round cost no serialisation at all (not buildable: the saving exists only inside a group), p95 would fall 29 to 44% and p99 30 to 46% at ρ 0.7 to 0.9. Near saturation the queue amplifies a 14.5% saving about three-fold, which is also why the seed-to-seed range of every predicted gain is wide.
-- **What the replay cannot credit**: the saving was measured on one thread and is larger with all cores scanning (15.8% against 13.6% at w = 8, four threads); a shorter queue also shortens single services (E3: service p50 grows ~1.5× from ρ 0.3 to 0.9); E3 ran at nprobe 256, the grid at 220. All three point the same way, so the timed result may be larger than this. The smoke run below was (one seed, battery: not evidence).
+- **What the replay cannot credit**: the saving was measured on one thread and is larger with all cores scanning (15.8% against 13.6% at w = 8, four threads); a shorter queue also shortens single services (E3: service p50 grows ~1.5× from ρ 0.3 to 0.9); E3 ran at nprobe 256, the grid at 220. All three point the same way, so the timed result may be larger than this. The timed fixed-group grid is in [p2.md](results/p2.md#t4-timed-fixed-group-sizes) (on x86, with the block-outer nest).
 
 ### Tests
 
@@ -334,11 +334,10 @@ uv run scripts/t4_report.py analyze         # pools the seeds per point: results
 uv run scripts/t4_report.py tables          # results/t4/report.md
 
 uv run scripts/t4_runs.py list              # every run of the grid, without running it
-uv run scripts/t4_runs.py eta               # how long the T4 grid and the pending T1 grid will take
-
-# Everything that is waiting for AC: the T1 grid, then the T4 grid, each with its report.
-scripts/run_pending_timed.sh                # ~5 to 7 h on the M5; `scripts/run_pending_timed.sh eta` prints the estimate
+uv run scripts/t4_runs.py eta               # how long the grids will take at the frozen saturation
 ```
+
+On the Linux server, `scripts/cloud/run_all.sh` runs the T1 grid, the T4 balanced and fixed-group grids and the T2 A/B in order, each with its report ([scripts/cloud/README.md](../scripts/cloud/README.md)).
 
 The grid, innermost loop first, so that the arms being compared run back to back inside each seed (their order is rotated from seed to seed):
 
@@ -363,21 +362,21 @@ target/release/load --engine batched --group 4 --index data/index/msmarco_n2200_
 
 **How a gain is judged**: as in T1. Paired by seed, `arm(seed) ÷ coded(seed) − 1` for round p95 and p99, against the same quantity for the A/A copy; a change counts only if the median of its per-seed deltas exceeds the largest A/A per-seed delta and at least 4 of 5 seeds agree in sign. Every row carries the realised group size, the shared-scan fraction, worker time per sub-query, utilisation, measured ÷ simulated, and recall@50 of the sub-queries it served (the same for every arm: the results are identical by construction, and nothing is dropped or shed).
 
-**Time.** `uv run scripts/t4_runs.py eta`: a run lasts 2,100 rounds × w ÷ (ρ × saturation) plus about 3 s. At the saturation of the smoke run (1,934 QPS, battery, warm page cache) the T4 grid is 2.6 h (640 runs: 240 at w = 4, 400 at w = 8, unchanged by the cross-round arms) and the pending T1 grid 2.3 h: **5.0 h for both with their analyses**; at T1's earlier smoke saturation (1,241 QPS) the T4 grid is 3.6 h and both are 6.9 h.
+**Time.** `uv run scripts/t4_runs.py eta`: a run lasts 2,100 rounds × w ÷ (ρ × saturation) plus about 3 s (640 runs: 240 at w = 4, 400 at w = 8).
 
-**Smoke run.** `ONEBIT_ALLOW_DIRTY_MACHINE=1 uv run scripts/t4_runs.py smoke`, then `t4_report.py analyze --smoke` and `tables --smoke`: one seed, 300 rounds, three cells, ρ 0.5 and 0.9, into `results/t4/smoke/` (report headed NOT A RESULT). Taken on battery on 2026-12-11 to exercise the path end to end: 26 runs, every group size as configured, shared-scan fractions 0.24 / 0.46 / 0.63 for real groups of 2 / 4 / 8 (0.12 / 0.27 / 0.45 shuffled), measured ÷ simulated p95 between 1.00 and 1.08.
+**Smoke run.** `ONEBIT_ALLOW_DIRTY_MACHINE=1 uv run scripts/t4_runs.py smoke`, then `t4_report.py analyze --smoke` and `tables --smoke`: one seed, 300 rounds, three cells, ρ 0.5 and 0.9, into `results/t4/smoke/` (report headed NOT A RESULT; smoke outputs are not kept in the repository).
 
-**Found while smoking: a cold page cache poisons the saturation.** Every run maps the index with `--no-verify`, which reads nothing. The first smoke measured a "saturation" of 79 QPS (38 ms per query: page-ins from disk) where the warm figure is 1,934; ρ is a fraction of that number, so every run of that session would have been at 4% of the intended load. `t4_runs.py` now reads the index and query files before `sat` and before `grid`, and refuses to freeze a saturation whose three passes differ by more than 15%. `run_pending_timed.sh` does the same read before T1's `sat`, whose median of three passes otherwise absorbs one cold pass but not two.
+**A cold page cache poisons the saturation** (found in a smoke run on the M5). Every run maps the index with `--no-verify`, which reads nothing. That smoke run measured a "saturation" of 79 QPS (38 ms per query: page-ins from disk) where the warm figure was 1,934; ρ is a fraction of that number, so every run of that session would have been at 4% of the intended load. `t4_runs.py` and `t2_runs.py` now read the index and query files before `sat` and before the grid, and `t4_runs.py` refuses to freeze a saturation whose three passes differ by more than 15%. `scripts/cloud/run_all.sh` does the same read before T1's `sat`, whose median of three passes otherwise absorbs one cold pass but not two.
 
 ### The balanced split (`--group balanced`): the fix for the fixed group size
 
-Design, the argument that it cannot idle a worker, exactness, allocation and tests are in docs/engine/batch.md §13; this is the harness view. **Built and tested; its timed grid has not been run.**
+Design, the argument that it cannot idle a worker, exactness, allocation and tests are in docs/engine/batch.md §13; this is the harness view. **Timed in P2: acceptance PASS, 120 of 120 checks** ([p2.md](results/p2.md#t4-timed-the-balanced-split)).
 
 - **The problem.** The replay above says a fixed `g` makes the median round slower at every load and the tail worse at low load: it leaves workers idle (g = w), or uses two of three (g = 4 at w = 8), or makes one worker's share longer than a FIFO wave.
 - **The rule.** `loadgen::balanced_take(w, pos, c, cap)`: a round of `w` is cut, by position, into `min(c, w)` consecutive parts whose sizes differ by at most one, largest first; a free worker takes the picked round's queued sub-queries up to the next part boundary (`SchedQueue::pop_group_by`, the size read from the head record under the dequeue's lock, for the FIFO ring and the heap disciplines alike). With c = 3: 2 + 1 + 1 for w = 4, 3 + 3 + 2 for w = 8. `--group-cap` (default 4) bounds a group; a round whose largest part would exceed it is cut into runs of the cap.
 - **What it guarantees.** It never waits (the group is what is queued; the size is arithmetic on the round). No worker idles while a part of a round is still *queued* (a round has `min(c, w)` parts); once every part is taken, a worker that finishes a short part (the 2 of 3+3+2) idles while the others still hold unstarted members. No group holds more sub-queries than the `⌈w/c⌉` waves FIFO needs for the round; that bounds the count, not the time, and a part of three slow sub-queries can outlast FIFO (the replay's worst single seed: +9%). A round of one sub-query is a group of one, answered by the unbatched search. Results are bit-identical, nothing allocates in the timed path, the union cap applies as before.
 - **Records and analysis.** As for any round-scope group: the CSV, `group_jobs` and the grouped simulation need nothing new, because the parts of a burst do not depend on timing. The summary has `group_split = balanced` and `group` = the cap; the config hash includes the split.
-- **Arms** (`scripts/t4_runs.py bal`, a grid of its own so that its baseline runs back to back with it): `coded`, `coded@b` (the A/A copy), **`batched-bal`** (`--engine batched --group balanced`) and its no-saving control **`coded-bal`** (`--engine coded --group balanced`: the same grouping, each sub-query scanned alone), on all eight cells (trecrag, bcp × w 4, 8 × real, shuffled), ρ 0.3, 0.5, 0.7, 0.8, 0.9 of the T4 grid's frozen saturation, five paired seeds, the arm order rotated by seed: 800 runs under `results/t4/bal/runs`, about 3.6 h at the smoke run's saturation (`t4_runs.py eta`).
+- **Arms** (`scripts/t4_runs.py bal`, a grid of its own so that its baseline runs back to back with it): `coded`, `coded@b` (the A/A copy), **`batched-bal`** (`--engine batched --group balanced`) and its no-saving control **`coded-bal`** (`--engine coded --group balanced`: the same grouping, each sub-query scanned alone), on all eight cells (trecrag, bcp × w 4, 8 × real, shuffled), ρ 0.3, 0.5, 0.7, 0.8, 0.9 of the T4 grid's frozen saturation, five paired seeds, the arm order rotated by seed: 800 runs (`t4_runs.py eta` prints the time). The P2 outputs are under `results/linux/t4/bal/`.
 
 **Prediction** (`results/t4/whatif.md` §4; a replay of E3's traces with the measured group savings, **not a measurement**). The saving of a group of 3 is now measured (roundbench, one thread, AC power): 9.2 to 9.6% for real rounds, 5.1 to 6.0% for shuffled, against 5.9 to 6.5% / 2.8 to 3.9% for a group of 2 and 11.2 to 12.1% / 6.5 to 8.2% for 4. Change of round latency against the unbatched replay, median of the ten per-seed changes of a cell, Δp50 / Δp95 / Δp99:
 
@@ -553,6 +552,6 @@ Each load run writes `<out>.json` (config, config hash, git SHA with `-dirty` if
 - **Block-bootstrap intervals assume independent seconds.** That holds for stalls and busy periods shorter than a block; it does not cover a machine that is in a different state for minutes (thermal state, a background job). Pooled seeds, interleaved runs and the A/A spread cover that.
 - **ρ is nominal.** It is a fraction of closed-loop saturation; the realised utilisation is reported next to it and is lower on the Mac.
 - **The Mac is not a latency instrument.** QoS is a hint, there is no pinning, and background work preempts the dispatcher (visible as generator lag). PLAN §4.4 limits Mac claims to work metrics, query p99 and round p95 at w ≤ 8; p99.9 comes from pinned bare-metal Linux.
-- **`--pin` is written but untested** (no Linux machine yet).
-- **`load --out` treats the text after the last dot as an extension.** `--out results/x_r0.5__s3` writes `results/x_r0.json`. Pass the full file name (`….json`), as `scripts/e3_runs.py` now does; the first E3 session lost its per-run summaries to this and rebuilt them from the CSVs (`scripts/e3_fix_summaries.py`).
+- **`--pin` was used for every P2 run** (workers on CPUs 6 to 8, the dispatcher on 9). macOS has no pinning.
+- **`load --out` treats the text after the last dot as an extension.** `--out results/x_r0.5__s3` writes `results/x_r0.json`. Pass the full file name (`….json`), as `scripts/e3_runs.py` now does; the first E3 session lost its per-run summaries to this and rebuilt them from the CSVs with a one-off script, since removed (the rebuilt files say `"reconstructed": true`).
 - **A laptop asleep is not a server.** With the lid closed macOS ran the E3 session in DarkWake and slept through parts of it. `e3_runs.py` repeats any run during which the wall clock ran ahead of the monotonic clock; keep the machine awake and the lid open for anything that is to be quoted.

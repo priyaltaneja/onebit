@@ -89,7 +89,7 @@ Measured on the real index, w = 8, nprobe 220, k′ = 2,000, ms per round (time 
 
 **Decision: interleaved** (`RoundLoop::Interleaved`, the default). List-outer and block-outer share only memory loads, and on this machine that is worth 2 to 4% of a single-thread round at w = 8: the tier-1 scan runs at about 1.3 ns per code (0.77 G codes/s, 25 GB/s of code bytes), the lists are read sequentially, and the hardware prefetcher keeps up, so a list coming from DRAM instead of cache costs little. The scan is bound by its table lookups. The interleaved nest is the only one that removes arithmetic, and it is where most of the saving comes from. With four threads scanning at once the memory side matters somewhat more (the unbatched round slows from 10.2 to 14.0 ms per thread as the threads compete for bandwidth and for the performance cores) and shared loads alone are worth 6 to 7%; the laps of that table spread by ±6%, so only the interleaved column is clearly separated from unbatched there.
 
-The AVX2 and scalar kernels implement block-outer only; `RoundLoop::Interleaved` on those kernels runs block-outer. So on x86 the `interleaved` arm of `roundbench` measures block-outer: on the EPYC of P2 it saves 9.9 to 10.4% per real w = 8 round ([p2.md](../results/p2.md)).
+The AVX2 and scalar kernels implement block-outer only; `RoundLoop::Interleaved` on those kernels runs block-outer. So on x86 the `interleaved` arm of `roundbench` measures block-outer: on the EPYC of P2 it saves 9.3 to 9.5% per real w = 8 round at nprobe 220 and about 10% at nprobe 256 (`results/linux/t4/roundbench.md`, [p2.md](../results/p2.md)).
 
 ## 4. Exactness: why every query's result is bit-identical
 

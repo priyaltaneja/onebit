@@ -1,6 +1,6 @@
 # B4b: SIMD tier-2 scorer
 
-> Stage notebook for onebit. Moved out of the top-level README on 2026-12-11; the text is unchanged apart from heading levels and link paths. Paths in code spans are relative to the repository root. Numbers are as measured at this stage: later corrections are listed under [What I got wrong](../../README.md#what-i-got-wrong) in the README. [All stages](README.md).
+> Stage notebook: numbers as measured at this stage. Later corrections are under [What I got wrong](../../README.md#what-i-got-wrong); paths in code spans are relative to the repository root. [All stages](README.md).
 
 After B4 the rerank was the largest stage of a query: a scalar loop pulled each `b`-bit code out of the record's bit stream, 215 to 330 ns per 6-bit record depending on the machine's state. `src/tier2.rs` now scores sixteen dimensions per step with NEON, with the same record bytes, the same formula and an f32 query. Explainer: [docs/engine/quant.md](../engine/quant.md) §7.1 (unpacking, the bit-identity argument, paths not taken, interview questions); pipeline notes in [docs/engine/search.md](../engine/search.md) §7, §8 and §10.
 

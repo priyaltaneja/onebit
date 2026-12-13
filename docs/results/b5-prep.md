@@ -1,6 +1,6 @@
 # B5 prep: persistent index
 
-> Stage notebook for onebit. Moved out of the top-level README on 2026-12-11; the text is unchanged apart from heading levels and link paths. Paths in code spans are relative to the repository root. Numbers are as measured at this stage: later corrections are listed under [What I got wrong](../../README.md#what-i-got-wrong) in the README. [All stages](README.md).
+> Stage notebook: numbers as measured at this stage. Later corrections are under [What I got wrong](../../README.md#what-i-got-wrong); paths in code spans are relative to the repository root. [All stages](README.md).
 
 Stage 5a makes the index a directory on disk, so B5 can build MS MARCO once per configuration and sweep without rebuilding. Explainer: [docs/engine/index_format.md](../engine/index_format.md). Everything below was measured **on the first 2M MS MARCO passages, with the base embedding job and the ground-truth job running (load average 70 to 90)**: times are provisional and pessimistic; sizes and memory are not affected.
 
@@ -45,4 +45,4 @@ The recall row is a pipeline check on a subset, not an MS MARCO result.
 - **`Ivf::ids`, `Ivf::list_of`, `Codes::tier1`, `Codes::scale` and `Codes::tier2` are `Buf<T>` now, not `Vec<T>`.** They dereference to slices, so the query path is unchanged; code that needs a `Vec` calls `.to_vec()`.
 - **`Task` gained `think_ns`** (and `Task::new`); a tasks file without `think_ms` yields exactly the plans it did before.
 - **No cold-cache numbers**: dropping the page cache needs root on macOS. Every "load" time above is with a warm cache.
-- **All times are from a busy machine** and should be re-taken before they are quoted.
+- **All times are from a busy machine** and should be re-taken before they are quoted. *Resolved: [B5](b5.md) re-took them on the full collection.*

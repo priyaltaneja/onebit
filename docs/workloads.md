@@ -11,9 +11,11 @@ constructions (LLM-decomposed questions and kNN clusters), each with a shuffled
 control, and one statistic, probed-list overlap, says how much each source
 would let an engine share work inside a round.**
 
-Status on 2026-12-11: all four sources are built. The decomposition ran in
-full (§5), overlap is measured on the engine's own centroids (§6), and the
-T4 gate (§6): **not met on pairwise Jaccard, but passes on the shared-scan fraction PLAN §5 adopted on 2026-12-11**, and **passes again re-measured at the operating nprobe** (220 and 256: 0.63 to 0.66 shared at w = 8 against 0.45 to 0.53 for the shuffled control; second update in §6).
+All four sources are built, the decomposition ran in full (§5), and overlap
+is measured on the engine's own centroids (§6). The T4 gate (§6) fails on
+pairwise Jaccard but passes on the shared-scan fraction PLAN §5 adopted, at the
+operating nprobe too (220 and 256: 0.63 to 0.66 shared at w = 8 against 0.45
+to 0.53 for the shuffled control).
 
 ## 1. Files, and how a run pairs tasks with queries
 
@@ -52,30 +54,14 @@ the MS MARCO queries: `embed_queries.py` imports `Embedder`, `QUERY_PREFIX`,
 `truncate_renorm`, `check` and `write_atomic` from `embed.py` instead of
 re-implementing them.
 
-**Update (stage 5a): all three requests below are implemented.** `load` takes
-`--queries FILE.f16 --queries-meta queries.meta.json` (or `--qdim 256`), reads
-`think_ms` for round chaining (`--think-scale F` compresses the gaps,
-`--ignore-think-ms` drops them), and every saved index directory holds
-`centroids.fvecs` (`build-index --dump-centroids PATH` writes it elsewhere).
-See docs/eval.md §8–9. The original requests, for the record:
-
-**What the load generator needs before it can run these** (requests for the
-Rust side; nothing under `src/` was changed here):
-
-1. **A query-file flag.** `load.rs` reads only `DIR/queries.fvecs`. It needs
-   something like `--queries FILE.f16 --qdim 256`; `io::F16Matrix::open(path,
-   dim).to_matrix()` already does the conversion. Until then the tasks files
-   validate against the current binary with the null engine and `--nq ROWS`
-   (checked: all files parse, and an index ≥ `nq` is rejected).
-2. **`think_ms`.** The parser ignores unknown fields, so the field is harmless
-   but unused. `think_ms[r]` is the gap in milliseconds before round `r`
-   (`think_ms[0]` is always 0), at whole-second resolution. Until the generator
-   reads it, the closest setting is `--think-ms 5000 --think-dist fixed` (the
-   DRG median). The mean is 24,159 ms because the tail is heavy (p90 60 s, p99
-   289 s), so an exponential with the right median has the wrong mean and vice
-   versa. Real gaps are also far longer than a 10 s run: replaying them needs
-   either long runs or a stated time-compression factor.
-3. **A centroid dump**, for §6: `io::write_fvecs(path, &ivf.centroids)`.
+`load` reads these directly: `--queries FILE.f16 --queries-meta
+queries.meta.json` (or `--qdim 256`), `think_ms` per round for the chaining
+(`--think-scale F` compresses the gaps, `--ignore-think-ms` drops them), and
+every saved index directory holds the `centroids.fvecs` that §6 needs
+(`build-index --dump-centroids PATH` writes it elsewhere). See docs/eval.md
+§8–9. DRG's recorded gaps are at whole-second resolution and heavy-tailed
+(median 5 s, mean 24,159 ms, p90 60 s, p99 289 s), far longer than a 10 s run:
+replaying them needs long runs or a stated time-compression factor.
 
 ## 2. Source 1, `drg`: DeepResearchGym sessions at native width
 
@@ -414,38 +400,31 @@ same queries, width and nprobe in brackets:
 | subq-bcp | 8 | 0.49 (0.16) | 0.53 (0.23) | 0.57 (0.33) |
 | subq-bcp | 16 | 0.65 (0.27) | 0.69 (0.37) | 0.72 (0.48) |
 
-### T4 gate verdict: superseded (see the update below)
+### T4 gate verdict
 
-> **Update, 2026-12-11.** PLAN §5 now defines the T4 gate as the **shared-scan fraction** (1 − distinct ÷ (w·nprobe)) ≥ 25% at w = 8 on the decomposed rounds, clearly above the shuffled control, measured on the real index at the B5 operating nprobe. On nlist 2200 at nprobe 16 / 32 / 64: trecrag w8 is 0.49 / 0.52 / 0.55 vs shuffled 0.12 / 0.18 / 0.26; bcp w8 is 0.49 / 0.53 / 0.57 vs 0.16 / 0.23 / 0.33. That **passes** the new gate, pending a measurement at nprobe 256. The pairwise-Jaccard analysis below is kept as the original reading. The per-index `overlap.subq.*.json` keys were relabelled: `shuffled-subq-*` = controls, bare `trecrag.wN` / `bcp.wN` = real rounds.
+The gate was first written (PLAN, before T4 moved into v1) as "probed-list
+overlap ≥ 30% in real parallel sub-query sets". Read as this section's overlap
+statistic, the mean pairwise Jaccard of a round's probe sets, **it fails in all
+18 cells** (2 sets × 3 widths × 3 nprobe): the means run from 0.19 to 0.28, and
+the highest, BrowseComp-Plus at w = 16 and nprobe 64, is 0.275 ± 0.007, more
+than three standard errors below 0.30. Between 13% and 35% of rounds reach
+0.30; the median round is at 0.15 to 0.25.
 
-> **Update, 2026-12-11 (T4 step 0): the gate is re-measured at the operating nprobe and passes.** Real index `msmarco_n2200_s1.2_b6`, decomposed rounds only, `results/t4/gate_overlap.msmarco_n2200_s1.2_b6.json` (real) and `gate_overlap_shuffled.…json` (controls). Shared-scan fraction, mean over rounds (SE ≤ 0.006):
->
-> | rounds | w | nprobe 220 real | shuffled | nprobe 256 real | shuffled |
-> |---|---|---|---|---|---|
-> | trecrag (105) | 4 | 0.442 | 0.275 | 0.455 | 0.296 |
-> | trecrag | 8 | **0.631** | 0.454 | **0.644** | 0.481 |
-> | trecrag | 16 | 0.765 | 0.624 | 0.776 | 0.652 |
-> | bcp (300) | 4 | 0.461 | 0.326 | 0.472 | 0.345 |
-> | bcp | 8 | **0.652** | 0.508 | **0.662** | 0.530 |
-> | bcp | 16 | 0.787 | 0.660 | 0.795 | 0.681 |
->
-> Pairwise Jaccard at nprobe 220 / 256: 0.32 / 0.34 (trecrag), 0.35 / 0.36 (bcp) real, 0.14 / 0.15 and 0.18 / 0.20 shuffled. Two things changed from the nprobe 16–64 reading: the real rounds share more (0.63 vs 0.55), and **the shuffled control shares far more (0.45 to 0.53 vs 0.26 to 0.33)**, because a query now probes a tenth of all lists and any two queries collide by chance. The margin over the control is 13 to 18 points. The gate (≥ 25% and clearly above the control) holds; "the control shows no gain" does not, and T4's write-up reports the control's gain next to the real one (README T4).
->
-> ```sh
-> W=data/workloads; C=data/index/msmarco_n2200_s1.2_b6/centroids.fvecs
-> uv run scripts/overlap.py compute --centroids $C --queries $W/subq/queries.256.f16 --nprobe 64,220,256 --min-tasks 1 \
->     --out results/t4/gate_overlap.msmarco_n2200_s1.2_b6.json --tasks $W/subq/{trecrag,bcp}.w{4,8,16}.tasks.jsonl
-> uv run scripts/overlap.py compute --centroids $C --queries $W/subq/queries.256.f16 --nprobe 64,220,256 --min-tasks 1 \
->     --out results/t4/gate_overlap_shuffled.msmarco_n2200_s1.2_b6.json --tasks $W/shuffled/subq-{trecrag,bcp}.w{4,8,16}.tasks.jsonl
-> ```
-
-PLAN §7 gates the task-batched scan (T4) on "probed-list overlap ≥ 30% in real
-parallel sub-query sets". Read as this section's overlap statistic, the mean
-pairwise Jaccard of a round's probe sets, **the gate fails in all 18 cells**
-(2 sets × 3 widths × 3 nprobe): the means run from 0.19 to 0.28, and the
-highest, BrowseComp-Plus at w = 16 and nprobe 64, is 0.275 ± 0.007, more than
-three standard errors below 0.30. Between 13% and 35% of rounds reach 0.30;
-the median round is at 0.15 to 0.25. T4 stays unbuilt.
+PLAN §5 then defined the gate as the **shared-scan fraction** (1 − distinct ÷
+(w·nprobe)) ≥ 25% at w = 8 on the decomposed rounds, clearly above the
+shuffled control, on the real index at the operating nprobe. At nprobe 16 / 32
+/ 64 that already passes (trecrag w8 0.49 / 0.52 / 0.55 vs shuffled 0.12 /
+0.18 / 0.26; bcp w8 0.49 / 0.53 / 0.57 vs 0.16 / 0.23 / 0.33), and
+**re-measured at nprobe 220 and 256 it passes again**: 0.63 to 0.66 real
+against 0.45 to 0.53 shuffled, a margin of 13 to 18 points (full table and
+commands: [T4, the gate](results/t4.md#the-gate-step-0)). Pairwise Jaccard
+there is 0.32 / 0.34 (trecrag) and 0.35 / 0.36 (bcp) real, 0.14 / 0.15 and
+0.18 / 0.20 shuffled. The shuffled control shares far more than at nprobe
+16–64 because a query now probes a tenth of all lists and any two queries
+collide by chance, so "the control shows no gain" does not hold; T4 reports
+the control's gain next to the real one. The per-index `overlap.subq.*.json`
+keys were relabelled: `shuffled-subq-*` = controls, bare `trecrag.wN` /
+`bcp.wN` = real rounds.
 
 What qualifies the verdict:
 
@@ -456,11 +435,10 @@ What qualifies the verdict:
   control merges 5% to 48%. And a merged visit is not a saved scan: each query
   still scores every code of the shared list against its own lookup table, so
   the saving is the memory traffic of loading the list once, not the
-  arithmetic. PLAN does not say which statistic the 30% refers to. The
-  pairwise one is used here because it does not depend on w and is the
-  statistic this document defined before the data existed. If T4 is revisited,
-  the case for it is the w ≥ 8 rows of the second table, and it should be
-  argued from a measured cost model, not from this threshold.
+  arithmetic. (Measured later in T4: on the M5 shared loads alone are worth
+  2 to 4% of a round, and the saving that pays shares the nibble split too.)
+  The pairwise statistic was used first because it does not depend on w and
+  was defined before the data existed.
 - **The numbers are an upper bound for an in-domain deployment.** These
   queries are foreign to the corpus to different degrees, and foreign queries
   crowd into fewer lists: unrelated sub-queries overlap at 0.02 (TREC RAG) and
@@ -612,9 +590,6 @@ bands), `drg_tasks.json`, `knn_summary.json`,
 
 ## 10. Open points
 
-- **The T4 verdict depends on which statistic "overlap" means** (§6). The
-  pairwise Jaccard fails the 30% gate; the merged-visit share passes it. PLAN
-  should name one.
 - **BrowseComp-Plus is a 300-question sample**, not all 830. To add the
   rest, delete `sample.ids` and rerun without `--sample` (about 2 more hours;
   finished questions are skipped). The row order of the `subq` set then
@@ -622,7 +597,6 @@ bands), `drg_tasks.json`, `knn_summary.json`,
 - **Overlap is at n = 2,200.** If B5 picks another nlist, the sub-query
   sensitivity files cover 880 and 8,800; rerun the suite for the rest.
 - **The specialization band is not reachable from the load pool** (§4).
-- **The load generator could not read an f16 query file or `think_ms`** when this was written; it can since stage 5a (§1).
 - **Only one BrowseComp-Plus trajectory run was fetched** (of four released:
   BM25 or Qwen3-Embedding-8B, with GPT-5 or o3). The others may batch calls
   differently.

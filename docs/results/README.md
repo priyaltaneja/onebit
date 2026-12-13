@@ -1,8 +1,8 @@
 # Stage-by-stage notebook
 
-The lab notebook behind the [top-level README](../../README.md): one file per stage, in the order the work was done. Each file is the section that used to live in the README, moved here on 2026-12-11 with its text unchanged (only heading levels and link paths differ). Every table, command and caveat is kept.
+The lab notebook behind the [top-level README](../../README.md): one file per stage, in the order the work was done, with every table, command and caveat.
 
-**Read these as a record, not as the current state.** A stage reports what was known when it was written. Where a later stage corrected an earlier one, the correction is listed in the README under [What I got wrong](../../README.md#what-i-got-wrong); the best-known cases are B5's "1.04 M codes" (0.89 M on a finer grid, see T2) and Day 1's "memory-bound" claim (see B3 and T4). Paths in code spans are relative to the repository root.
+**Read these as a record, not as the current state.** A stage reports what was known when it was written. Where a later stage corrected an earlier one, the correction is listed in the README under [What I got wrong](../../README.md#what-i-got-wrong); the best-known cases are B5's "1.04 M codes" (0.89 M on a finer grid, see T2) and Day 1's "memory-bound" claim (see B3 and T4). Open points that a later stage closed are marked *Resolved* with a pointer. Paths in code spans are relative to the repository root.
 
 | Stage | File | What it covers | Data | Timings |
 |---|---|---|---|---|
