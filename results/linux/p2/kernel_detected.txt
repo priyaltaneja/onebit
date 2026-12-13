@@ -1,0 +1,1 @@
+== saved index: 28273 queries (data/workloads/subq/queries.256.f16), truth data/msmarco/gt/subq.d256.top100.ivecs, k = 50, tier-1 scan avx2, tier-2 scorer scalar ==

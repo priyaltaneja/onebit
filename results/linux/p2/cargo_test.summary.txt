@@ -1,0 +1,29 @@
+     Running unittests src/lib.rs (target/release/build/onebit/2f43ff177d22b26e/out/onebit-2f43ff177d22b26e)
+running 261 tests
+test result: ok. 261 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.59s
+     Running unittests src/bin/bench.rs (target/release/build/onebit/80f4cad7f763b548/out/bench-80f4cad7f763b548)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/build.rs (target/release/build/onebit/5b0837033de9d555/out/build_index-5b0837033de9d555)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/gt.rs (target/release/build/onebit/225cb908e7a30c54/out/gt-225cb908e7a30c54)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/kernelbench.rs (target/release/build/onebit/35bf992dfbbaa322/out/kernelbench-35bf992dfbbaa322)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/load.rs (target/release/build/onebit/0113b3dff81c3037/out/load-0113b3dff81c3037)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/bin/roundbench.rs (target/release/build/onebit/4a932b2c555b397e/out/roundbench-4a932b2c555b397e)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/cli.rs (target/release/build/onebit/1d8b5d8043ba670b/out/cli-1d8b5d8043ba670b)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+     Running tests/zero_alloc.rs (target/release/build/onebit/99d51f270dff11f8/out/zero_alloc-99d51f270dff11f8)
+running 25 tests
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.01s
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

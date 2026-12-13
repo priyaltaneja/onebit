@@ -1,0 +1,48 @@
+{
+ "qps": 904.242827480343,
+ "mean_service_us": 3317.6934786598845,
+ "passes_qps": [
+  904.2569811795843,
+  904.242827480343,
+  903.9149657888947
+ ],
+ "passes_spread": 0.0003783712004270523,
+ "engine": "coded, base arm (single queries; both arms' rho is a fraction of this)",
+ "arms": {
+  "base": {
+   "passes_qps": [
+    904.2569811795843,
+    904.242827480343,
+    903.9149657888947
+   ],
+   "passes_spread": 0.0003783712004270523,
+   "qps": 904.242827480343,
+   "mean_service_us": 3317.6934786598845,
+   "index": "data/index/msmarco_n2200_s1.2_b6",
+   "nprobe": 220
+  },
+  "t2": {
+   "passes_qps": [
+    881.0779149916298,
+    881.5299394654319,
+    881.0639607851294
+   ],
+   "passes_spread": 0.0005288817850264138,
+   "qps": 881.0779149916298,
+   "mean_service_us": 3404.9203532682704,
+   "index": "data/index/msmarco_n2200_s1.2_b6_r0.10_soar",
+   "nprobe": 200
+  }
+ },
+ "t2_over_base_qps": 0.9743819781758604,
+ "config": {
+  "kprime": 2000,
+  "workers": 3,
+  "sat_secs": 10,
+  "pin": [
+   "--pin",
+   "6"
+  ]
+ },
+ "git": "7344932-dirty"
+}

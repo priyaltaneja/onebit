@@ -1,0 +1,2 @@
+{"time": "2026-12-12 23:13:25", "phase": "t2ab sat", "loadavg": [1.0068359375, 1.51025390625, 2.34619140625], "top_cpu": ["42.8 python", "0.0 systemd", "0.0 kworker/23:2-i40e", "0.0 md0_raid1", "0.0 tuned"]}
+{"time": "2026-12-12 23:14:26", "phase": "t2ab grid", "loadavg": [2.28076171875, 1.77734375, 2.38330078125], "top_cpu": ["37.5 python", "0.0 systemd", "0.0 kworker/23:2-i40e", "0.0 md0_raid1", "0.0 tuned"]}

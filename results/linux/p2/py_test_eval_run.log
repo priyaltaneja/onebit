@@ -1,0 +1,6 @@
++ uv run scripts/test_eval_run.py
+Downloading scipy (33.7MiB)
+ Downloaded scipy
+Installed 8 packages in 104ms
+......sss......                                                          [100%]
+12 passed, 3 skipped in 1.31s

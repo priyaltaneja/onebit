@@ -19,9 +19,10 @@ The lab notebook behind the [top-level README](../../README.md): one file per st
 | E3 | [e3.md](e3.md) | **Baseline tail latency under fan-out**: harness A/A, saturation, burst and dispersed rounds, attribution, FAISS comparison, base gate | MS MARCO 8.8M | provisional absolutes (lid closed, six sleeps) |
 | T2 | [t2.md](t2.md) | Boundary replication (closest and SOAR second lists), the second-list oracle | MS MARCO 8.8M | none (recall and work only) |
 | T3 | [../engine/budget_learned.md](../engine/budget_learned.md) | Learned probe budget, offline half (Python simulation on routing recall; no Rust) | MS MARCO 8.8M | none |
-| T1 | [t1.md](t1.md) | Round-aware scheduling and admission control: proofs, tests, replays of E3 traces | E3 traces | none (timed grid pending) |
-| T4 | [t4.md](t4.md) | Burst-batched scan: overlap gate, kernel, single-thread microbenchmark | MS MARCO 8.8M | provisional, machine labelled dirty |
+| T1 | [t1.md](t1.md) | Round-aware scheduling and admission control: proofs, tests, replays of E3 traces | E3 traces | none (timed in P2) |
+| T4 | [t4.md](t4.md) | Burst-batched scan: overlap gate, kernel, single-thread microbenchmark | MS MARCO 8.8M | provisional, machine labelled dirty (timed in P2) |
+| P2 | [p2.md](p2.md) | **Linux bare metal (EPYC 7443P, pinned)**: AVX2 first run and cross-arch identity, kernel, memory-headroom test, timed T1, T4 balanced split (acceptance) and fixed groups, T2 latency A/B, single-query p99.9 | MS MARCO 8.8M, E2 rounds | **timed, pinned** |
 
 Not moved, because they were never README sections: ground truth and metric definitions ([../groundtruth.md](../groundtruth.md)), the data pipeline ([../data.md](../data.md)), the harness design ([../eval.md](../eval.md)), and the per-module explainers in [../engine/](../engine/). Other documents that say "README, B5" or "README T4" mean the files above.
 
-Raw summaries behind every table are under `results/` (`b5/`, `e3/`, `t1/`, `t2/`, `t3/`, `t4/`, `gt/`, `workloads/`, and `runs.jsonl` for the dbpedia stages). Per-query CSVs and run logs are under `results/raw/`, which is not committed.
+Raw summaries behind every table are under `results/` (`b5/`, `e3/`, `t1/`, `t2/`, `t3/`, `t4/`, `gt/`, `workloads/`, `linux/` for P2, and `runs.jsonl` for the dbpedia stages). Per-query CSVs and run logs are under `results/raw/`, which is not committed.

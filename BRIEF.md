@@ -45,13 +45,12 @@ So the technique is not novel. **What is new is the measurement**, focused on on
 
 Exa's published numbers (2024 design and 2025–26 posts) and the literature shortlist are in [docs/research.md](docs/research.md).
 
-## State as of Dec 11 2026 (v1 built; timed tail runs and Linux pending)
-- **Deliverable:** [README.md](README.md) is now the short write-up (headline table, how it works, findings, corrections, 1B extrapolation, status). The stage-by-stage notebook it replaced is in [docs/results/](docs/results/README.md), one file per stage, text unchanged.
-- **Built and measured on work and quality** (last commit 6d03192; 265 tests): balanced IVF, 32-byte residual sign codes, NEON lookup-table kernel, append-buffer collector, 6-bit NEON rerank, allocation-free pipeline, mmap index (B1–B5); open-loop fan-out harness (E1); agent workloads (E2); baseline under fan-out plus the FAISS comparison (E3); boundary replication (T2); learned budget, offline only (T3); scheduling and admission policies (T1); batched-scan kernel (T4).
-- **Headline (MS MARCO 8.8M, default nprobe 256, k′ 2,000):** 38.1 B/vector hot; nDCG@10 0.4063 on dev-small, −0.0138 [−0.0170, −0.0106] vs exact 768-d; recall@50 0.9547 vs exact 256-d; about 400 QPS/core (provisional), so the 1,500 QPS/core target is **missed** at this quality; 1.1 to 2.2× FAISS IVF-PQ fast-scan at equal bytes (provisional, same-pass ratios). The 0.95 line is really nprobe 220 (891,714 codes, 10.1% of the corpus).
-- **Findings:** routing, not compression, is the bottleneck; 4-bit rerank cannot pass, so 6-bit; replication does not cut work at the target; the learned budget is a throughput lever, not a tail fix; FIFO already serves rounds together; batching shares arithmetic, not memory; no public trace shows parallel width. The fan-out tail is queue wait (96 to 100% of the slowest 0.1% on w = 8 bursts), and bursting costs 3.7 to 6.4× round p95 over dispersed.
-- **Not yet true, do not claim:** any measured 1B number; any p99.9; any Linux or AVX2 result (AVX2 compiles, has never run); any *timed* gain from T1, T2, T3 or T4 (T1 and T3 are replays and simulations, T4 a single-thread microbenchmark on a machine labelled dirty). All Mac latencies are provisional.
-- **Pending:** timed T1 and T4 grids on AC power (`scripts/run_pending_timed.sh`; docs/eval.md §7b, §7c); T2 and T3 timed runs if time allows; P2 Linux bare-metal confirmation, awaiting approval to spend.
+## State as of Dec 13 2026 (v1 built; timed on Linux bare metal)
+- **Deliverable:** [README.md](README.md) is the short write-up. The stage-by-stage notebook is in [docs/results/](docs/results/README.md), one file per stage; the Linux run is [docs/results/p2.md](docs/results/p2.md).
+- **Built and measured** (289 tests, passing on the M5 and on the EPYC): balanced IVF, 32-byte residual sign codes, NEON and AVX2 lookup-table kernels, append-buffer collector, 6-bit rerank (NEON; scalar on x86), allocation-free pipeline, mmap index (B1–B5); open-loop fan-out harness (E1); agent workloads (E2); baseline and FAISS (E3); boundary replication (T2); learned budget, offline only (T3); scheduling and admission (T1); batched scan and the balanced split (T4).
+- **Headline (MS MARCO 8.8M, nprobe 220–256, k′ 2,000):** 38.1 B/vector hot; nDCG@10 0.4063 on dev-small, −0.0138 [−0.0170, −0.0106] vs exact 768-d; recall@50 0.95; about 300 QPS/core pinned on an EPYC 7443P (Mac about 400, provisional), so the 1,500 target is **missed**; AVX2 results bit-identical to NEON.
+- **Timed on pinned Linux bare metal (Cherry Servers EPYC 7443P, 17 h, €4.91):** single-query p99.9 8.65 ms at half load (p50 3.42). Admission control at ρ 0.9 cuts admitted round p95 by 80 to 82% for 16 to 17% shed. The balanced batched scan passes acceptance (120 of 120) and cuts round p95 by 31 to 32% at ρ 0.9 with nothing dropped. FIFO already serves rounds together (SRPT/EDF no better, mixed-width SRPT worse). Boundary replication is +22 to 34% slower at ρ 0.9 at equal recall. Memory bandwidth is not a factor (three workers keep 95.8% of one worker's throughput).
+- **Not yet true, do not claim:** any measured 1B number; round tails at w > 8; thread scaling beyond three workers; FAISS under the same load generator; an AVX2 rerank; T3 in the engine. Mac latencies remain provisional.
 - **Who wrote the code:** subagents, stage by stage, with a line-by-line explainer per core module in `docs/engine/` for interview prep (see Decisions).
 
 ## Decisions (Dec 10 2026)
@@ -63,7 +62,6 @@ Exa's published numbers (2024 design and 2025–26 posts) and the literature sho
 - **Subagents now write all code, including the core engine** (Priyal's decision, Dec 10). Each core module gets a line-by-line explainer in `docs/engine/` for interview prep. One git commit per tested stage.
 
 ## Next steps
-1. Run the pending timed grids on AC power, lid open, nothing else running; add their tables to `docs/results/t1.md` and `t4.md` and one line each to the README's findings and status.
-2. P2 (Linux bare metal, about $10–20) once approved: AVX2 kernel's first run, pinned p99.9, rounds at w ≤ 32, FAISS under the same load generator.
-3. Read the `docs/engine/` explainers until every line of the core modules can be defended in an interview.
-4. Fill in the `[X]` numbers in the resume's onebit bullets (`~/Documents/exa-application/resume/Priyal_Taneja_Resume_Exa.tex`) from the README's headline table, then apply through the referral link.
+1. Read the `docs/engine/` explainers (and `docs/results/p2.md`) until every line of the core modules and every timed claim can be defended in an interview.
+2. Fill in the `[X]` numbers in the resume's onebit bullets (`~/Documents/exa-application/resume/Priyal_Taneja_Resume_Exa.tex`) from the README's headline table, then apply through the referral link.
+3. Optional, if time: an AVX2 tier-2 scorer; rounds at w = 16–32 and FAISS under the load generator on the same kind of box (the cloud kit in `scripts/cloud/` reruns in one command).

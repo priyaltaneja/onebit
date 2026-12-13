@@ -1,0 +1,3 @@
+{"time": "2026-12-12 09:12:04", "phase": "t1 sat", "loadavg": [1.0, 1.0, 1.0], "top_cpu": ["104 uv", "42.8 python", "0.7 systemd", "0.3 md0_raid1", "0.0 dbus-daemon"]}
+{"time": "2026-12-12 09:12:36", "phase": "t1 calib", "loadavg": [1.7783203125, 1.2041015625, 1.0693359375], "top_cpu": ["210 python", "0.7 systemd", "0.3 md0_raid1", "0.0 dbus-daemon", "0.0 systemd-logind"]}
+{"time": "2026-12-12 09:15:29", "phase": "t1 grid", "loadavg": [2.19287109375, 1.67041015625, 1.27294921875], "top_cpu": ["42.8 python", "0.6 systemd", "0.3 md0_raid1", "0.0 dbus-daemon", "0.0 systemd-logind"]}

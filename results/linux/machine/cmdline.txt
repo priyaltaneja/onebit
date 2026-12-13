@@ -1,0 +1,1 @@
+BOOT_IMAGE=/boot/vmlinuz-6.8.0-155-generic root=UUID=cdf2ddfe-2bef-45de-ab95-a80097bf585f ro nosmt isolcpus=nohz,domain,managed_irq,6-9 nohz_full=6-9 rcu_nocbs=6-9 irqaffinity=0-5

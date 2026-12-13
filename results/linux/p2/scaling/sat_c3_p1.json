@@ -1,0 +1,33 @@
+{
+  "engine": "coded(nlist=2200,dim=256,budget=Fixed(220),kprime=2000,rerank=6bit-residual)",
+  "git": "7344932",
+  "k": 50,
+  "kind": "saturation",
+  "loadavg_after": [
+    2.34423828125,
+    0.77587890625,
+    0.28125
+  ],
+  "loadavg_before": [
+    1.6865234375,
+    0.55126953125,
+    0.19921875
+  ],
+  "machine": {
+    "arch": "x86_64",
+    "cpu": "AMD EPYC 7443P 24-Core Processor",
+    "logical_cpus": 20,
+    "os": "linux",
+    "performance_cores": null
+  },
+  "provisional": true,
+  "qos_requested": true,
+  "saturation": {
+    "mean_service_us": 3305.1601623333695,
+    "measured": true,
+    "qps": 907.6713830009107,
+    "queries": 18154,
+    "secs": 20.000625862333333,
+    "workers": 3
+  }
+}

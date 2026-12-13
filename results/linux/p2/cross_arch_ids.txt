@@ -1,0 +1,2 @@
+top-50 ids, this machine (x86) vs the Mac (NEON), nprobe 220, k' 2000: 28273 vs 28273 queries; identical rows 28273 (100.000%), identical sets 28273 (100.000%), mean overlap 1.000000
+IDENTICAL

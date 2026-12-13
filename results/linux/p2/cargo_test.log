@@ -1,0 +1,350 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+     Running unittests src/lib.rs (target/release/build/onebit/2f43ff177d22b26e/out/onebit-2f43ff177d22b26e)
+
+running 261 tests
+test budget::tests::epsilon_counts_the_lists_within_eps_of_the_best ... ok
+test budget::tests::epsilon_is_clamped_to_p_min_and_p_cap ... ok
+test budget::tests::epsilon_ties_with_the_best_are_all_probed_at_eps_zero ... ok
+test budget::tests::fixed_is_nprobe_clamped_to_the_index ... ok
+test buf::tests::f16_is_read_as_its_bits ... ok
+test buf::tests::owned_and_mapped_read_the_same ... ok
+test collect::tests::fewer_pushes_than_k_returns_them_all ... ok
+test collect::tests::key_order_is_total_cmp_then_lower_id ... ok
+test collect::tests::reset_reuses_the_buffer_and_forgets_the_threshold ... ok
+test buf::tests::a_misaligned_start_is_refused ... ok
+test collect::tests::threshold_is_the_kth_best_of_an_earlier_prefix ... ok
+test collect::tests::key_order_matches_topk_order ... ok
+test collect::tests::signed_zeros_infinities_and_nan_follow_topk ... ok
+test collect::tests::key_round_trips_every_bit_pattern ... ok
+test collect::tests::unsorted_finish_holds_the_same_set ... ok
+test engine::tests::flat_engine_matches_flat_search ... ok
+test buf::tests::a_range_outside_the_mapping_is_refused ... ok
+test budget::tests::epsilon_degenerates_to_fixed ... ok
+test engine::tests::null_engine_spins_for_its_service_time ... ok
+test flat::tests::finds_itself_first ... ok
+test budget::tests::epsilon_is_monotone_and_capped ... ok
+test collect::tests::equals_topk_with_repeated_ids ... ok
+test collect::tests::equals_topk_with_ties_in_any_order ... ok
+test flat::tests::dot_matches_naive ... ok
+test engine::tests::null_engine_stalls_exactly_one_call ... ok
+test collect::tests::equals_topk ... ok
+test engine::tests::coded_engine_is_the_searcher_and_fills_every_work_field ... ok
+test engine::tests::ivf_engine_reports_the_index_stats ... ok
+test index::tests::header_round_trips_and_rejects_garbage ... ok
+test index::tests::an_index_without_codes_or_a_manifest_is_refused ... ok
+test flat::tests::streaming_ground_truth_equals_search_bit_for_bit ... ok
+test engine::tests::a_round_through_either_engine_is_the_same_answers ... ok
+test batch::tests::an_empty_round_answers_nothing ... ok
+test batch::tests::a_nan_query_in_a_round_names_the_problem - should panic ... ok
+test batch::tests::reading_past_the_round_is_refused - should panic ... ok
+test batch::tests::the_union_is_scanned_best_rank_first ... ok
+test index::tests::xxh64_matches_the_reference_vectors ... ok
+test io::tests::f16_dim_comes_from_meta_json_in_both_layouts ... ok
+test io::tests::f16_matrix_reads_rows_as_f32 ... ok
+test batch::tests::the_round_counters_are_the_overlap_statistic ... ok
+test io::tests::fvecs_roundtrip ... ok
+test batch::tests::one_query_is_the_unbatched_search ... ok
+test io::tests::truncate_renormalizes ... ok
+test io::tests::matrix_implements_rows ... ok
+test io::tests::f16_row_count_must_match_meta_json ... ok
+test batch::tests::the_union_cap_splits_the_round ... ok
+test ivf::tests::bad_inputs_are_clear_errors ... ok
+test ivf::tests::as_many_lists_as_vectors_still_partitions ... ok
+test ivf::tests::build_memory_estimate_for_ms_marco ... ok
+test ivf::tests::build_memory_estimate_with_replication ... ok
+test ivf::tests::bad_replication_parameters_are_clear_errors ... ok
+test ivf::tests::a_vector_pushed_out_of_its_best_list_is_copied_back_first ... ok
+test ivf::tests::anchors_are_member_means_and_centroids_are_unit ... ok
+test ivf::tests::empty_cluster_in_last_iteration_is_not_split ... ok
+test ivf::tests::exact_search_without_rows_panics_clearly - should panic ... ok
+test ivf::tests::build_reads_any_rows_source ... ok
+test ivf::tests::copies_are_the_smallest_margins ... ok
+test index::tests::a_shape_only_load_of_a_damaged_index_cannot_read_out_of_bounds ... ok
+test ivf::tests::list_capacity_formula ... ok
+test index::tests::a_version_1_index_still_loads ... ok
+test index::tests::an_interrupted_save_leaves_nothing_loadable ... ok
+test ivf::tests::non_finite_rows_are_rejected ... ok
+test ivf::tests::overflow_beyond_top_m_goes_to_best_open_list ... ok
+test index::tests::a_wrong_fingerprint_or_encoder_in_the_manifest_is_caught_by_full_verification ... ok
+test index::tests::a_damaged_header_is_refused ... ok
+test ivf::tests::nprobe_is_clamped ... ok
+test ivf::tests::replication_is_deterministic_across_threads ... ok
+test ivf::tests::query_stats_describe_the_probed_lists ... ok
+test ivf::tests::exhaustive_probe_is_bit_identical_to_flat ... ok
+test ivf::tests::capacity_is_respected ... ok
+test ivf::tests::exhaustive_probe_with_replication_is_bit_identical_to_flat ... ok
+test index::tests::round_trip_gives_identical_arrays_fingerprint_and_results ... ok
+test index::tests::swapped_files_are_refused ... ok
+test ivf::tests::splitmix64_matches_reference_vectors ... ok
+test ivf::tests::single_list_equals_flat ... ok
+test kernel::tests::a_nan_query_names_the_problem - should panic ... ok
+test kernel::tests::a_round_refuses_a_non_finite_list_term - should panic ... ok
+test kernel::tests::block_sizes ... ok
+test kernel::tests::dimension_i_of_slot_t_lives_where_the_docs_say ... ok
+test kernel::tests::f32_table_entries_are_the_definition ... ok
+test ivf::tests::same_seed_same_index_regardless_of_threads ... ok
+test kernel::tests::finite_inputs_never_produce_nan ... ok
+test ivf::tests::rows_are_optional ... ok
+test kernel::tests::non_finite_list_terms_are_refused ... ok
+test kernel::tests::non_finite_queries_are_refused ... ok
+test kernel::tests::padded_slots_never_surface ... ok
+test kernel::tests::f32_tables_equal_the_estimator ... ok
+test kernel::tests::kernels_agree_on_random_lists ... ok
+test kernel::tests::round_kernels_fill_collectors_like_the_single_scan ... ok
+test kernel::tests::simd_kernels_agree_at_other_dimensions ... ok
+test kernel::tests::the_append_buffer_collects_what_the_heap_does ... ok
+test kernel::tests::the_scalar_kernel_is_always_available_and_detect_picks_the_last ... ok
+test kernel::tests::threshold_stage_keeps_everything_the_heap_would ... ok
+test kernel::tests::transpose_round_trips ... ok
+test kernel::tests::two_codes_share_a_byte ... ok
+test kernel::tests::u16_sums_have_headroom_in_the_worst_case ... ok
+test kernel::tests::simd_kernels_are_bit_identical_to_scalar_u8 ... ok
+test ivf::tests::unconstrained_assignment_is_argmax ... ok
+test kernel::tests::u8_tables_follow_the_formulas ... ok
+test kernel::tests::u8_tables_refuse_an_odd_number_of_positions - should panic ... ok
+test kernel::tests::u8_tables_refuse_dimensions_that_could_overflow - should panic ... ok
+test kernel::tests::zero_query_scores_the_reference_term ... ok
+test loadgen::tests::a_cross_round_group_is_booked_to_each_members_own_round ... ok
+test loadgen::tests::a_cross_round_group_is_the_next_g_pops_under_every_discipline ... ok
+test loadgen::tests::a_group_is_one_round_and_only_what_is_queued ... ok
+test loadgen::tests::a_group_of_one_is_pop_under_every_discipline ... ok
+test ivf::tests::replication_only_adds_to_what_a_probe_finds ... ok
+test ivf::tests::recall_is_monotone_in_nprobe ... ok
+test kernel::tests::u8_error_rms_matches_the_uniform_rounding_model ... ok
+test loadgen::tests::aged_srpt_with_cross_round_groups_cannot_starve_a_wide_round ... ok
+test loadgen::tests::aged_srpt_cannot_starve_a_wide_round ... ok
+test loadgen::tests::balanced_dequeues_hand_out_the_parts_of_each_round_under_every_discipline ... ok
+test kernel::tests::round_kernels_are_bit_identical_to_single ... ok
+test ivf::tests::lists_partition_the_ids ... ok
+test loadgen::tests::cross_round_groups_take_the_picked_round_first_then_the_global_order ... ok
+test loadgen::tests::csv_carries_the_group_columns ... ok
+test loadgen::tests::csv_has_one_row_per_sub_query ... ok
+test kernel::tests::u8_error_is_within_the_hard_bound ... ok
+test loadgen::tests::burst_plan_offers_the_requested_query_rate ... ok
+test loadgen::tests::edf_serves_the_earliest_deadline_first ... ok
+test ivf::tests::exhaustive_probe_is_bit_identical_to_flat_with_duplicates_and_ties ... ok
+test ivf::tests::soar_picks_second_lists_with_less_parallel_residuals ... ok
+test loadgen::tests::fifo_cross_round_groups_of_aligned_widths_are_whole_rounds ... ok
+test loadgen::tests::fifo_serves_in_enqueue_order ... ok
+test loadgen::tests::grouped_dequeue_refuses_dispersed_mode - should panic ... ok
+test loadgen::tests::cross_round_groups_drop_late_members_one_by_one ... ok
+test ivf::tests::replicate_on_a_finished_partition_equals_building_with_replication ... ok
+test ivf::tests::replication_stores_each_vector_in_one_or_two_lists_within_budget_and_capacity ... ok
+test loadgen::tests::poisson_schedule_has_the_requested_rate_and_exponential_gaps ... ok
+test loadgen::tests::dispersed_plan_spreads_a_round_and_reassembles ... ok
+test loadgen::tests::recorded_think_times_replace_the_sampled_ones_per_task ... ok
+test loadgen::tests::burst_rounds_share_an_intended_time_and_chain_on_completion ... ok
+test loadgen::tests::grouped_and_batched_runs_return_the_results_of_the_plain_coded_run ... ok
+test loadgen::tests::round_srpt_lets_a_narrow_round_pass_a_wide_one_in_a_run ... ok
+test loadgen::tests::round_srpt_serves_the_round_with_the_fewest_unserved_first ... ok
+test loadgen::tests::schedule_is_deterministic_for_a_seed ... ok
+test loadgen::tests::recorded_think_times_chain_the_rounds_of_a_run ... ok
+test loadgen::tests::shedding_is_a_pure_function_of_the_state ... ok
+test loadgen::tests::spinning_workers_complete_the_same_plan ... ok
+test loadgen::tests::tasks_jsonl_round_trip_and_validation ... ok
+test loadgen::tests::the_balanced_parts_are_min_c_w_in_number_sum_to_w_and_differ_by_at_most_one ... ok
+test loadgen::tests::every_discipline_completes_a_run_without_growing_its_queue ... ok
+test loadgen::tests::the_balanced_split_refuses_a_position_outside_the_round - should panic ... ok
+test loadgen::tests::the_balanced_split_refuses_queue_scope - should panic ... ok
+test loadgen::tests::records_and_queues_are_preallocated ... ok
+test loadgen::tests::think_ms_is_parsed_per_round_and_validated ... ok
+test loadgen::tests::think_scale_compresses_and_clear_forgets ... ok
+test loadgen::tests::uniform_width_makes_all_three_disciplines_identical ... ok
+test loadgen::tests::deadline_drops_late_queries_but_still_finishes_rounds ... ok
+test loadgen::tests::the_balanced_split_leaves_single_sub_queries_alone ... ok
+test metrics::tests::percentile_nearest_rank ... ok
+test metrics::tests::recall_counts_overlap_only_in_top_k ... ok
+test metrics::tests::recall_ignores_duplicate_ids ... ok
+test quant::tests::a_nan_residual_names_the_problem - should panic ... ok
+test loadgen::tests::grouped_runs_never_mix_rounds_and_take_all_that_is_queued ... ok
+test quant::tests::encoder_validation_names_the_problem ... ok
+test quant::tests::f16_floor_and_ceil_enclose_the_value ... ok
+test quant::tests::alpha_prime_is_exact_for_queries_parallel_to_r ... ok
+test quant::tests::fwht_matches_the_matrix_definition ... ok
+test quant::tests::hamming_identity_on_equal_and_opposite_codes ... ok
+test quant::tests::hamming_matches_the_estimator_on_sign_queries ... ok
+test quant::tests::fwht_is_orthonormal_up_to_scale ... ok
+test quant::tests::mean_abs_shrinks_gaussian_residuals_by_two_over_pi ... ok
+test quant::tests::non_finite_residuals_are_refused_at_encode_time ... ok
+test quant::tests::packing_is_lsb_first ... ok
+test quant::tests::mean_abs_never_exceeds_alpha_prime ... ok
+test quant::tests::presets_are_named_and_distinct ... ok
+test quant::tests::packing_round_trips ... ok
+test quant::tests::rabitq_paper_form_equals_alpha_prime_form ... ok
+test quant::tests::rotation_is_seeded ... ok
+test loadgen::tests::warmup_flag_follows_the_intended_time ... ok
+test quant::tests::rabitq_estimator_is_unbiased_over_rotations ... ok
+test quant::tests::tier2_bit_stream_layout ... ok
+test quant::tests::rotation_preserves_inner_products ... ok
+test quant::tests::tier2_handles_constant_vectors ... ok
+test quant::tests::tier2_range_stays_finite_for_huge_values ... ok
+test quant::tests::tier2_record_sizes_at_256_dims ... ok
+test quant::tests::tier2_rejects_unsupported_bit_widths - should panic ... ok
+test quant::tests::scalar_estimator_equals_its_definition ... ok
+test loadgen::tests::the_grouped_worker_with_groups_of_one_is_the_plain_worker ... ok
+test quant::tests::tier2_error_is_at_most_half_a_step ... ok
+test quant::tests::zero_residual_has_zero_scale ... ok
+test quant::tests::tier2_step_shrinks_with_bits ... ok
+test quant::tests::tier2_score_matches_decode_then_dot ... ok
+test search::tests::a_nan_query_names_the_problem - should panic ... ok
+test mem::tests::readings_are_plausible ... ok
+test loadgen::tests::a_server_stall_shows_up_in_the_latency_of_queries_scheduled_during_it ... ok
+test search::tests::a_reused_scratch_gives_the_answers_of_a_fresh_one ... ok
+test search::tests::a_scale_beyond_f16_names_the_vector - should panic ... ok
+test search::tests::a_scratch_of_another_index_is_refused - should panic ... ok
+test search::tests::a_scratch_of_another_widen_factor_is_refused - should panic ... ok
+test loadgen::tests::saturation_matches_the_null_service_time ... ok
+test search::tests::dedup_keeps_the_best_estimate_of_each_id ... ok
+test search::tests::default_tier2_is_the_4_bit_residual_code ... ok
+test search::tests::codes_do_not_depend_on_the_thread_count ... ok
+test search::tests::a_copy_is_encoded_against_the_anchor_of_its_own_list ... ok
+test search::tests::build_flag_computes_codes_and_needs_no_stored_rows ... ok
+test search::tests::dedup_is_a_no_op_without_replication ... ok
+test search::tests::codes_refuse_an_index_of_another_size - should panic ... ok
+test search::tests::codes_refuse_another_partition - should panic ... ok
+test search::tests::encoding_refuses_an_encoder_the_dimension_cannot_support - should panic ... ok
+test loadgen::tests::on_an_idle_server_every_worker_takes_a_group_of_a_fresh_round ... ok
+test search::tests::encoder_variants_store_what_they_say ... ok
+test search::tests::epsilon_budget_scans_a_prefix_bounded_by_the_cap ... ok
+test search::tests::expected_estimate_is_sensitive_to_each_term ... ok
+test search::tests::exact_rerank_refuses_rows_of_another_shape - should panic ... ok
+test search::tests::fixed_budget_probes_the_lists_ivf_route_returns ... ok
+test index::tests::manifest_records_parameters_and_provenance ... ok
+test search::tests::every_tier2_scorer_returns_the_same_hits ... ok
+test search::tests::one_code_per_vector_in_list_order ... ok
+test search::tests::replicated_candidates_are_distinct_and_search_is_scan_then_rerank ... ok
+test search::tests::non_finite_queries_are_refused_at_query_time ... ok
+test search::tests::prefetch_distance_changes_no_result ... ok
+test search::tests::kernel_scan_is_the_default_and_stays_within_its_bound ... ok
+test search::tests::exact_rerank_of_all_candidates_is_flat_search ... ok
+test search::tests::f16_file_build_matches_matrix_build_end_to_end ... ok
+test search::tests::replication_finds_neighbours_the_unreplicated_lists_miss ... ok
+test search::tests::residual_tier2_has_a_finer_grid ... ok
+test search::tests::rerank_with_dedup_returns_each_vector_once ... ok
+test search::tests::reranking_improves_on_tier1_alone ... ok
+test loadgen::tests::shed_rounds_are_recorded_whole_and_the_task_goes_on ... ok
+test search::tests::search_equals_scan_then_rerank ... ok
+test search::tests::stats_describe_the_coded_query ... ok
+test tier2::tests::a_record_of_the_wrong_size_is_refused - should panic ... ok
+test tier2::tests::detected_scorer_matches_decode_then_dot ... ok
+test tier2::tests::every_scorer_equals_the_reference_on_encoded_vectors ... ok
+test search::tests::searcher_of_uses_the_codes_built_with_the_index ... ok
+test loadgen::tests::groups_span_rounds_only_with_queue_scope ... ok
+test tier2::tests::every_scorer_equals_the_reference_on_extreme_ranges_and_codes ... ok
+test tier2::tests::every_scorer_equals_the_reference_on_random_records ... ok
+test tier2::tests::nothing_after_the_record_is_read ... ok
+test tier2::tests::scorers_are_listed_scalar_first ... ok
+test tier2::tests::the_reference_follows_its_documented_order ... ok
+test tier2::tests::unpack_tables_equal_the_bit_stream_reader ... ok
+test tier2::tests::unpack_tables_for_6_bits_are_the_documented_ones ... ok
+test tier2::tests::unpack_tables_only_index_the_groups_own_bytes ... ok
+test tier2::tests::unsupported_widths_have_no_tables - should panic ... ok
+test search::tests::widen_is_one_without_replication ... ok
+test tier2::tests::scorers_are_bit_identical ... ok
+test search::tests::zero_results_is_refused - should panic ... ok
+test topk::tests::ties_independent_of_insertion_order ... ok
+test topk::tests::matches_full_sort ... ok
+test search::tests::tier2_rerank_scores_are_decode_then_dot ... ok
+test search::tests::scan_scores_are_the_documented_estimator_for_every_preset ... ok
+test search::tests::tier2_bit_width_is_configurable ... ok
+test search::tests::replicated_search_returns_distinct_ids_and_reranks_k_prime_vectors ... ok
+test index::tests::a_replicated_index_round_trips ... ok
+test search::tests::non_finite_vectors_are_refused_at_encode_time ... ok
+test batch::tests::rounds_are_bit_identical_to_single_queries ... ok
+test index::tests::saving_twice_replaces_the_index ... ok
+test index::tests::shape_only_loading_skips_the_checksums_of_mapped_arrays_only ... ok
+test search::tests::replicated_exhaustive_probe_with_exact_rerank_is_flat_search ... ok
+test batch::tests::every_width_and_loop_nest_on_a_reused_scratch ... ok
+test loadgen::tests::a_grouped_worker_never_waits_for_a_companion ... ok
+test batch::tests::lists_with_three_members_are_bit_identical_on_every_axis ... ok
+test index::tests::every_stored_variant_round_trips ... ok
+test index::tests::a_truncated_file_is_refused_without_reading_it ... ok
+test index::tests::intact_files_that_describe_no_valid_partition_are_refused ... ok
+test index::tests::a_flipped_byte_fails_the_checksum ... ok
+test index::tests::replication_that_disagrees_with_the_arrays_is_refused ... ok
+test index::tests::a_manifest_that_disagrees_with_the_arrays_is_refused ... ok
+
+test result: ok. 261 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.59s
+
+     Running unittests src/bin/bench.rs (target/release/build/onebit/80f4cad7f763b548/out/bench-80f4cad7f763b548)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/build.rs (target/release/build/onebit/5b0837033de9d555/out/build_index-5b0837033de9d555)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/gt.rs (target/release/build/onebit/225cb908e7a30c54/out/gt-225cb908e7a30c54)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/kernelbench.rs (target/release/build/onebit/35bf992dfbbaa322/out/kernelbench-35bf992dfbbaa322)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/load.rs (target/release/build/onebit/0113b3dff81c3037/out/load-0113b3dff81c3037)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/roundbench.rs (target/release/build/onebit/4a932b2c555b397e/out/roundbench-4a932b2c555b397e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cli.rs (target/release/build/onebit/1d8b5d8043ba670b/out/cli-1d8b5d8043ba670b)
+
+running 3 tests
+test reuse_a_partition_then_ceiling_tolerant_recall_and_budgets ... ok
+test replicate_from_scratch_and_on_a_reused_partition_then_bench ... ok
+test build_then_bench_then_load_from_the_saved_index ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+
+     Running tests/zero_alloc.rs (target/release/build/onebit/99d51f270dff11f8/out/zero_alloc-99d51f270dff11f8)
+
+running 25 tests
+test the_counter_counts ... ok
+test smaller_queries_on_a_warm_scratch_do_not_allocate ... ok
+test lists_smaller_than_k ... ok
+test the_engine_adapter_allocates_nothing ... ok
+test default_encoder_with_the_kernel ... ok
+test the_convenience_wrapper_is_seen_allocating ... ok
+test an_undersized_round_scratch_grows_once ... ok
+test first_query_allocates_nothing_with_capacity ... ok
+test exact_rerank_and_no_rerank ... ok
+test dedup_and_prefetch_settings ... ok
+test fixed_and_epsilon_budgets ... ok
+test every_tier2_width_direct_and_residual ... ok
+test uneven_lists_and_a_candidate_budget_no_list_fills ... ok
+test extreme_candidate_budgets ... ok
+test the_engine_adapter_allocates_nothing_on_a_loaded_index ... ok
+test every_encoder_preset_and_the_scalar_scan ... ok
+test the_balanced_dequeue_path_allocates_nothing ... ok
+test the_grouped_dequeue_path_allocates_nothing ... ok
+test a_loaded_replicated_index_allocates_nothing ... ok
+test a_loaded_index_allocates_nothing ... ok
+test a_replicated_index_allocates_nothing ... ok
+test a_round_on_a_loaded_index_and_the_batched_engine_allocate_nothing ... ok
+test a_round_allocates_nothing_for_every_encoder ... ok
+test a_round_allocates_nothing ... ok
+test a_round_on_a_replicated_index_allocates_nothing ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.01s
+
+   Doc-tests onebit
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

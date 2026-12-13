@@ -1,0 +1,12 @@
+{
+ "built": "2026-12-12 02:59:24",
+ "head": "60890ecac076ba9ed6fb8ddc6a3dd696a7839d74",
+ "head_short": "60890ec",
+ "overlay_files": [],
+ "overlay_patch": "cloud_overlay.patch (git diff HEAD; untracked files are whole)",
+ "tracked_files_modified": false,
+ "data_bytes": 2535121416,
+ "base_index": "data/index/msmarco_n2200_s1.2_b6",
+ "t2_index": "data/index/msmarco_n2200_s1.2_b6_r0.10_soar",
+ "results": "not included: the server starts with an empty results/"
+}

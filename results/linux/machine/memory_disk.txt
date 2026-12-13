@@ -1,0 +1,10 @@
+               total        used        free      shared  buff/cache   available
+Mem:           64139        1743       60682          23        2341       62396
+Swap:              0           0           0
+
+NAME    MODEL                  SIZE ROTA TRAN
+nvme0n1 KXG60ZNV256G TOSHIBA 238.5G    0 nvme
+nvme1n1 KXG60ZNV256G TOSHIBA 238.5G    0 nvme
+
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/md0        234G   16G  206G   8% /

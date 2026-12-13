@@ -1,0 +1,55 @@
+
+== CPU ==
+AMD EPYC 7443P 24-Core Processor
+kernel 6.8.0-155-generic, microcode 0xa0011df
+avx2 fma f16c: present
+avx512: 
+
+== state ==
+{
+ "cpu": "AMD EPYC 7443P 24-Core Processor",
+ "kernel": "6.8.0-155-generic",
+ "microcode": "0xa0011df",
+ "online": "0-23",
+ "isolated": "6-9",
+ "nohz_full": "6-9",
+ "smt_active": false,
+ "scaling_driver": "acpi-cpufreq",
+ "boost": "on",
+ "pin": {
+  "base": 6,
+  "workers": [
+   6,
+   7,
+   8
+  ],
+  "generator": 9,
+  "housekeeping": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19,
+   20,
+   21,
+   22,
+   23
+  ]
+ },
+ "governors": [
+  "performance"
+ ],
+ "irqs_on_isolated": 4
+}
+MACHINE TUNED
