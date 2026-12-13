@@ -156,7 +156,7 @@ def cmd_run(args) -> None:
     for w in [int(x) for x in args.widths.split(",")]:
         out = OUT_DIR[args.dataset] / f"decomp.w{w}.jsonl"
         done = {json.loads(line)["id"] for line in out.open()} if out.exists() else set()
-        t0, n_new, n_bad, toks = time.time(), 0, 0, 0
+        t0, n_new, n_bad = time.time(), 0, 0
         with out.open("a") as f:
             for qn in questions:
                 qid = str(qn[idf])
@@ -169,7 +169,6 @@ def cmd_run(args) -> None:
                     ans = llm.chat(messages, 0.0 if attempts == 0 else 0.7, args.seed + attempts, 40 * w + 64)
                     subs = parse(ans, w)
                     attempts += 1
-                    toks += len(ans) // 4
                 if subs is None:
                     n_bad += 1
                 f.write(json.dumps({"id": qid, "w": w, "subqueries": subs, "attempts": attempts, "ok": subs is not None,

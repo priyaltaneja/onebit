@@ -89,7 +89,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import analyze_load as al  # noqa: E402
 import machine_guard  # noqa: E402  (platform_label)
 import t1_report as t1r  # noqa: E402  (formatting helpers, per-seed deltas, quality)
-from t1_report import ms, seed_deltas, val, val_ci  # noqa: E402
+from t1_report import ms, seed_deltas, val, val_ci, verdict as t1_verdict  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 E3_RUNS = ROOT / "results/e3/runs"
@@ -187,17 +187,7 @@ def aa_floor(pts: dict, cell: str, rho: str, k: str) -> tuple[float | None, str]
 
 
 def verdict(pts: dict, pt: dict, ref: dict, cell: str, rho: str, k: str) -> str:
-    d = seed_deltas(pt, ref, k)
-    floor, _ = aa_floor(pts, cell, rho, k)
-    if not d or floor is None:
-        return "n/a"
-    if len(d) < 3:
-        return f"n/a ({len(d)} seed{'s' if len(d) > 1 else ''})"
-    med = float(np.median(d))
-    agree = sum(1 for x in d if x * med > 0)
-    if abs(med) > floor and agree >= math.ceil(0.8 * len(d)):
-        return "**lower**" if med < 0 else "**higher**"
-    return "within A/A"
+    return t1_verdict(pts, pt, ref, cell, rho, k, aa_floor)
 
 
 def delta_cell(pt: dict, ref: dict, k: str) -> str:

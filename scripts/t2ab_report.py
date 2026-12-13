@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import sys
@@ -45,7 +44,7 @@ import analyze_load as al  # noqa: E402
 import e3_report  # noqa: E402  (per_query_recall, the ivecs / fvecs readers)
 import machine_guard  # noqa: E402
 import t2_runs  # noqa: E402  (the arms, the query sets, the directories)
-from t1_report import ms, seed_deltas, val, val_ci  # noqa: E402
+from t1_report import ms, seed_deltas, val, val_ci, verdict as t1_verdict  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = re.compile(r"((?:subq-\w+?|single)_w(\d+))_r([\d.]+)_(base|t2)__s(\d+)([a-z]?)")
@@ -144,17 +143,7 @@ def aa_floor(pts: dict, cell: str, rho: str, k: str) -> tuple[float | None, str]
 
 
 def verdict(pts: dict, pt: dict, ref: dict, cell: str, rho: str, k: str) -> str:
-    d = seed_deltas(pt, ref, k)
-    floor, _ = aa_floor(pts, cell, rho, k)
-    if not d or floor is None:
-        return "n/a"
-    if len(d) < 3:
-        return f"n/a ({len(d)} seed{'s' if len(d) > 1 else ''})"
-    med = float(np.median(d))
-    agree = sum(1 for x in d if x * med > 0)
-    if abs(med) > floor and agree >= math.ceil(0.8 * len(d)):
-        return "**lower**" if med < 0 else "**higher**"
-    return "within A/A"
+    return t1_verdict(pts, pt, ref, cell, rho, k, aa_floor)
 
 
 def delta(pt: dict, ref: dict, k: str) -> str:

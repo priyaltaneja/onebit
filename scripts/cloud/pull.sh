@@ -24,7 +24,7 @@ raw=${2:-}
 SSH="ssh -i $KEY -o StrictHostKeyChecking=accept-new"
 
 mkdir -p results/linux results/raw/linux
-rsync -rlptz --exclude '/raw/' --exclude '.run_all.lock' -e "$SSH" "root@$ip:$REMOTE_DIR/results/" results/linux/
+rsync -rlptz --exclude '/raw/' --exclude '/.done/' --exclude '.run_all.lock' -e "$SSH" "root@$ip:$REMOTE_DIR/results/" results/linux/
 csv=(--exclude '*.csv')
 [ "$raw" != --raw ] || csv=()
 rsync -rlptz ${csv[@]+"${csv[@]}"} -e "$SSH" "root@$ip:$REMOTE_DIR/results/raw/" results/raw/linux/ || echo "pull.sh: no results/raw on the server yet"

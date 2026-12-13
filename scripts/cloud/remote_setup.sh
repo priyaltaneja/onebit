@@ -120,7 +120,9 @@ if [ "$mode" != verify ]; then
     cat /proc/cmdline > results/machine/cmdline.txt
     uname -a > results/machine/uname.txt
     { grep -m1 'model name' /proc/cpuinfo; grep -m1 microcode /proc/cpuinfo; } > results/machine/cpu.txt
-    (dmidecode -t system -t bios -t processor 2>/dev/null || true) > results/machine/dmidecode.txt
+    # Serial numbers and the system UUID (it embeds a MAC address) are redacted: the file is committed.
+    (dmidecode -t system -t bios -t processor 2>/dev/null || true) \
+        | sed -E 's/^([[:space:]]*(Serial Number|UUID|Asset Tag):).*/\1 [redacted]/' > results/machine/dmidecode.txt
     (free -m; echo; lsblk -d -o NAME,MODEL,SIZE,ROTA,TRAN 2>/dev/null; echo; df -h "$ROOT") > results/machine/memory_disk.txt
 fi
 flags=" $(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2) "

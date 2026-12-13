@@ -57,7 +57,6 @@ import machine_guard  # noqa: E402  (platform_label: how the report heads its nu
 
 ROOT = Path(__file__).resolve().parent.parent
 E3_RUNS = ROOT / "results/e3/runs"
-POLICIES = ("fifo", "srpt", "edf", "shed2", "shed4")
 POLICY_LABEL = {"fifo": "fifo", "srpt": "round-srpt", "edf": "edf", "shed2": "fifo + shed-round, D = 2×",
                 "shed4": "fifo + shed-round, D = 4×"}
 NAME = re.compile(r"(subq-(\w+)_w(\w+))_r([\d.]+)_(\w+?)__s(\d+)([a-z]?)")
@@ -177,9 +176,11 @@ def aa_floor(pts: dict, cell: str, rho: str, k: str) -> tuple[float | None, str]
     return None, ""
 
 
-def verdict(pts: dict, pt: dict, ref: dict, cell: str, rho: str, k: str) -> str:
+def verdict(pts: dict, pt: dict, ref: dict, cell: str, rho: str, k: str, floor_of=None) -> str:
+    """The judging rule of T1, T4 and T2's A/B: `floor_of` is the report's own
+    A/A-floor lookup (this module's `aa_floor` by default)."""
     d = seed_deltas(pt, ref, k)
-    floor, _ = aa_floor(pts, cell, rho, k)
+    floor, _ = (floor_of or aa_floor)(pts, cell, rho, k)
     if not d or floor is None:
         return "n/a"
     if len(d) < 3:

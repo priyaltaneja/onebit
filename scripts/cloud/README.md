@@ -1,13 +1,14 @@
-# Running the pending timed benchmarks on a rented bare-metal server
+# Timed benchmarks on a rented bare-metal server (P2)
 
-The Mac's timings were not reliable (battery, sleeps, thermal state), so everything timed that is still
-open runs on one rented Linux machine, pinned: the T1 grid, the T4 balanced-split acceptance grid and its
-`accept` step, the T4 fixed-g grid, and the T2 latency A/B. It is also milestone **P2**: the AVX2 kernel and
-the x86 tier-2 paths compile but have never executed, so the whole test suite runs there first, and nothing
-is timed until it has passed.
+The runbook behind [docs/results/p2.md](../../docs/results/p2.md). The Mac's timings were not reliable
+(battery, sleeps, thermal state), so everything timed ran on one rented Linux machine, pinned: the T1 grid,
+the T4 balanced-split acceptance grid and its `accept` step, the T4 fixed-g grid, and the T2 latency A/B. It
+was also milestone **P2**: the AVX2 kernel and the x86 tier-2 paths had never executed, so the whole test
+suite runs there first, and nothing is timed until it has passed. Outputs are pulled into `results/linux/`.
 
-Machine: AMD EPYC 4245P (Zen 5), 6 cores / 12 threads, 32 GB, NVMe, Ubuntu 24.04, root over SSH with
-`~/.ssh/onebit_vultr_ed25519`. `IP` below is the server's address.
+Machine used: Cherry Servers AMD EPYC 7443P (24 cores, SMT off, 64 GB, 4 x DDR4-3200), Ubuntu 24.04, root
+over SSH with `~/.ssh/onebit_vultr_ed25519`. The defaults below (CPUs 2-5 isolated, `--pin 2`) are for a
+6-core box; the EPYC run used CPUs 6-9 (step 0). `IP` below is the server's address.
 
 > **The server is billed by the hour from the moment it is deployed until it is DESTROYED.** Stopping or
 > powering it off does not stop the bill. The last step of this page is not optional.

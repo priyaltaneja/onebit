@@ -40,7 +40,7 @@ System Information
 	Product Name: AS -2014TP-HTR
 	Version: 0123456789
 	Serial Number: [redacted]
-	UUID: b2ef4800-d3da-11ec-8000-ac1f6b3acbde
+	UUID: [redacted]
 	Wake-up Type: Power Switch
 	SKU Number: To be filled by O.E.M.
 	Family: To be filled by O.E.M.

@@ -169,7 +169,7 @@ def test_merge_topk_is_score_desc_then_id_asc_in_any_arrival_order():
     nq, k, n = 5, 10, 400
     scores = rng.integers(0, 12, size=(nq, n)).astype(np.float32)  # many exact ties
     want = np.stack([np.lexsort((np.arange(n), -scores[q]))[:k] for q in range(nq)])
-    for trial in range(5):
+    for _ in range(5):
         ids = np.full((nq, k), EMPTY_ID, dtype=np.int32)
         sc = np.full((nq, k), -np.inf, dtype=np.float32)
         order = rng.permutation(n)

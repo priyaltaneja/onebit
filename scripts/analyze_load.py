@@ -826,7 +826,6 @@ def analyze(meta: dict, df: pd.DataFrame, n_boot: int = 1000, seed: int = 0, boo
     t_lat = tasks["latency"].to_numpy(dtype=np.float64)
     block_ns = block_secs * 1e9
     r_blocks = time_blocks(r_release, block_ns) if bootstrap == "block" else []
-    t_blocks = time_blocks(tasks["first_release"].to_numpy(), block_ns) if bootstrap == "block" else []
 
     def round_stats(pick: np.ndarray | None) -> dict[str, float]:
         """All round-resampled statistics for one (re)sample of *offered*

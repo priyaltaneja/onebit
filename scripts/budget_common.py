@@ -136,10 +136,6 @@ def bisect(mean_codes, target: float, lo: float, hi: float, iters: int = 60) -> 
     return hi
 
 
-def fit_eps(d: dict, target: float, p_min: int, p_cap: int) -> float:
-    return bisect(lambda e: codes_of(d, eps_probes(d["scores"], e, p_min, p_cap)).mean(), target, 0.0, 1.0)
-
-
 def fit_shift(d: dict, raw: np.ndarray, target: float, p_min: int, p_cap: int) -> float:
     return bisect(lambda s: codes_of(d, post(raw, s, p_min, p_cap)).mean(), target, -12.0, 12.0)
 

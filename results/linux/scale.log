@@ -1,7 +1,0 @@
-c=1 pass=1 qps=316.4 per_worker=316.4 service_us=3161
-c=2 pass=1 qps=618.1 per_worker=309.1 service_us=3236
-c=3 pass=1 qps=907.7 per_worker=302.6 service_us=3305
-c=1 pass=2 qps=316.0 per_worker=316.0 service_us=3164
-c=2 pass=2 qps=618.9 per_worker=309.5 service_us=3231
-c=3 pass=2 qps=909.0 per_worker=303.0 service_us=3300
-SCALE_DONE

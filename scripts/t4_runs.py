@@ -10,7 +10,7 @@
     uv run scripts/t4_runs.py bal      # the acceptance grid of the balanced split (its own runs; see below)
     uv run scripts/t4_runs.py smoke    # a short pass over the same code path (never a result)
     uv run scripts/t4_runs.py list     # print the commands of the grid without running anything
-    uv run scripts/t4_runs.py eta      # how long the T4 grid (and the pending T1 grid) will take
+    uv run scripts/t4_runs.py eta      # how long the T4 grids and the T1 grid take
 
 Operating point (the same as T1): index msmarco_n2200_s1.2_b6, nprobe 220,
 k' 2000, c = 3 workers, burst mode, FIFO, no admission control.
@@ -379,7 +379,7 @@ def bal_eta(sat: float) -> tuple[int, float]:
 
 
 def t1_eta(sat: float) -> tuple[int, float]:
-    """The pending T1 grid (scripts/t1_runs.py), from its own constants."""
+    """The T1 grid (scripts/t1_runs.py), from its own constants."""
     import t1_runs as t1
 
     runs = [run_seconds(t1.ROUNDS, 0.5, sat, t1.mean_width(w)) for _, w in t1.ALL_CELLS]  # calib

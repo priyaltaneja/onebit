@@ -25,6 +25,9 @@ Steps (run in this order; `embed` is the separate script in between):
   tasks       -> data/workloads/drg/tasks.jsonl (+ tasks.samesec.jsonl)
               -> results/workloads/drg_tasks.json
 
+  uv run scripts/drg.py full-stats && uv run scripts/drg.py sample
+  uv run scripts/drg.py stats && uv run scripts/drg.py tasks      # after the embed step
+
 Cleaning. About 0.1% of the TSV's lines are malformed: a query that begins
 with a double quote swallowed the tab-separated fields after it, and a few
 thousand lines of a different, raw log schema are embedded in the file. Every

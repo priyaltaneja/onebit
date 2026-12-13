@@ -1,8 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = [
-#   "numpy>=1.26",
-# ]
+# dependencies = []
 # ///
 """Validate every tasks file under data/workloads and write the manifest that
 pairs it with its query matrix.
@@ -23,8 +21,6 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
-
 REPO = Path(__file__).resolve().parent.parent
 WL = REPO / "data" / "workloads"
 MSQ = REPO / "data" / "msmarco" / "emb" / "queries"
@@ -44,7 +40,7 @@ def query_set_of(path: Path) -> str:
     top = path.relative_to(WL).parts[0]
     if top == "drg":
         return "drg"
-    if top == "subq" or path.name.startswith("subq-"):
+    if top in ("subq", "t1") or path.name.startswith("subq-"):  # t1/*.wmix: T1's mixed-width sub-query rounds
         return "subq"
     return "load"
 
