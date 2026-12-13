@@ -16,10 +16,12 @@ Machine: AMD EPYC 4245P (Zen 5), 6 cores / 12 threads, 32 GB, NVMe, Ubuntu 24.04
 
 ```sh
 # 0. Deploy (coordinator, provider web console): Bare Metal, AMD EPYC, Ubuntu 24.04 x64, the onebit SSH key.
-#    Used: Scaleway Elastic Metal EM-I220E-NVMe (EPYC 8124P, 16C, 128 GB DDR5), AMS-1, hourly billing.
-#    Vultr refused the sign-up; Scaleway's EPYC 4245P box (EM-B130E) was out of stock in every zone.
-#    Scaleway's Ubuntu logs in as `ubuntu`: first copy the key to root:
+#    Used (2026-12-12): Cherry Servers AMD EPYC 7443P (24 cores, 64 GB, 4 x DDR4-3200), Chicago, hourly
+#    (EUR 0.289/h; 17 h, EUR 4.91). Vultr refused the sign-up; Scaleway had no EPYC in stock.
+#    Cherry's Ubuntu logs in as root. On a provider whose Ubuntu logs in as `ubuntu`, copy the key first:
 #      ssh -i ~/.ssh/onebit_vultr_ed25519 ubuntu@$IP 'sudo install -m600 ~/.ssh/authorized_keys /root/.ssh/authorized_keys'
+#    On a 6-core-per-chiplet EPYC, keep the workers on one chiplet away from CPU 0 (results/linux/p2/scaling):
+#      echo -e 'ONEBIT_ISOL_CPUS=6-9\nONEBIT_PIN_BASE=6\nONEBIT_HOUSE_CPUS=0-5' >> /etc/environment
 #    Note the IP. First boot takes a few minutes.
 IP=203.0.113.7        # <- the real one
 
